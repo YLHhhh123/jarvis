@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from nexus_adapter.router import BehaviorConfig, Decision, SkipReason, decide, split_text
+from jarvis_adapter.router import BehaviorConfig, Decision, SkipReason, decide, split_text
 
 from .conftest import make_incoming
 

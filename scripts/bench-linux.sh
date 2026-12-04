@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-# bench-linux.sh — Nexus 的 Linux 性能基准
+# bench-linux.sh — Jarvis 的 Linux 性能基准
 #
 # 测什么：
-#   1. 启动时间      ./nexus --version        x5 取中位数
-#   2. doctor 耗时    ./nexus doctor           x5 取中位数
+#   1. 启动时间      ./jarvis --version        x5 取中位数
+#   2. doctor 耗时    ./jarvis doctor           x5 取中位数
 #   3. 向量运算       batch_cosine 1k×768 / 10k×768
 #   4. 执行部吞吐     连发 10 个 echo 任务，测总耗时与每任务均摊
 #
@@ -19,8 +19,8 @@
 #   * 中位数而不是平均：单次冷启动受页缓存、CPU 调频、WSL 调度抖动影响，
 #     偶尔会冒出 3~5 倍离群值。平均值被一个离群值拉偏，中位数更抗噪。
 #
-#   * 向量基准不写进项目源码，而是临时造一个 crate 用 path 依赖引 nexus-cvec。
-#     因为本脚本的约束是「不动 ~/nexus 的 Rust 源码」。
+#   * 向量基准不写进项目源码，而是临时造一个 crate 用 path 依赖引 jarvis-cvec。
+#     因为本脚本的约束是「不动 ~/jarvis 的 Rust 源码」。
 #     用 path 依赖而不是复制一份实现 —— 测的必须是部署产物里那份真实的代码，
 #     复制出去改两行就失去意义了。
 #
@@ -41,7 +41,7 @@ export no_proxy="localhost,127.0.0.1,::1"
 
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
-readonly BIN_NAME="nexus"
+readonly BIN_NAME="jarvis"
 REPEAT=5
 VEC_DIM=768
 
@@ -73,8 +73,8 @@ if [ -z "$BIN" ]; then
         "$ROOT_DIR/target/release/$BIN_NAME" \
         "$ROOT_DIR/target/x86_64-unknown-linux-musl/release/$BIN_NAME" \
         "$ROOT_DIR/target/x86_64-unknown-linux-gnu/release/$BIN_NAME" \
-        "$ROOT_DIR/dist/nexus-linux-musl-x86_64" \
-        "$ROOT_DIR/dist/nexus-linux-gnu-x86_64" \
+        "$ROOT_DIR/dist/jarvis-linux-musl-x86_64" \
+        "$ROOT_DIR/dist/jarvis-linux-gnu-x86_64" \
         "$ROOT_DIR/target/debug/$BIN_NAME"
     do
         [ -x "$cand" ] && BIN="$cand" && break
@@ -82,7 +82,7 @@ if [ -z "$BIN" ]; then
 fi
 
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
-    echo "找不到可执行的 nexus 产物。先跑 ./scripts/build-linux.sh --both" >&2
+    echo "找不到可执行的 jarvis 产物。先跑 ./scripts/build-linux.sh --both" >&2
     exit 1
 fi
 
@@ -98,7 +98,7 @@ FAILED=0
 declare -a FAIL_ITEMS=()
 mark_fail() { FAILED=1; FAIL_ITEMS+=("$1"); }
 
-echo "=== Nexus Linux 性能基准 ==="
+echo "=== jarvis Linux 性能基准 ==="
 echo "  二进制 : $BIN"
 echo "  大小   : $(numfmt --to=iec --suffix=B "$(stat -c '%s' "$BIN")" 2>/dev/null || stat -c '%s B' "$BIN")"
 echo "  类型   : $(file -b "$BIN" | cut -c1-70)"
@@ -140,15 +140,15 @@ else
     BENCH_DIR=$(mktemp -d)
     mkdir -p "$BENCH_DIR/src"
 
-    # 最小 crate：只依赖项目里的 nexus-cvec（path 引用，零拷贝、零改写）。
+    # 最小 crate：只依赖项目里的 jarvis-cvec（path 引用，零拷贝、零改写）。
     cat > "$BENCH_DIR/Cargo.toml" <<TOML
 [package]
-name = "nexus-cvec-bench"
+name = "jarvis-cvec-bench"
 version = "0.0.0"
 edition = "2021"
 
 [dependencies]
-nexus-cvec = { path = "$ROOT_DIR/crates/nexus-cvec" }
+jarvis-cvec = { path = "$ROOT_DIR/crates/jarvis-cvec" }
 
 [profile.release]
 opt-level = 3
@@ -157,7 +157,7 @@ codegen-units = 1
 TOML
 
     cat > "$BENCH_DIR/src/main.rs" <<'RUST'
-//! 向量热路径基准。只调 nexus-cvec 的公开 API，不复制实现。
+//! 向量热路径基准。只调 jarvis-cvec 的公开 API，不复制实现。
 //!
 //! 为什么用 batch_cosine 而不是逐对 cosine：
 //! 检索的真实调用形态是「一个 query 打一整个矩阵」，逐对调用会把
@@ -166,7 +166,7 @@ TOML
 use std::hint::black_box;
 use std::time::Instant;
 
-use nexus_cvec::batch_cosine;
+use jarvis_cvec::batch_cosine;
 
 /// 确定性伪随机：不引入 rand 依赖，也让每次跑的数字可比。
 fn fill(buf: &mut [f32], seed: u64) {
@@ -201,7 +201,7 @@ fn bench(n: usize, dim: usize) -> f64 {
 }
 
 fn main() {
-    println!("[bench] backend={}", nexus_cvec::backend());
+    println!("[bench] backend={}", jarvis_cvec::backend());
     for n in [1_000usize, 10_000usize] {
         let ms = bench(n, 768);
         // 同时给均摊：单条向量的耗时更能反映「召回一条要多少时间」。
@@ -289,7 +289,7 @@ fi
 rm -f "$STAMPS"
 
 # --- 输出 -------------------------------------------------------------------
-echo "=== Nexus Linux 性能基准 ==="
+echo "=== jarvis Linux 性能基准 ==="
 printf '启动时间            : %s ms (中位数，样本 %s ms)\n' "$STARTUP_MS" "$STARTUP_ALL"
 printf 'doctor              : %s ms (中位数，样本 %s ms)\n' "$DOCTOR_MS" "$DOCTOR_ALL"
 printf '向量运算 (1k×768)   : %s ms%s\n' "$VEC_1K" "${VEC_BACKEND:+ (backend=$VEC_BACKEND)}"

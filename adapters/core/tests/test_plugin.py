@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from nexus_adapter.context import PluginContext, make_plugin_logger
-from nexus_adapter.errors import PluginNameError
-from nexus_adapter.message import IncomingMessage, OutgoingMessage
-from nexus_adapter.plugin import PLUGIN_NAME_RE, AdapterPlugin
+from jarvis_adapter.context import PluginContext, make_plugin_logger
+from jarvis_adapter.errors import PluginNameError
+from jarvis_adapter.message import IncomingMessage, OutgoingMessage
+from jarvis_adapter.plugin import PLUGIN_NAME_RE, AdapterPlugin
 
 
 def _ctx() -> PluginContext:

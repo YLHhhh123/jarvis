@@ -11,13 +11,13 @@ from pathlib import Path
 
 import pytest
 
-from nexus_adapter.config import (
+from jarvis_adapter.config import (
     AppConfig,
-    NexusConfig,
+    JarvisConfig,
     load_config,
     resolve_plugin_dirs,
 )
-from nexus_adapter.router import BehaviorConfig
+from jarvis_adapter.router import BehaviorConfig
 
 
 FULL_TOML = """\
@@ -26,7 +26,7 @@ group_respond_all = true
 max_reply_chars = 900
 max_concurrency = 4
 
-[core.nexus]
+[core.jarvis]
 base_url = "http://10.0.0.5:8787"
 timeout_seconds = 90
 connect_timeout_seconds = 3
@@ -64,10 +64,10 @@ class TestLoadFromFile:
         assert cfg.core.behavior.group_respond_all is True
         assert cfg.core.behavior.max_reply_chars == 900
         assert cfg.core.behavior.max_concurrency == 4
-        assert cfg.core.nexus.base_url == "http://10.0.0.5:8787"
-        assert cfg.core.nexus.timeout_seconds == 90.0
-        assert cfg.core.nexus.connect_timeout_seconds == 3.0
-        assert cfg.core.nexus.max_retries == 5
+        assert cfg.core.jarvis.base_url == "http://10.0.0.5:8787"
+        assert cfg.core.jarvis.timeout_seconds == 90.0
+        assert cfg.core.jarvis.connect_timeout_seconds == 3.0
+        assert cfg.core.jarvis.max_retries == 5
         assert cfg.core.logging.level == "DEBUG"  # 统一转大写
         assert cfg.core.logging.file == "logs/adapter.log"
         assert cfg.core.plugin_dirs == ("plugins", "/abs/plugins")
@@ -97,15 +97,15 @@ class TestDefaults:
         """需求：配置文件不存在 → 全默认 + WARNING，不报错（方便快速试跑）。"""
         cfg = load_config(tmp_path / "nope.toml", env={})
         assert cfg.core.behavior == BehaviorConfig()
-        assert cfg.core.nexus.base_url == "http://127.0.0.1:8787"
-        assert cfg.core.nexus.timeout_seconds == 180.0
+        assert cfg.core.jarvis.base_url == "http://127.0.0.1:8787"
+        assert cfg.core.jarvis.timeout_seconds == 180.0
         assert cfg.core.logging.level == "INFO"
         assert cfg.adapters == {}
         assert cfg.source_path == tmp_path / "nope.toml"
 
     def test_none_path_uses_defaults(self) -> None:
         cfg = load_config(None, env={})
-        assert cfg.core.nexus.base_url == "http://127.0.0.1:8787"
+        assert cfg.core.jarvis.base_url == "http://127.0.0.1:8787"
         assert cfg.source_path is None
 
     def test_empty_toml_uses_defaults(self, tmp_path: Path) -> None:
@@ -123,58 +123,58 @@ class TestDefaults:
 class TestEnvOverride:
     def test_overrides_toml(self, tmp_path: Path) -> None:
         env = {
-            "NEXUS_ADAPTER__CORE__NEXUS__BASE_URL": "http://127.0.0.1:9999",
-            "NEXUS_ADAPTER__CORE__NEXUS__TIMEOUT_SECONDS": "30",
+            "jarvis_adapter__CORE__JARVIS__BASE_URL": "http://127.0.0.1:9999",
+            "jarvis_adapter__CORE__JARVIS__TIMEOUT_SECONDS": "30",
         }
         cfg = load_config(write_toml(tmp_path), env=env)
-        assert cfg.core.nexus.base_url == "http://127.0.0.1:9999"
-        assert cfg.core.nexus.timeout_seconds == 30.0
+        assert cfg.core.jarvis.base_url == "http://127.0.0.1:9999"
+        assert cfg.core.jarvis.timeout_seconds == 30.0
 
     def test_works_without_file(self) -> None:
-        env = {"NEXUS_ADAPTER__CORE__NEXUS__BASE_URL": "http://env-only:8787"}
+        env = {"jarvis_adapter__CORE__JARVIS__BASE_URL": "http://env-only:8787"}
         cfg = load_config(None, env=env)
-        assert cfg.core.nexus.base_url == "http://env-only:8787"
+        assert cfg.core.jarvis.base_url == "http://env-only:8787"
 
     def test_boolean_from_env(self) -> None:
-        env = {"NEXUS_ADAPTER__CORE__BEHAVIOR__GROUP_RESPOND_ALL": "1"}
+        env = {"jarvis_adapter__CORE__BEHAVIOR__GROUP_RESPOND_ALL": "1"}
         cfg = load_config(None, env=env)
         assert cfg.core.behavior.group_respond_all is True
 
     def test_integer_from_env(self) -> None:
-        env = {"NEXUS_ADAPTER__CORE__BEHAVIOR__MAX_REPLY_CHARS": "500"}
+        env = {"jarvis_adapter__CORE__BEHAVIOR__MAX_REPLY_CHARS": "500"}
         cfg = load_config(None, env=env)
         assert cfg.core.behavior.max_reply_chars == 500
 
     def test_adapter_section_from_env(self) -> None:
         env = {
-            "NEXUS_ADAPTER__ADAPTERS__QQ__ACCESS_TOKEN": "from-env",
-            "NEXUS_ADAPTER__ADAPTERS__QQ__ENABLED": "true",
+            "jarvis_adapter__ADAPTERS__QQ__ACCESS_TOKEN": "from-env",
+            "jarvis_adapter__ADAPTERS__QQ__ENABLED": "true",
         }
         cfg = load_config(None, env=env)
         assert cfg.adapters["qq"]["access_token"] == "from-env"
         assert cfg.is_enabled("qq") is True
 
     def test_plugin_dirs_from_env(self) -> None:
-        env = {"NEXUS_ADAPTER__CORE__PLUGIN_DIRS": "/srv/plugins"}
+        env = {"jarvis_adapter__CORE__PLUGIN_DIRS": "/srv/plugins"}
         cfg = load_config(None, env=env)
         assert cfg.core.plugin_dirs == ("/srv/plugins",)
 
     def test_empty_env_value_ignored(self) -> None:
         """``export FOO=`` 在 shell 里太容易发生，不该清掉配置。"""
         env = {
-            "NEXUS_ADAPTER__CORE__NEXUS__BASE_URL": "http://kept:1",
+            "jarvis_adapter__CORE__JARVIS__BASE_URL": "http://kept:1",
         }
         cfg = load_config(None, env=env)
-        assert cfg.core.nexus.base_url == "http://kept:1"
+        assert cfg.core.jarvis.base_url == "http://kept:1"
 
     def test_unknown_prefix_ignored(self) -> None:
-        env = {"OTHER_PREFIX__CORE__NEXUS__BASE_URL": "http://nope:1"}
+        env = {"OTHER_PREFIX__CORE__JARVIS__BASE_URL": "http://nope:1"}
         cfg = load_config(None, env=env)
-        assert cfg.core.nexus.base_url == "http://127.0.0.1:8787"
+        assert cfg.core.jarvis.base_url == "http://127.0.0.1:8787"
 
     def test_single_segment_ignored(self) -> None:
-        """``NEXUS_ADAPTER__FOO=1`` 没有节，跳过。"""
-        env = {"NEXUS_ADAPTER__FOO": "1"}
+        """``jarvis_adapter__FOO=1`` 没有节，跳过。"""
+        env = {"jarvis_adapter__FOO": "1"}
         cfg = load_config(None, env=env)
         assert cfg.adapters == {}
 
@@ -209,7 +209,7 @@ class TestValidation:
     def test_empty_base_url_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             load_config(
-                write_toml(tmp_path, '[core.nexus]\nbase_url = ""\n'), env={}
+                write_toml(tmp_path, '[core.jarvis]\nbase_url = ""\n'), env={}
             )
 
     def test_adapters_not_a_table(self, tmp_path: Path) -> None:
@@ -221,18 +221,18 @@ class TestValidation:
             load_config(write_toml(tmp_path, 'adapters = { qq = "nope" }\n'), env={})
 
 
-class TestNexusConfig:
+class TestJarvisConfig:
     def test_trailing_slash_stripped(self) -> None:
-        cfg = NexusConfig(base_url="http://x:1/")
+        cfg = JarvisConfig(base_url="http://x:1/")
         assert cfg.base_url == "http://x:1"
 
     def test_reject_zero_timeout(self) -> None:
         with pytest.raises(ValueError):
-            NexusConfig(timeout_seconds=0)
+            JarvisConfig(timeout_seconds=0)
 
     def test_reject_negative_retries(self) -> None:
         with pytest.raises(ValueError):
-            NexusConfig(max_retries=-1)
+            JarvisConfig(max_retries=-1)
 
 
 class TestResolvePluginDirs:
@@ -246,14 +246,14 @@ class TestResolvePluginDirs:
         assert dirs == [tmp_path / "plugins", tmp_path / "extra"]
 
     def test_absolute_kept(self, tmp_path: Path) -> None:
-        abs_dir = "/srv/nexus/plugins"
+        abs_dir = "/srv/Jarvis/plugins"
         cfg = load_config(
             write_toml(tmp_path, f'[core]\nplugin_dirs = ["{abs_dir}"]\n'), env={}
         )
         assert str(resolve_plugin_dirs(cfg)[0]) == abs_dir
 
     def test_no_source_uses_cwd(self) -> None:
-        cfg = load_config(None, env={"NEXUS_ADAPTER__CORE__PLUGIN_DIRS": "plugins"})
+        cfg = load_config(None, env={"jarvis_adapter__CORE__PLUGIN_DIRS": "plugins"})
         dirs = resolve_plugin_dirs(cfg)
         assert dirs[0] == Path.cwd() / "plugins"
 
@@ -262,7 +262,7 @@ class TestImmutable:
     def test_frozen(self, tmp_path: Path) -> None:
         cfg = load_config(write_toml(tmp_path), env={})
         with pytest.raises(Exception):
-            cfg.core.nexus.base_url = "x"  # type: ignore[misc]
+            cfg.core.jarvis.base_url = "x"  # type: ignore[misc]
 
     def test_describe_contains_key_facts(self, tmp_path: Path) -> None:
         d = load_config(write_toml(tmp_path), env={}).describe()

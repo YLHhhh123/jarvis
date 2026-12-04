@@ -19,12 +19,12 @@ from typing import Any
 
 import pytest
 
-from nexus_adapter.context import PluginContext, make_plugin_logger
-from nexus_adapter.message import IncomingMessage, OutgoingMessage
+from jarvis_adapter.context import PluginContext, make_plugin_logger
+from jarvis_adapter.message import IncomingMessage, OutgoingMessage
 
-from nexus_adapter.builtin.qq.adapter import QQAdapter
-from nexus_adapter.builtin.qq.convert import event_to_message
-from nexus_adapter.builtin.qq.onebot import (
+from jarvis_adapter.builtin.qq.adapter import QQAdapter
+from jarvis_adapter.builtin.qq.convert import event_to_message
+from jarvis_adapter.builtin.qq.onebot import (
     build_message_segments,
     build_voice_segments,
     media_attachments,

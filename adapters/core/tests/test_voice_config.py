@@ -14,14 +14,14 @@ from pathlib import Path
 
 import pytest
 
-from nexus_adapter.config import AudioConfig, load_config
-from nexus_adapter.message import (
+from jarvis_adapter.config import AudioConfig, load_config
+from jarvis_adapter.message import (
     MEDIA_KINDS,
     IncomingMessage,
     MediaAttachment,
     OutgoingMessage,
 )
-from nexus_adapter.router import (
+from jarvis_adapter.router import (
     DEFAULT_VOICE_REPLY,
     VOICE_REPLY_MODES,
     BehaviorConfig,
@@ -133,7 +133,7 @@ class TestVoiceReplyParsing:
 
     def test_from_env(self) -> None:
         cfg = load_config(
-            None, env={"NEXUS_ADAPTER__CORE__BEHAVIOR__VOICE_REPLY": "always"}
+            None, env={"jarvis_adapter__CORE__BEHAVIOR__VOICE_REPLY": "always"}
         )
         assert cfg.core.behavior.voice_reply == "always"
 
@@ -149,7 +149,7 @@ class TestVoiceReplyParsing:
         cfg = load_config(
             None,
             env={
-                "NEXUS_ADAPTER__CORE__BEHAVIOR__VOICE_REPLY": "when-input-is-voice"
+                "jarvis_adapter__CORE__BEHAVIOR__VOICE_REPLY": "when-input-is-voice"
             },
         )
         assert cfg.core.behavior.voice_reply == "when_input_is_voice"
@@ -216,9 +216,9 @@ tts_voice = "zhide"
         cfg = load_config(
             None,
             env={
-                "NEXUS_ADAPTER__CORE__AUDIO__STT_ENABLED": "0",
-                "NEXUS_ADAPTER__CORE__AUDIO__MAX_AUDIO_BYTES": "2048",
-                "NEXUS_ADAPTER__CORE__AUDIO__TTS_VOICE": "alloy",
+                "jarvis_adapter__CORE__AUDIO__STT_ENABLED": "0",
+                "jarvis_adapter__CORE__AUDIO__MAX_AUDIO_BYTES": "2048",
+                "jarvis_adapter__CORE__AUDIO__TTS_VOICE": "alloy",
             },
         )
         assert cfg.core.audio.stt_enabled is False

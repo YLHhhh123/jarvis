@@ -1,4 +1,4 @@
-"""QQ 插件（``nexus_adapter/builtin/qq/``）测试。
+"""QQ 插件（``jarvis_adapter/builtin/qq/``）测试。
 
 两层：
 
@@ -19,13 +19,13 @@ from typing import Any
 
 import pytest
 
-from nexus_adapter.context import PluginContext, make_plugin_logger
-from nexus_adapter.manager import PluginManager, read_manifest
-from nexus_adapter.message import IncomingMessage, OutgoingMessage
+from jarvis_adapter.context import PluginContext, make_plugin_logger
+from jarvis_adapter.manager import PluginManager, read_manifest
+from jarvis_adapter.message import IncomingMessage, OutgoingMessage
 
-from nexus_adapter.builtin.qq.adapter import QQAdapter
-from nexus_adapter.builtin.qq.convert import event_to_message
-from nexus_adapter.builtin.qq.onebot import (
+from jarvis_adapter.builtin.qq.adapter import QQAdapter
+from jarvis_adapter.builtin.qq.convert import event_to_message
+from jarvis_adapter.builtin.qq.onebot import (
     build_message_segments,
     event_timestamp_ms,
     id_str,
@@ -853,7 +853,7 @@ async def test_group_prefix_config_is_used() -> None:
 def test_manifest_matches_class() -> None:
     from pathlib import Path
 
-    plugin_dir = Path(__file__).resolve().parent.parent / "nexus_adapter" / "builtin" / "qq"
+    plugin_dir = Path(__file__).resolve().parent.parent / "jarvis_adapter" / "builtin" / "qq"
     manifest = read_manifest(plugin_dir)
 
     assert manifest.name == "qq"
@@ -876,13 +876,13 @@ def test_manifest_matches_class() -> None:
 def test_framework_can_discover_builtin_qq() -> None:
     """框架的目录扫描能认出这个插件（真实走一遍 plugin.toml + 动态导入）。
 
-    注意：框架把内置插件加载到合成包 ``_nexus_plugin_qq`` 下，所以它拿到的
+    注意：框架把内置插件加载到合成包 ``_JARVIS_plugin_qq`` 下，所以它拿到的
     ``QQAdapter`` 类对象与本文件顶部静态 import 的那个**不是同一个对象**
     （同一个源文件被导入了两次）。这里因此断言「是 AdapterPlugin 子类且
     名字/版本正确」，而不是 ``issubclass(cls, QQAdapter)``。
     插件代码不能依赖类的跨路径身份——这条限制写在 README 的已知限制里。
     """
-    from nexus_adapter.plugin import AdapterPlugin
+    from jarvis_adapter.plugin import AdapterPlugin
 
     manager = PluginManager(include_entry_points=False)
     infos = manager.discover()
@@ -900,7 +900,7 @@ def test_framework_can_discover_builtin_qq() -> None:
 
 
 def test_framework_can_load_with_valid_config() -> None:
-    from nexus_adapter.plugin import AdapterPlugin
+    from jarvis_adapter.plugin import AdapterPlugin
 
     manager = PluginManager(include_entry_points=False)
     manager.discover()
@@ -913,7 +913,7 @@ def test_framework_can_load_with_valid_config() -> None:
 
 
 def test_framework_rejects_missing_access_token() -> None:
-    from nexus_adapter.errors import ConfigError
+    from jarvis_adapter.errors import ConfigError
 
     manager = PluginManager(include_entry_points=False)
     manager.discover()

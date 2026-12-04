@@ -1,4 +1,4 @@
-"""Discord 插件（``nexus_adapter/builtin/discord/``）测试。
+"""Discord 插件（``jarvis_adapter/builtin/discord/``）测试。
 
 四层，全部 **mock，不需要真 token**：
 
@@ -26,21 +26,21 @@ from typing import Any, Mapping
 
 import pytest
 
-from nexus_adapter.context import PluginContext, make_plugin_logger
-from nexus_adapter.manager import PluginManager, read_manifest
-from nexus_adapter.message import IncomingMessage, OutgoingMessage
+from jarvis_adapter.context import PluginContext, make_plugin_logger
+from jarvis_adapter.manager import PluginManager, read_manifest
+from jarvis_adapter.message import IncomingMessage, OutgoingMessage
 
-from nexus_adapter.builtin.discord import convert as conv
-from nexus_adapter.builtin.discord.adapter import DiscordAdapter
-from nexus_adapter.builtin.discord.api import (
+from jarvis_adapter.builtin.discord import convert as conv
+from jarvis_adapter.builtin.discord.adapter import DiscordAdapter
+from jarvis_adapter.builtin.discord.api import (
     ChannelRateLimiter,
     DiscordAPI,
     DiscordAPIError,
     DiscordAuthError,
     DiscordForbiddenError,
 )
-from nexus_adapter.builtin.discord.convert import message_to_incoming, parse_allowed_channels
-from nexus_adapter.builtin.discord.gateway import (
+from jarvis_adapter.builtin.discord.convert import message_to_incoming, parse_allowed_channels
+from jarvis_adapter.builtin.discord.gateway import (
     DEFAULT_INTENTS,
     INTENT_DIRECT_MESSAGES,
     INTENT_GUILD_MESSAGES,
@@ -541,7 +541,7 @@ async def test_api_send_success() -> None:
     call = rest.calls[-1]
     assert call["path"] == f"/channels/{CHANNEL_ID}/messages"
     assert call["auth"] == f"Bot {BOT_TOKEN}"
-    assert "nexus" in call["ua"].lower() or "discordbot" in call["ua"].lower()
+    assert "Jarvis" in call["ua"].lower() or "discordbot" in call["ua"].lower()
     assert call["body"] == {"content": "hi"}
 
 
@@ -1320,7 +1320,7 @@ def test_manifest_matches_class() -> None:
     from pathlib import Path
 
     plugin_dir = (
-        Path(__file__).resolve().parent.parent / "nexus_adapter" / "builtin" / "discord"
+        Path(__file__).resolve().parent.parent / "jarvis_adapter" / "builtin" / "discord"
     )
     manifest = read_manifest(plugin_dir)
 
@@ -1338,7 +1338,7 @@ def test_manifest_matches_class() -> None:
 
 def test_framework_can_discover_builtin_discord() -> None:
     """框架的目录扫描能认出这个插件（真实走一遍 plugin.toml + 动态导入）。"""
-    from nexus_adapter.plugin import AdapterPlugin
+    from jarvis_adapter.plugin import AdapterPlugin
 
     manager = PluginManager(include_entry_points=False)
     infos = manager.discover()
@@ -1365,7 +1365,7 @@ def test_framework_can_load_with_valid_config() -> None:
 
 
 def test_framework_rejects_missing_token() -> None:
-    from nexus_adapter.errors import ConfigError
+    from jarvis_adapter.errors import ConfigError
 
     manager = PluginManager(include_entry_points=False)
     manager.discover()

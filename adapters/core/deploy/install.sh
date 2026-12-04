@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Nexus 适配器一键安装（Linux）
+# Jarvis 适配器一键安装（Linux）
 #
 # 用法：
 #   sudo ./install.sh                              交互式（全部默认值）
-#   sudo ./install.sh --prefix /opt/nexus-adapter --user nexus
+#   sudo ./install.sh --prefix /opt/jarvis-adapter --user Jarvis
 #   sudo ./install.sh --platform telegram          只装某个平台的依赖
 #   sudo ./install.sh --platform qq,telegram       装多个
 #   sudo ./install.sh --platform all               全部内置插件
 #
 # 参数：
-#   --prefix DIR     安装根目录            默认 /opt/nexus-adapter
-#   --user NAME      运行用户              默认 nexus
-#   --etc-dir DIR    配置目录              默认 /etc/nexus-adapter
-#   --state-dir DIR  状态/日志目录          默认 /var/lib/nexus-adapter
+#   --prefix DIR     安装根目录            默认 /opt/jarvis-adapter
+#   --user NAME      运行用户              默认 Jarvis
+#   --etc-dir DIR    配置目录              默认 /etc/jarvis-adapter
+#   --state-dir DIR  状态/日志目录          默认 /var/lib/jarvis-adapter
 #   --unit-dir DIR   systemd unit 目录      默认 /etc/systemd/system
 #   --platform P     额外依赖的平台，逗号分隔（qq / telegram / discord / wecom / ilink / all）
 #   --python BIN     用什么 Python 建 venv   默认 python3
@@ -46,14 +46,14 @@ readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # deploy/ 的父目录就是适配器源码根（adapters/core）
 readonly SRC_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
-readonly SVC_NAME="nexus-adapter"
+readonly SVC_NAME="jarvis-adapter"
 readonly PY_MIN_MAJOR=3
 readonly PY_MIN_MINOR=11
 
-PREFIX="/opt/nexus-adapter"
-RUN_USER="nexus"
-ETC_DIR="/etc/nexus-adapter"
-STATE_DIR="/var/lib/nexus-adapter"
+PREFIX="/opt/jarvis-adapter"
+RUN_USER="Jarvis"
+ETC_DIR="/etc/jarvis-adapter"
+STATE_DIR="/var/lib/jarvis-adapter"
 UNIT_DIR="/etc/systemd/system"
 PLATFORMS=""
 PYTHON="python3"
@@ -131,8 +131,8 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 ok "以 root 运行"
 
-# 源码完整性：缺 nexus_adapter/ 说明这份 install.sh 没跟代码放在一起。
-[ -d "$SRC_ROOT/nexus_adapter" ] || die "找不到 $SRC_ROOT/nexus_adapter（install.sh 必须放在 adapters/core/deploy/ 下）"
+# 源码完整性：缺 jarvis_adapter/ 说明这份 install.sh 没跟代码放在一起。
+[ -d "$SRC_ROOT/jarvis_adapter" ] || die "找不到 $SRC_ROOT/jarvis_adapter（install.sh 必须放在 adapters/core/deploy/ 下）"
 [ -f "$SRC_ROOT/requirements.txt" ] || die "找不到 $SRC_ROOT/requirements.txt"
 ok "源码目录 $SRC_ROOT"
 
@@ -191,9 +191,9 @@ tar -C "$SRC_ROOT" -cf - \
     --exclude='__pycache__' \
     --exclude='.pytest_cache' \
     --exclude='*.pyc' \
-    nexus_adapter requirements.txt pyproject.toml 2>/dev/null \
+    jarvis_adapter requirements.txt pyproject.toml 2>/dev/null \
     | tar -C "$APP_DIR" -xf -
-ok "已复制 nexus_adapter / requirements.txt / pyproject.toml"
+ok "已复制 jarvis_adapter / requirements.txt / pyproject.toml"
 
 # 文档也跟着装过去：unit 的 Documentation= 指向它，出问题时 `systemctl status`
 # 会打印可点开的路径，不必回仓库找。
@@ -203,7 +203,7 @@ if [ -f "$SCRIPT_DIR/README.md" ]; then
 fi
 
 # 旧版残留的 pyc 不清会让 Python 加载到过期字节码（升级后行为不一致）。
-find "$APP_DIR/nexus_adapter" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+find "$APP_DIR/jarvis_adapter" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # 2. 虚拟环境
@@ -239,7 +239,7 @@ else
     # 写的是「已经有的包」，重复安装无害，但能证明依赖面没漏。
     install_platform_deps() {
         local plat="$1"
-        local req="$APP_DIR/nexus_adapter/builtin/$plat/requirements.txt"
+        local req="$APP_DIR/jarvis_adapter/builtin/$plat/requirements.txt"
         if [ ! -f "$req" ]; then
             info "$plat：没有 requirements.txt（零额外依赖）"
             return 0
@@ -302,7 +302,7 @@ done
 
 # 配置目录 750：里面有 bot_token / corp_secret，不能让同机其他用户读。
 # 但**属主必须是运行用户** —— 目录 0750 且属主 root:root 时，
-# nexus 用户连 cd 都做不到，配置读不到，进程会「配置文件不存在，用默认配置」
+# Jarvis 用户连 cd 都做不到，配置读不到，进程会「配置文件不存在，用默认配置」
 # 静默跑起来（日志里只有一条 WARNING）。这类故障现象是「配了 token 但没生效」。
 chmod 0750 "$CONF_DIR" "$STATE_DIR" 2>/dev/null || true
 chown -R "$RUN_USER:$RUN_USER" "$CONF_DIR" 2>/dev/null || true
@@ -336,17 +336,17 @@ if [ -f "$ENV_FILE" ]; then
     ok "$ENV_FILE 已存在，保留原样"
 else
     cat > "$ENV_FILE" <<'ENVEOF'
-# Nexus 适配器运行期环境变量（systemd EnvironmentFile 读取）
+# Jarvis 适配器运行期环境变量（systemd EnvironmentFile 读取）
 # 权限 600、属主是运行用户，因为它可能含 bot_token。
 #
 # 覆盖规则：环境变量 > config.toml > 内置默认值。
 # 分隔用双下划线走层级，单下划线留在字段名里：
-#   NEXUS_ADAPTER__CORE__NEXUS__BASE_URL=http://127.0.0.1:8787
-#   NEXUS_ADAPTER__CORE__BEHAVIOR__MAX_CONCURRENCY=16
-#   NEXUS_ADAPTER__ADAPTERS__QQ__ACCESS_TOKEN=xxxx
-#   NEXUS_ADAPTER__ADAPTERS__TELEGRAM__BOT_TOKEN=123:abc
+#   jarvis_adapter__CORE__JARVIS__BASE_URL=http://127.0.0.1:8787
+#   jarvis_adapter__CORE__BEHAVIOR__MAX_CONCURRENCY=16
+#   jarvis_adapter__ADAPTERS__QQ__ACCESS_TOKEN=xxxx
+#   jarvis_adapter__ADAPTERS__TELEGRAM__BOT_TOKEN=123:abc
 #
-# 改完记得：sudo systemctl restart nexus-adapter
+# 改完记得：sudo systemctl restart jarvis-adapter
 ENVEOF
     chmod 0600 "$ENV_FILE"
     chown "$RUN_USER:$RUN_USER" "$ENV_FILE" 2>/dev/null || true
@@ -358,7 +358,7 @@ fi
 # ---------------------------------------------------------------------------
 log "systemd"
 
-UNIT_SRC="$SCRIPT_DIR/nexus-adapter.service"
+UNIT_SRC="$SCRIPT_DIR/jarvis-adapter.service"
 UNIT_DST="$UNIT_DIR/$SVC_NAME.service"
 
 # 两件事分开判断，否则在容器/CI 里没法演练：
@@ -368,18 +368,18 @@ HAS_SYSTEMD=0
 command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && HAS_SYSTEMD=1
 
 if [ ! -f "$UNIT_SRC" ]; then
-    warn "包里没有 nexus-adapter.service，跳过"
+    warn "包里没有 jarvis-adapter.service，跳过"
 else
     [ -d "$UNIT_DIR" ] || { mkdir -p "$UNIT_DIR"; ok "创建 $UNIT_DIR"; }
 
     # unit 里的路径依赖 --prefix / --user / --etc-dir / --state-dir，装之前按实际值改写。
-    # 直接拷原文会让 ExecStart 永远指向 /opt/nexus-adapter —— 换成别的前缀时
+    # 直接拷原文会让 ExecStart 永远指向 /opt/jarvis-adapter —— 换成别的前缀时
     # 服务根本起不来，且报错（203/EXEC）不指向根因。
     tmp_unit="$(mktemp)"
     sed -e "s|^User=.*|User=$RUN_USER|" \
         -e "s|^Group=.*|Group=$RUN_USER|" \
         -e "s|^WorkingDirectory=.*|WorkingDirectory=$STATE_DIR|" \
-        -e "s|^ExecStart=.*|ExecStart=$VENV_PY -m nexus_adapter.main --config $CONF|" \
+        -e "s|^ExecStart=.*|ExecStart=$VENV_PY -m jarvis_adapter.main --config $CONF|" \
         -e "s|^EnvironmentFile=.*|EnvironmentFile=-$ENV_FILE|" \
         -e "s|^Environment=PYTHONPATH=.*|Environment=PYTHONPATH=$APP_DIR|" \
         -e "s|^ReadWritePaths=.*|ReadWritePaths=$STATE_DIR|" \
@@ -420,7 +420,7 @@ log "安装完成"
 # 用目标 venv 跑一次 --list-plugins 做冒烟：装完的这份代码必须能被导入。
 # PYTHONPATH 与 unit 里同一个口径 —— 代码在 $APP_DIR，不在 site-packages。
 if [ "$SKIP_DEPS" -eq 0 ]; then
-    if SMOKE="$(PYTHONPATH="$APP_DIR" "$VENV_PY" -m nexus_adapter.main --list-plugins 2>&1)"; then
+    if SMOKE="$(PYTHONPATH="$APP_DIR" "$VENV_PY" -m jarvis_adapter.main --list-plugins 2>&1)"; then
         N_PLUGINS="$(printf '%s\n' "$SMOKE" | grep -cE '^(qq|telegram|discord|wecom|ilink)[[:space:]]' || true)"
         ok "冒烟通过：$N_PLUGINS 个内置插件可发现（PYTHONPATH=$APP_DIR）"
     else
@@ -448,15 +448,15 @@ ${C_CYN}下一步（按顺序）${C_RST}
        企业微信 [adapters.wecom]    corp_id / corp_secret / agent_id / callback_token / encoding_aes_key
        iLink    [adapters.ilink]    login_mode = "qrcode" 后看日志扫码
 
-  2) 指向 Nexus（默认已是 http://127.0.0.1:8787）
-       [core.nexus] base_url = "http://127.0.0.1:8787"
+  2) 指向 Jarvis（默认已是 http://127.0.0.1:8787）
+       [core.Jarvis] base_url = "http://127.0.0.1:8787"
 
   3) 只校验配置、不启动
-       sudo -u $RUN_USER env PYTHONPATH=$APP_DIR $VENV_PY -m nexus_adapter.main \\
+       sudo -u $RUN_USER env PYTHONPATH=$APP_DIR $VENV_PY -m jarvis_adapter.main \\
             --config $CONF --check-config
 
   4) 列一下插件（确认 enabled 状态）
-       sudo -u $RUN_USER env PYTHONPATH=$APP_DIR $VENV_PY -m nexus_adapter.main \\
+       sudo -u $RUN_USER env PYTHONPATH=$APP_DIR $VENV_PY -m jarvis_adapter.main \\
             --config $CONF --list-plugins
 
   5) 启动

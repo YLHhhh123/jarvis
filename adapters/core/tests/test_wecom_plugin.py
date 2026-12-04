@@ -1,4 +1,4 @@
-"""企业微信插件（``nexus_adapter/builtin/wecom/``）测试。
+"""企业微信插件（``jarvis_adapter/builtin/wecom/``）测试。
 
 四层，与四个模块一一对应：
 
@@ -38,26 +38,26 @@ from typing import Any
 import pytest
 from aiohttp import web
 
-from nexus_adapter.context import PluginContext, make_plugin_logger
-from nexus_adapter.errors import AdapterError
-from nexus_adapter.manager import PluginManager, read_manifest
-from nexus_adapter.message import IncomingMessage, OutgoingMessage
+from jarvis_adapter.context import PluginContext, make_plugin_logger
+from jarvis_adapter.errors import AdapterError
+from jarvis_adapter.manager import PluginManager, read_manifest
+from jarvis_adapter.message import IncomingMessage, OutgoingMessage
 
-from nexus_adapter.builtin.wecom.adapter import DEFAULT_PATH, WeComAdapter
-from nexus_adapter.builtin.wecom.api import (
+from jarvis_adapter.builtin.wecom.adapter import DEFAULT_PATH, WeComAdapter
+from jarvis_adapter.builtin.wecom.api import (
     TOKEN_TTL_SECONDS,
     TokenError,
     WeComApi,
     WeComApiError,
     WeComRateLimited,
 )
-from nexus_adapter.builtin.wecom.convert import (
+from jarvis_adapter.builtin.wecom.convert import (
     CallbackXmlError,
     parse_callback_envelope,
     parse_plain_message,
     xml_to_message,
 )
-from nexus_adapter.builtin.wecom.crypto import (
+from jarvis_adapter.builtin.wecom.crypto import (
     CryptoError,
     DecryptError,
     SignatureError,
@@ -1568,7 +1568,7 @@ def test_manifest_matches_class() -> None:
 
     plugin_dir = (
         Path(__file__).resolve().parent.parent
-        / "nexus_adapter"
+        / "jarvis_adapter"
         / "builtin"
         / "wecom"
     )
@@ -1602,7 +1602,7 @@ def test_manifest_matches_class() -> None:
 def test_framework_can_discover_builtin_wecom() -> None:
     """框架的目录扫描能认出这个插件（真实走一遍 plugin.toml + 动态导入）。
 
-    注意与 QQ 插件相同：框架通过合成包 ``_nexus_plugin_wecom`` 加载，
+    注意与 QQ 插件相同：框架通过合成包 ``_JARVIS_plugin_wecom`` 加载，
     拿到的类对象与本文件静态 import 的不是同一个，所以断言名字而不是身份。
     """
     manager = PluginManager(include_entry_points=False)
@@ -1635,7 +1635,7 @@ def test_framework_can_load_with_valid_config() -> None:
 
 
 def test_framework_rejects_missing_corp_secret() -> None:
-    from nexus_adapter.errors import ConfigError
+    from jarvis_adapter.errors import ConfigError
 
     manager = PluginManager(include_entry_points=False)
     manager.discover()

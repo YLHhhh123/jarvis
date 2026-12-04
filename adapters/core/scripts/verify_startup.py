@@ -1,4 +1,4 @@
-"""启动 / 收尾实测：真跑 ``python -m nexus_adapter.main``，再发 SIGTERM。
+"""启动 / 收尾实测：真跑 ``python -m jarvis_adapter.main``，再发 SIGTERM。
 
 验证的是 ``main.py`` 的流程编排（读配置 → 发现 → 校验 → 启动 → 等信号 →
 stop_all）以及日志落盘，而不是任何单元逻辑。
@@ -23,7 +23,7 @@ CORE = Path(__file__).resolve().parent.parent
 
 
 def main() -> int:
-    work = Path(tempfile.mkdtemp(prefix="nexus-startup-"))
+    work = Path(tempfile.mkdtemp(prefix="Jarvis-startup-"))
     log_file = work / "run.log"
     conf = work / "config.toml"
     conf.write_text(
@@ -32,7 +32,7 @@ def main() -> int:
             [core.behavior]
             max_reply_chars = 300
 
-            [core.nexus]
+            [core.Jarvis]
             base_url = "http://127.0.0.1:1"   # 故意指一个没人听的端口
             connect_timeout_seconds = 1
             timeout_seconds = 2
@@ -53,9 +53,9 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    print("$ python -m nexus_adapter.main --config config.toml")
+    print("$ python -m jarvis_adapter.main --config config.toml")
     proc = subprocess.Popen(
-        [sys.executable, "-m", "nexus_adapter.main", "--config", str(conf)],
+        [sys.executable, "-m", "jarvis_adapter.main", "--config", str(conf)],
         cwd=str(CORE),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

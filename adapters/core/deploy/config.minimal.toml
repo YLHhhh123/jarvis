@@ -1,5 +1,5 @@
 # =============================================================================
-# Nexus 适配器 —— 最小可用配置（只配一个平台）
+# jarvis 适配器 —— 最小可用配置（只配一个平台）
 # =============================================================================
 #
 # 目标：**改两行就能跑**。只接了 Telegram，因为它不需要公网、
@@ -9,19 +9,19 @@
 # （安装脚本只在配置不存在时才写，所以直接重跑 install.sh 是安全的）。
 #
 # 复制成 config.toml：
-#   sudo install -m 0640 -o nexus -g nexus config.minimal.toml \
-#        /etc/nexus-adapter/config.toml
+#   sudo install -m 0640 -o jarvis -g jarvis config.minimal.toml \
+#        /etc/jarvis-adapter/config.toml
 #
 # 然后只改这一行：
 #   bot_token = "123456789:AAH..."     ← 从 @BotFather 拿
 #
 # 校验（不启动）：
-#   sudo -u nexus /opt/nexus-adapter/venv/bin/python -m nexus_adapter.main \
-#        --config /etc/nexus-adapter/config.toml --check-config
+#   sudo -u jarvis /opt/jarvis-adapter/venv/bin/python -m jarvis_adapter.main \
+#        --config /etc/jarvis-adapter/config.toml --check-config
 # =============================================================================
 
-[core.nexus]
-# Nexus HTTP 服务。同机部署就是它。
+[core.jarvis]
+# jarvis HTTP 服务。同机部署就是它。
 base_url = "http://127.0.0.1:8787"
 timeout_seconds = 180
 connect_timeout_seconds = 5

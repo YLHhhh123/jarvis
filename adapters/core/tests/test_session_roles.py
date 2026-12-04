@@ -15,9 +15,9 @@
 
 from __future__ import annotations
 
-from nexus_adapter.identity import MemberDirectory
-from nexus_adapter.message import IncomingMessage, MemberRole
-from nexus_adapter.session import (
+from jarvis_adapter.identity import MemberDirectory
+from jarvis_adapter.message import IncomingMessage, MemberRole
+from jarvis_adapter.session import (
     ROLE_LABELS,
     format_context,
     format_for_brain,

@@ -15,10 +15,10 @@ __pycache__/
 *.egg-info/
 
 # 本地配置（含密钥）
-nexus.toml
-!nexus.toml.example
-adapter-config.toml
-!adapter-config.toml.example
+jarvis.toml
+!jarvis.toml.example
+jarvis-adapter.toml
+!jarvis-adapter.toml.example
 config.toml
 !config.toml.example
 *.env
@@ -57,3 +57,18 @@ _*.py
 _*.txt
 _run_*
 *.bat
+
+# 调试与研究目录
+/_e2e
+/_plugindoc_verify
+/_research
+/_verify
+
+# 临时构建辅助
+.tmp_*
+*.a
+
+
+# 调试残留
+dt-test/
+

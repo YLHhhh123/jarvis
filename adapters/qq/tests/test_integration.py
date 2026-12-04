@@ -5,8 +5,8 @@
     WS 客户端（扮演 NapCat）
         → QQServer（真实 Quart/hypercorn，127.0.0.1 随机端口）
         → Dispatcher（真实并发控制）
-        → NexusClient（真实 aiohttp）
-        → 假 Nexus HTTP 服务（127.0.0.1 随机端口）
+        → JarvisClient（真实 aiohttp）
+        → 假 Jarvis HTTP 服务（127.0.0.1 随机端口）
 
 除了"模型"是假的，其余全是真的。这一层能抓到单元测试抓不到的问题：
 头部格式、JSON 编解码、echo 匹配、错误传播。
@@ -23,28 +23,28 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from nexus_qq_adapter.config import (
+from JARVIS_qq_adapter.config import (
     AppConfig,
     BehaviorConfig,
-    NexusConfig,
+    JarvisConfig,
     ServerConfig,
 )
-from nexus_qq_adapter.dispatcher import Dispatcher
-from nexus_qq_adapter.nexus_client import NexusClient
-from nexus_qq_adapter.server import QQServer
+from JARVIS_qq_adapter.dispatcher import Dispatcher
+from JARVIS_qq_adapter.JARVIS_client import JarvisClient
+from JARVIS_qq_adapter.server import QQServer
 
 TOKEN = "YOUR_ONEBOT_ACCESS_TOKEN"
 
 
 # --------------------------------------------------------------------------- #
-# 假 Nexus
+# 假 Jarvis
 # --------------------------------------------------------------------------- #
 
 
 class FakeBrain:
-    """记录请求并返回固定回复的假 Nexus。"""
+    """记录请求并返回固定回复的假 Jarvis。"""
 
-    def __init__(self, reply: str = "这是 Nexus 的回复") -> None:
+    def __init__(self, reply: str = "这是 Jarvis 的回复") -> None:
         self.reply = reply
         self.requests: list[dict] = []
         self.fail_status: int | None = None
@@ -90,7 +90,7 @@ async def wait_port(port: int, timeout: float = 10.0) -> None:
 
 
 class EndToEnd:
-    def __init__(self, *, reply: str = "这是 Nexus 的回复",
+    def __init__(self, *, reply: str = "这是 Jarvis 的回复",
                  behavior: BehaviorConfig | None = None,
                  fail_status: int | None = None) -> None:
         self.brain = FakeBrain(reply)
@@ -99,27 +99,27 @@ class EndToEnd:
         self.behavior = behavior or BehaviorConfig()
         self.port = self.ws_port
 
-        self._nexus_server: TestServer | None = None
+        self._JARVIS_server: TestServer | None = None
         self._ws_task: asyncio.Task | None = None
         self._shutdown = asyncio.Event()
         self.server: QQServer | None = None
         self.dispatcher: Dispatcher | None = None
-        self.nexus: NexusClient | None = None
+        self.Jarvis: JarvisClient | None = None
         self.actions: list[dict] = []
 
     async def start(self) -> None:
         app = web.Application()
         app.router.add_post("/v1/chat", self.brain.chat)
         app.router.add_get("/v1/health", self.brain.health)
-        self._nexus_server = TestServer(app)
-        await self._nexus_server.start_server()
-        base = str(self._nexus_server.make_url("")).rstrip("/")
+        self._JARVIS_server = TestServer(app)
+        await self._JARVIS_server.start_server()
+        base = str(self._JARVIS_server.make_url("")).rstrip("/")
 
         cfg = AppConfig(
             server=ServerConfig(
                 bind="127.0.0.1", port=self.ws_port, path="/ws", access_token=TOKEN
             ),
-            nexus=NexusConfig(
+            Jarvis=JarvisConfig(
                 base_url=base,
                 timeout_seconds=10.0,
                 connect_timeout_seconds=2.0,
@@ -129,11 +129,11 @@ class EndToEnd:
             behavior=self.behavior,
         )
 
-        self.nexus = NexusClient(cfg.nexus)
+        self.Jarvis = JarvisClient(cfg.Jarvis)
         self.server = QQServer(cfg, on_event=self._route)
         self.dispatcher = Dispatcher(
             behavior=cfg.behavior,
-            backend=self.nexus,
+            backend=self.Jarvis,
             sender=self.server,
         )
 
@@ -164,10 +164,10 @@ class EndToEnd:
                 await asyncio.wait_for(self._ws_task, timeout=10)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 self._ws_task.cancel()
-        if self.nexus is not None:
-            await self.nexus.close()
-        if self._nexus_server is not None:
-            await self._nexus_server.close()
+        if self.Jarvis is not None:
+            await self.Jarvis.close()
+        if self._JARVIS_server is not None:
+            await self._JARVIS_server.close()
 
 
 @pytest.fixture
@@ -261,7 +261,7 @@ async def test_private_message_full_roundtrip(e2e: EndToEnd) -> None:
             )
             actions = await drive(ws, expect_sends=1)
 
-    # Nexus 收到了正确的契约
+    # Jarvis 收到了正确的契约
     assert len(e2e.brain.requests) == 1
     req = e2e.brain.requests[0]
     assert req["session_id"] == "qq:private:10001"
@@ -274,7 +274,7 @@ async def test_private_message_full_roundtrip(e2e: EndToEnd) -> None:
     assert actions[0]["action"] == "send_msg"
     assert actions[0]["params"]["message_type"] == "private"
     assert actions[0]["params"]["user_id"] == 10001
-    assert actions[0]["params"]["message"][0]["data"]["text"] == "这是 Nexus 的回复"
+    assert actions[0]["params"]["message"][0]["data"]["text"] == "这是 Jarvis 的回复"
 
 
 async def test_group_at_message_roundtrip(e2e: EndToEnd) -> None:
@@ -308,7 +308,7 @@ async def test_group_at_message_roundtrip(e2e: EndToEnd) -> None:
 
     req = e2e.brain.requests[0]
     assert req["session_id"] == "qq:group:888888"
-    # 群聊必须带发言者前缀，否则 Nexus 不知道谁在说话
+    # 群聊必须带发言者前缀，否则 Jarvis 不知道谁在说话
     assert req["text"] == "[张三(10001)] @小助手 今天天气"
 
     assert actions[0]["params"]["message_type"] == "group"
@@ -508,7 +508,7 @@ async def test_invalid_json_does_not_break_stream(e2e: EndToEnd) -> None:
 
 async def test_health_probe_via_client(e2e: EndToEnd) -> None:
     """适配器启动时的探活逻辑。"""
-    assert e2e.nexus is not None
-    health = await e2e.nexus.health()
+    assert e2e.Jarvis is not None
+    health = await e2e.Jarvis.health()
     assert health.ok is True
     assert health.version == "0.1.0"

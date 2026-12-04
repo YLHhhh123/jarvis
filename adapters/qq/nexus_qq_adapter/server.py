@@ -84,7 +84,7 @@ class ConnectionState:
 class QQServer(CQHttp, MessageSender):
     """反向 WS 服务端 + 发送实现。
 
-    同时实现 :class:`~nexus_qq_adapter.dispatcher.MessageSender`，这样
+    同时实现 :class:`~JARVIS_qq_adapter.dispatcher.MessageSender`，这样
     dispatcher 只依赖一个对象就能把消息发回去。
     """
 
@@ -103,9 +103,9 @@ class QQServer(CQHttp, MessageSender):
         self._previous_handler: Any = None
 
         super().__init__(
-            import_name="nexus_qq_adapter",
+            import_name="JARVIS_qq_adapter",
             access_token=None,  # 校验自己接管，见 _check_token
-            api_timeout_sec=config.nexus.timeout_seconds,
+            api_timeout_sec=config.Jarvis.timeout_seconds,
         )
 
         if config.server.path != "/ws":

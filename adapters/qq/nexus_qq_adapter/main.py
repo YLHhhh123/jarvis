@@ -1,14 +1,14 @@
-"""入口：装配配置、日志、Nexus 客户端、分发器、WebSocket 服务端并跑起来。
+"""入口：装配配置、日志、Jarvis 客户端、分发器、WebSocket 服务端并跑起来。
 
 启动顺序是刻意的：
 
 1. **先装日志**，后面任何一步出错都能被记录。
 2. **再读配置**，配置错了立刻退出（退出码 2），不留半启动状态。
-3. **探一次 Nexus 健康**。探不通不退出——Nexus 可能正在滚动发布，适配器先起来
+3. **探一次 Jarvis 健康**。探不通不退出——Jarvis 可能正在滚动发布，适配器先起来
    等着更合理。但要在日志里明确写出来，否则「QQ 不回话」会被当成适配器的问题。
 4. **最后起 WS 服务**。NapCat 会自己重连，早一秒晚一秒没有影响。
 
-停止时：先停看门狗、关 Nexus 连接池、再关 ASGI 服务。顺序反了会在关闭过程中
+停止时：先停看门狗、关 Jarvis 连接池、再关 ASGI 服务。顺序反了会在关闭过程中
 打出成片的 "session is closed"。
 """
 
@@ -24,10 +24,10 @@ from typing import Any
 
 from .config import AppConfig, load_config
 from .dispatcher import Dispatcher
-from .nexus_client import NexusClient, NexusError
+from .JARVIS_client import JarvisClient, JarvisError
 from .server import QQServer
 
-logger = logging.getLogger("nexus_qq_adapter")
+logger = logging.getLogger("JARVIS_qq_adapter")
 
 
 # --------------------------------------------------------------------------- #
@@ -79,11 +79,11 @@ class AdapterApp:
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
-        self.nexus = NexusClient(config.nexus)
+        self.Jarvis = JarvisClient(config.Jarvis)
         self.server = QQServer(config, on_event=self._on_event)
         self.dispatcher = Dispatcher(
             behavior=config.behavior,
-            backend=self.nexus,
+            backend=self.Jarvis,
             sender=self.server,
         )
         self._shutdown = asyncio.Event()
@@ -125,29 +125,29 @@ class AdapterApp:
 
     # -- 生命周期 ---------------------------------------------------------- #
 
-    async def probe_nexus(self) -> bool:
+    async def probe_Jarvis(self) -> bool:
         """启动时探一次健康。失败只记日志，不阻断启动。"""
-        base = self.config.nexus.base_url
+        base = self.config.Jarvis.base_url
         try:
-            health = await asyncio.wait_for(self.nexus.health(), timeout=10.0)
-        except (NexusError, asyncio.TimeoutError) as exc:
+            health = await asyncio.wait_for(self.Jarvis.health(), timeout=10.0)
+        except (JarvisError, asyncio.TimeoutError) as exc:
             logger.warning(
-                "Nexus 健康检查失败（%s）：%s。适配器仍会启动，"
-                "但在 Nexus 恢复前 QQ 消息不会得到回复。",
+                "Jarvis 健康检查失败（%s）：%s。适配器仍会启动，"
+                "但在 Jarvis 恢复前 QQ 消息不会得到回复。",
                 base,
                 exc,
             )
             return False
         if health.ok:
-            logger.info("Nexus 就绪：%s", health.describe())
+            logger.info("Jarvis 就绪：%s", health.describe())
         else:
-            logger.warning("Nexus 健康检查返回 ok=false：%s", health.describe())
+            logger.warning("Jarvis 健康检查返回 ok=false：%s", health.describe())
         return health.ok
 
     async def run(self) -> None:
         cfg = self.config
-        logger.info("Nexus QQ 适配器启动 %s", cfg.describe())
-        await self.probe_nexus()
+        logger.info("Jarvis QQ 适配器启动 %s", cfg.describe())
+        await self.probe_Jarvis()
 
         app = self.server.server_app
         loop = asyncio.get_running_loop()
@@ -183,7 +183,7 @@ class AdapterApp:
     async def close(self) -> None:
         logger.info("正在关闭：%s", self.dispatcher.stats.snapshot())
         await self.server.shutdown()
-        await self.nexus.close()
+        await self.Jarvis.close()
         logger.info("已关闭")
 
     def request_shutdown(self) -> None:
@@ -207,8 +207,8 @@ def _notice_line(payload: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="nexus-qq-adapter",
-        description="OneBot v11 反向 WS 适配器：QQ <-> Nexus",
+        prog="jarvis-qq-adapter",
+        description="OneBot v11 反向 WS 适配器：QQ <-> Jarvis",
     )
     parser.add_argument(
         "-c",
@@ -238,8 +238,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check:
         logger.info("配置检查通过：%s", config.describe())
-        logger.info("nexus.timeout=%ss retries=%d", config.nexus.timeout_seconds,
-                    config.nexus.max_retries)
+        logger.info("Jarvis.timeout=%ss retries=%d", config.Jarvis.timeout_seconds,
+                    config.Jarvis.max_retries)
         return 0
 
     app = AdapterApp(config)

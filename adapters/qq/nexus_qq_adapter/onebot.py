@@ -11,7 +11,7 @@
    ``[CQ:at,qq=123]`` 这种串——我们不会去解它，而是记一条警告。理由：一套
    CQ 码 unescape 逻辑带来的 bug 面远大于收益，而且改配置就能回到 array。
 
-3. **图片不下载。** 第一版不做多模态，只转成 ``[图片]`` 占位。这样 Nexus 侧
+3. **图片不下载。** 第一版不做多模态，只转成 ``[图片]`` 占位。这样 Jarvis 侧
    永远拿不到外链，也就不会因为拉图超时而把整轮对话拖死。
 
 4. **at 段的显示名**：OneBot v11 的 at 段标准字段只有 ``qq``，但 NapCat 会额外
@@ -223,7 +223,7 @@ def sender_display_name(sender: Any, user_id: int | str | None = None) -> str:
 def format_group_line(display_name: str, user_id: int | str, text: str) -> str:
     """群聊正文加发言者前缀：``[张三(10001)] 你好``。
 
-    为什么必须在正文里带发言者：Nexus 只拿到一个 ``session_id``（整群共享），
+    为什么必须在正文里带发言者：Jarvis 只拿到一个 ``session_id``（整群共享），
     它没有办法反查「这句话是谁说的」。前缀是唯一让模型知道「张三在跟李四
     争论」的信息来源。私聊不需要这个前缀（本来就是一对一的记忆）。
     """

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from nexus_adapter.session import format_for_brain, make_session_id
+from jarvis_adapter.session import format_for_brain, make_session_id
 
 from .conftest import make_incoming
 
@@ -61,7 +61,7 @@ class TestMakeSessionId:
         assert sid.split(":") == ["webhook", "group", "room"]
 
     def test_url_safe_for_delete_route(self) -> None:
-        """Nexus 侧 ``DELETE /v1/session/{id}``，id 不能带斜杠/空格。"""
+        """Jarvis 侧 ``DELETE /v1/session/{id}``，id 不能带斜杠/空格。"""
         sid = make_session_id(
             make_incoming(platform="qq", channel_id="-100200", is_group=True)
         )

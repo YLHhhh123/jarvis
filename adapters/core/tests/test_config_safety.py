@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from nexus_adapter.config import load_config
-from nexus_adapter.router import BehaviorConfig, GroupRule
+from jarvis_adapter.config import load_config
+from jarvis_adapter.router import BehaviorConfig, GroupRule
 
 
 def write_toml(tmp_path: Path, content: str) -> Path:
@@ -51,7 +51,7 @@ class TestAllowLists:
         """环境变量只能给字符串，逗号分隔要认。"""
         cfg = load_config(
             None,
-            env={"NEXUS_ADAPTER__CORE__BEHAVIOR__ALLOW_FROM": "111,222 333"},
+            env={"jarvis_adapter__CORE__BEHAVIOR__ALLOW_FROM": "111,222 333"},
         )
         assert cfg.core.behavior.allow_from == ("111", "222", "333")
 
@@ -167,7 +167,7 @@ class TestThreshold:
 
     def test_from_env(self) -> None:
         cfg = load_config(
-            None, env={"NEXUS_ADAPTER__CORE__BEHAVIOR__LOOP_GUARD_THRESHOLD": "7"}
+            None, env={"jarvis_adapter__CORE__BEHAVIOR__LOOP_GUARD_THRESHOLD": "7"}
         )
         assert cfg.core.behavior.loop_guard_threshold == 7
 

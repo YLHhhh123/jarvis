@@ -1,5 +1,5 @@
 # 运行期依赖
-aiohttp>=3.9            # Nexus HTTP 客户端（connect / sock_read 超时可分离）
+aiohttp>=3.9            # Jarvis HTTP 客户端（connect / sock_read 超时可分离）
 cryptography>=42.0      # 企业微信适配器：回调报文的 AES-256-CBC 加解密
 # tomllib 是 Python 3.11+ 标准库，无需额外依赖
 

@@ -1,4 +1,4 @@
-"""Telegram 插件（``nexus_adapter/builtin/telegram/``）测试。
+"""Telegram 插件（``jarvis_adapter/builtin/telegram/``）测试。
 
 三层：
 
@@ -25,21 +25,21 @@ from typing import Any
 import pytest
 from aiohttp import web
 
-from nexus_adapter.context import PluginContext, make_plugin_logger
-from nexus_adapter.manager import PluginManager, read_manifest
-from nexus_adapter.message import IncomingMessage, OutgoingMessage
+from jarvis_adapter.context import PluginContext, make_plugin_logger
+from jarvis_adapter.manager import PluginManager, read_manifest
+from jarvis_adapter.message import IncomingMessage, OutgoingMessage
 
-from nexus_adapter.builtin.telegram.adapter import (
+from jarvis_adapter.builtin.telegram.adapter import (
     MODE_POLLING,
     MODE_WEBHOOK,
     TelegramAdapter,
 )
-from nexus_adapter.builtin.telegram.api import (
+from jarvis_adapter.builtin.telegram.api import (
     TelegramAPI,
     TelegramAPIError,
     TelegramNetworkError,
 )
-from nexus_adapter.builtin.telegram.convert import (
+from jarvis_adapter.builtin.telegram.convert import (
     channel_of,
     classify_command,
     id_str,
@@ -1676,7 +1676,7 @@ def test_manifest_matches_class() -> None:
 
     plugin_dir = (
         Path(__file__).resolve().parent.parent
-        / "nexus_adapter"
+        / "jarvis_adapter"
         / "builtin"
         / "telegram"
     )
@@ -1697,7 +1697,7 @@ def test_manifest_matches_class() -> None:
 
 
 def test_framework_can_discover_builtin_telegram() -> None:
-    from nexus_adapter.plugin import AdapterPlugin
+    from jarvis_adapter.plugin import AdapterPlugin
 
     manager = PluginManager(include_entry_points=False)
     infos = manager.discover()
@@ -1724,7 +1724,7 @@ def test_framework_loads_with_defaults() -> None:
 
 
 def test_framework_rejects_missing_token() -> None:
-    from nexus_adapter.errors import ConfigError
+    from jarvis_adapter.errors import ConfigError
 
     manager = PluginManager(include_entry_points=False)
     manager.discover()

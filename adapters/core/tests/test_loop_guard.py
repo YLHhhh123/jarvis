@@ -10,7 +10,7 @@ import threading
 
 import pytest
 
-from nexus_adapter.loop_guard import LoopGuard
+from jarvis_adapter.loop_guard import LoopGuard
 
 from .conftest import make_incoming
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from nexus_adapter.router import (
+from jarvis_adapter.router import (
     BehaviorConfig,
     GroupRule,
     SkipReason,

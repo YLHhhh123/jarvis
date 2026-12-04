@@ -1,6 +1,6 @@
 """分发核心测试：处理判定、并发串行、长回复分段、失败降级。
 
-全部用内存实现替代 Nexus 与 NapCat，不产生任何真实网络流量。
+全部用内存实现替代 Jarvis 与 NapCat，不产生任何真实网络流量。
 """
 
 from __future__ import annotations
@@ -9,8 +9,8 @@ import asyncio
 
 import pytest
 
-from nexus_qq_adapter.config import BehaviorConfig
-from nexus_qq_adapter.dispatcher import (
+from JARVIS_qq_adapter.config import BehaviorConfig
+from JARVIS_qq_adapter.dispatcher import (
     SKIP_EMPTY,
     SKIP_GROUP_NOT_ADDRESSED,
     SKIP_NOT_MESSAGE,
@@ -20,12 +20,12 @@ from nexus_qq_adapter.dispatcher import (
     decide,
     split_reply,
 )
-from nexus_qq_adapter.nexus_client import (
+from JARVIS_qq_adapter.JARVIS_client import (
     ChatResult,
-    NexusHTTPError,
-    NexusTimeoutError,
+    JarvisHTTPError,
+    JarvisTimeoutError,
 )
-from nexus_qq_adapter.onebot import segments_to_text
+from JARVIS_qq_adapter.onebot import segments_to_text
 
 
 # --------------------------------------------------------------------------- #
@@ -159,7 +159,7 @@ def test_private_always_handled() -> None:
     d = decide(private_event("随便说点什么"), DEFAULT_BEHAVIOR)
     assert d.handle is True
     assert d.reason == "private"
-    assert d.text_for_nexus == "随便说点什么"
+    assert d.text_for_Jarvis == "随便说点什么"
 
 
 def test_group_not_addressed_is_skipped() -> None:
@@ -180,14 +180,14 @@ def test_group_prefix_is_handled_and_stripped() -> None:
     assert d.handle is True
     assert d.reason == "group_prefix"
     # 前缀被去掉
-    assert d.text_for_nexus == "查一下天气"
+    assert d.text_for_Jarvis == "查一下天气"
 
 
 def test_group_prefix_kept_when_strip_disabled() -> None:
     behavior = BehaviorConfig(strip_group_prefix=False)
     d = decide(group_event("/查一下天气"), behavior)
     assert d.handle is True
-    assert d.text_for_nexus == "/查一下天气"
+    assert d.text_for_Jarvis == "/查一下天气"
 
 
 def test_group_prefix_only_is_skipped_as_empty() -> None:
@@ -250,7 +250,7 @@ def test_image_only_private_skipped() -> None:
     d = decide(private_event(segments=[{"type": "image", "data": {}}]),
                DEFAULT_BEHAVIOR)
     assert d.handle is True
-    assert d.text_for_nexus == "[图片]"
+    assert d.text_for_Jarvis == "[图片]"
 
 
 def test_whitespace_only_skipped() -> None:
@@ -453,7 +453,7 @@ async def test_session_locks_are_cleaned_up() -> None:
 
 async def test_lock_cleanup_when_backend_fails() -> None:
     """后端抛异常也必须释放锁，否则这个 session 永久卡死。"""
-    backend = FailingBackend(NexusTimeoutError("boom"))
+    backend = FailingBackend(JarvisTimeoutError("boom"))
     d = make_dispatcher(backend)
 
     await d.handle_event(private_event("x"))
@@ -471,7 +471,7 @@ async def test_lock_cleanup_when_backend_fails() -> None:
 
 
 async def test_backend_failure_does_not_send_and_does_not_raise() -> None:
-    backend = FailingBackend(NexusTimeoutError("读超时"))
+    backend = FailingBackend(JarvisTimeoutError("读超时"))
     sender = RecordingSender()
     d = make_dispatcher(backend, sender=sender)
 
@@ -484,7 +484,7 @@ async def test_backend_failure_does_not_send_and_does_not_raise() -> None:
 
 
 async def test_backend_4xx_does_not_raise() -> None:
-    backend = FailingBackend(NexusHTTPError(400, "bad request", retriable=False))
+    backend = FailingBackend(JarvisHTTPError(400, "bad request", retriable=False))
     d = make_dispatcher(backend)
     assert await d.handle_event(private_event("你好")) is None
     assert d.stats.failed == 1
@@ -702,4 +702,4 @@ def test_segments_to_text_integration_through_decide() -> None:
     expected = segments_to_text(segs, self_id=424242).text
     assert d.parsed is not None
     assert d.parsed.text == expected
-    assert d.text_for_nexus == expected
+    assert d.text_for_Jarvis == expected

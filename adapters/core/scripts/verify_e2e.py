@@ -1,4 +1,4 @@
-"""端到端验证：假 OneBot 客户端 → QQ 内置插件 → 框架管线 → mock Nexus → 回包。
+"""端到端验证：假 OneBot 客户端 → QQ 内置插件 → 框架管线 → mock Jarvis → 回包。
 
 不进 pytest（要占端口、要真 WS），人工跑一遍贴日志::
 
@@ -7,11 +7,11 @@
 验证的是**跨模块**的语义有没有漏：
 
 1. OneBot 事件能被 QQ 插件解析成 ``IncomingMessage``
-2. 群聊不 @ 会被 Router 跳过（一个包都不发给 Nexus）
+2. 群聊不 @ 会被 Router 跳过（一个包都不发给 Jarvis）
 3. 群聊 @ 了会走完整链路，session_id 是 ``qq:group:<群号>``，正文带 ``[名字(id)]``
 4. 私聊 session_id 是 ``qq:private:<QQ号>``
-5. Nexus 的长回复被框架切成多段，按顺序发回 OneBot
-6. 自己发的消息（self_id == user_id）被挡住，不触发 Nexus
+5. Jarvis 的长回复被框架切成多段，按顺序发回 OneBot
+6. 自己发的消息（self_id == user_id）被挡住，不触发 Jarvis
 """
 
 from __future__ import annotations
@@ -28,10 +28,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import aiohttp  # noqa: E402
 from aiohttp import web  # noqa: E402
 
-from nexus_adapter.brain import BrainClient  # noqa: E402
-from nexus_adapter.config import BehaviorConfig  # noqa: E402
-from nexus_adapter.manager import PluginManager  # noqa: E402
-from nexus_adapter.pipeline import PipelineBinder  # noqa: E402
+from jarvis_adapter.brain import BrainClient  # noqa: E402
+from jarvis_adapter.config import BehaviorConfig  # noqa: E402
+from jarvis_adapter.manager import PluginManager  # noqa: E402
+from jarvis_adapter.pipeline import PipelineBinder  # noqa: E402
 
 WS_PORT = 16231
 SELF_ID = 10001
@@ -48,12 +48,12 @@ log = logging.getLogger("e2e")
 
 
 # --------------------------------------------------------------------------- #
-# mock Nexus
+# mock Jarvis
 # --------------------------------------------------------------------------- #
 
 
-class MockNexus:
-    """按脚本回应的 Nexus 桩，记录每次 /v1/chat 的请求体。"""
+class MockJarvis:
+    """按脚本回应的 Jarvis 桩，记录每次 /v1/chat 的请求体。"""
 
     def __init__(self, reply: str) -> None:
         self.reply = reply
@@ -239,9 +239,9 @@ def private_event(text: str, user_id: int = USER_ID) -> dict:
 async def main() -> int:
     cases: list[tuple[str, bool]] = []
 
-    nexus = MockNexus(reply="这是第一句。这是第二句。这是第三句。这是第四句。")
-    await nexus.start()
-    log.info("mock Nexus 在 %s", nexus.base_url)
+    Jarvis = MockJarvis(reply="这是第一句。这是第二句。这是第三句。这是第四句。")
+    await Jarvis.start()
+    log.info("mock Jarvis 在 %s", Jarvis.base_url)
 
     seen: list[Any] = []
 
@@ -266,7 +266,7 @@ async def main() -> int:
         log.error("QQ 插件启动失败，无法继续")
         return 1
 
-    brain = BrainClient(nexus.base_url, max_retries=0, retry_backoff=(0.0,))
+    brain = BrainClient(Jarvis.base_url, max_retries=0, retry_backoff=(0.0,))
     behavior = BehaviorConfig(max_reply_chars=12, max_concurrency=4)
     binder = PipelineBinder(brain, behavior)
     pipeline = binder.for_plugin(plugin, plugin.ctx.config)
@@ -282,23 +282,23 @@ async def main() -> int:
         log.info("假 OneBot 已连上")
 
         # ---- 场景 1：群聊不 @ → 必须被 Router 挡住 ----
-        before = len(nexus.calls)
+        before = len(Jarvis.calls)
         await bot.send_event(group_event("大家好"))
         await asyncio.sleep(0.6)
-        blocked = len(nexus.calls) == before and not bot.actions
-        log.info("场景1 群聊不@: nexus 调用 %d 次（期望 0），回包 %d 个 → %s",
-                 len(nexus.calls) - before, len(bot.actions), "PASS" if blocked else "FAIL")
+        blocked = len(Jarvis.calls) == before and not bot.actions
+        log.info("场景1 群聊不@: Jarvis 调用 %d 次（期望 0），回包 %d 个 → %s",
+                 len(Jarvis.calls) - before, len(bot.actions), "PASS" if blocked else "FAIL")
         cases.append(("群聊不@被跳过", blocked))
 
         # ---- 场景 2：群聊 @ → 全链路 ----
-        nexus.calls.clear()
+        Jarvis.calls.clear()
         bot.reset()
         await bot.send_event(group_event("帮我查一下天气", at_self=True))
         await bot.settle()
         passed = False
         first = bot.actions[0] if bot.actions else None
-        if first is not None and nexus.calls:
-            req = nexus.calls[0]
+        if first is not None and Jarvis.calls:
+            req = Jarvis.calls[0]
             passed = (
                 req["session_id"] == f"qq:group:{GROUP_ID}"
                 and req["text"].startswith("[小明同学(")  # 群名片优先
@@ -316,18 +316,18 @@ async def main() -> int:
         # ---- 场景 3：长回复分段 ----
         segments_sent = len(bot.actions)
         log.info("场景3 分段: 收到 %d 段回包（reply 长 %d，limit=12）",
-                 segments_sent, len(nexus.reply))
+                 segments_sent, len(Jarvis.reply))
         cases.append(("长回复被分段", segments_sent >= 2))
 
         # ---- 场景 4：私聊 ----
-        nexus.calls.clear()
+        Jarvis.calls.clear()
         bot.reset()
         await bot.send_event(private_event("在吗"))
         await bot.settle()
         passed = False
         first = bot.actions[0] if bot.actions else None
-        if first is not None and nexus.calls:
-            req = nexus.calls[0]
+        if first is not None and Jarvis.calls:
+            req = Jarvis.calls[0]
             passed = (
                 req["session_id"] == f"qq:private:{USER_ID}"
                 and not req["text"].startswith("[")  # 私聊不加前缀
@@ -339,20 +339,20 @@ async def main() -> int:
         cases.append(("私聊走 private session", passed))
 
         # ---- 场景 5：自己发的消息 ----
-        nexus.calls.clear()
+        Jarvis.calls.clear()
         bot.reset()
         await bot.send_event(group_event("我自己说的", user_id=SELF_ID))
         await asyncio.sleep(0.6)
-        blocked = not nexus.calls and not bot.actions
-        log.info("场景5 自己发的: nexus 调用 %d 次，回包 %d 个 → %s",
-                 len(nexus.calls), len(bot.actions), "PASS" if blocked else "FAIL")
+        blocked = not Jarvis.calls and not bot.actions
+        log.info("场景5 自己发的: Jarvis 调用 %d 次，回包 %d 个 → %s",
+                 len(Jarvis.calls), len(bot.actions), "PASS" if blocked else "FAIL")
         cases.append(("自己发的被挡住", blocked))
 
     finally:
         await bot.close()
         await brain.aclose()
         await mgr.stop_all()
-        await nexus.stop()
+        await Jarvis.stop()
 
     print()
     print("=" * 60)

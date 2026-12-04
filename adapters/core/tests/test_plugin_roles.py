@@ -24,14 +24,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from nexus_adapter.message import MemberRole
+from jarvis_adapter.message import MemberRole
 
-from nexus_adapter.builtin.discord.convert import message_to_incoming
-from nexus_adapter.builtin.qq.convert import event_to_message
-from nexus_adapter.builtin.qq.onebot import sender_role
-from nexus_adapter.builtin.telegram.convert import update_to_message
-from nexus_adapter.builtin.ilink.convert import message_to_incoming as ilink_message
-from nexus_adapter.builtin.wecom.convert import xml_to_message
+from jarvis_adapter.builtin.discord.convert import message_to_incoming
+from jarvis_adapter.builtin.qq.convert import event_to_message
+from jarvis_adapter.builtin.qq.onebot import sender_role
+from jarvis_adapter.builtin.telegram.convert import update_to_message
+from jarvis_adapter.builtin.ilink.convert import message_to_incoming as ilink_message
+from jarvis_adapter.builtin.wecom.convert import xml_to_message
 
 # --------------------------------------------------------------------------- #
 # QQ（OneBot v11）
@@ -481,7 +481,7 @@ class TestCrossPlatformInvariants:
         msg = ilink_message(ilink_payload(), bot_id="bot_1")
         assert msg is not None
         # 再造一条用字符串传 role 的，验证 __post_init__ 的容错。
-        from nexus_adapter.message import IncomingMessage
+        from jarvis_adapter.message import IncomingMessage
 
         loose = IncomingMessage(
             platform="x", channel_id="c", user_id="u", text="t", role="admin"  # type: ignore[arg-type]

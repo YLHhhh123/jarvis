@@ -7,14 +7,14 @@
 group_respond_all = false
 # 单段回复上限，按字符（中文一个汉字算 1）。
 max_reply_chars = 1500
-# 同时在途的 Nexus 调用上限。Nexus 背后是一个模型，堆太多只会一起超时。
+# 同时在途的 Jarvis 调用上限。Jarvis 背后是一个模型，堆太多只会一起超时。
 max_concurrency = 8
 
-[core.nexus]
+[core.Jarvis]
 base_url = "http://127.0.0.1:8787"
 # 读超时（两次 socket 读之间的空闲上限）。长任务可能需要 3 分钟。
 timeout_seconds = 180
-# 连接超时：Nexus 在本机/内网，5 秒连不上就是真连不上。
+# 连接超时：Jarvis 在本机/内网，5 秒连不上就是真连不上。
 connect_timeout_seconds = 5
 # 只重试 5xx 与网络错误；4xx 立即失败（请求写错了，重试无用）。
 max_retries = 2

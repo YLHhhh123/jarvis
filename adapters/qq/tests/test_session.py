@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from nexus_qq_adapter.session import (
+from JARVIS_qq_adapter.session import (
     PLATFORM_QQ,
     SessionId,
     SessionIdCache,
@@ -241,7 +241,7 @@ def test_session_id_is_hashable_and_frozen() -> None:
 
 
 def test_session_id_str_stability() -> None:
-    """字符串形式必须稳定：它是 Nexus 侧记忆的主键，变一次就丢一次记忆。"""
+    """字符串形式必须稳定：它是 Jarvis 侧记忆的主键，变一次就丢一次记忆。"""
     expected = "qq:group:123456"
     assert str(SessionId("qq", "group", "123456")) == expected
     assert str(group_session_id(123456)) == expected

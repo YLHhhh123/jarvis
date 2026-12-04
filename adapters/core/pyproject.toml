@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "nexus-adapter-core"
+name = "jarvis-adapter-core"
 version = "0.1.0"
-description = "Nexus 适配器框架：收消息 → 判断要不要回 → 问 Nexus → 分段 → 交给插件发"
+description = "jarvis 适配器框架：收消息 → 判断要不要回 → 问 jarvis → 分段 → 交给插件发"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["aiohttp>=3.9", "cryptography>=42.0"]
@@ -17,10 +17,10 @@ test = [
 ]
 
 [project.scripts]
-nexus-adapter = "nexus_adapter.main:main"
+jarvis-adapter = "jarvis_adapter.main:main"
 
 [tool.setuptools.packages.find]
-include = ["nexus_adapter*"]
+include = ["jarvis_adapter*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -1,4 +1,4 @@
-"""成员名册（``nexus_adapter/identity.py``）。
+"""成员名册（``jarvis_adapter/identity.py``）。
 
 这是「谁是谁」的唯一真相来源。测试分三块：
 
@@ -17,8 +17,8 @@
 
 from __future__ import annotations
 
-from nexus_adapter.identity import Member, MemberDirectory
-from nexus_adapter.message import IncomingMessage, MemberRole
+from jarvis_adapter.identity import Member, MemberDirectory
+from jarvis_adapter.message import IncomingMessage, MemberRole
 
 from .conftest import make_incoming
 

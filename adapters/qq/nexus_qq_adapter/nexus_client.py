@@ -1,4 +1,4 @@
-"""Nexus HTTP 客户端：``POST /v1/chat`` 与 ``GET /v1/health``。
+"""Jarvis HTTP 客户端：``POST /v1/chat`` 与 ``GET /v1/health``。
 
 为什么用 aiohttp 而不是 httpx
 -----------------------------
@@ -8,15 +8,15 @@
 1. ``aiohttp.ClientTimeout`` 能把 ``connect`` 和 ``sock_read`` 拆开，正好对应
    需求里的「连接超时 5s、读超时 180s」。httpx 也能拆，但 aiohttp 的
    ``sock_read`` 是「两次 socket 读之间」的超时，比 httpx 的 ``read`` 更贴近
-   「Nexus 在长任务里偶尔吐一点字节」这种真实场景。
-2. 不想让 Nexus 客户端和 aiocqhttp 的 HTTP API 共用同一个 httpx 版本/连接池
+   「Jarvis 在长任务里偶尔吐一点字节」这种真实场景。
+2. 不想让 Jarvis 客户端和 aiocqhttp 的 HTTP API 共用同一个 httpx 版本/连接池
    配置——两个子系统的超时策略完全不同，混在一起排查问题会互相污染。
 3. 连接池复用（``ClientSession``）在 aiohttp 里是显式的、可预期的。
 
 超时策略
 --------
-- ``connect=5s``：Nexus 在本机/内网，5 秒连不上就是真连不上。
-- ``sock_read=180s``：Nexus 可能跑长任务（工具调用、多轮思考），单个读不得
+- ``connect=5s``：Jarvis 在本机/内网，5 秒连不上就是真连不上。
+- ``sock_read=180s``：Jarvis 可能跑长任务（工具调用、多轮思考），单个读不得
   低于这个值。**不能**用 ``total=``，因为 ``total`` 会把「连接+传输+处理」全部
   算进去，长任务必然被误杀。
 
@@ -24,7 +24,7 @@
 --------
 - 只重试**传输层失败**（连不上、连接被掐、超时）和 **5xx**。
 - **4xx 一律不重试**：4xx 说明请求本身不合契约（字段拼错、session_id 非法），
-  再发 100 次也是同样的 400，只会把 Nexus 的日志刷满。
+  再发 100 次也是同样的 400，只会把 Jarvis 的日志刷满。
 - 退避序列 ``0.5s, 1s``（可配）。
 - ``max_retries=2`` 意味着**总共最多 3 次尝试**。
 """
@@ -38,7 +38,7 @@ from typing import Any, Mapping
 
 import aiohttp
 
-from .config import NexusConfig
+from .config import JarvisConfig
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ class ChatResult:
     def from_payload(cls, payload: Mapping[str, Any]) -> "ChatResult":
         reply = payload.get("reply")
         if reply is None:
-            raise NexusProtocolError("响应缺少 reply 字段")
+            raise JarvisProtocolError("响应缺少 reply 字段")
         if not isinstance(reply, str):
             # 宽容处理：有的实现会把 reply 塞成数字/数组
             reply = str(reply)
@@ -109,19 +109,19 @@ def _opt_str(value: Any) -> str | None:
     return None if value is None else str(value)
 
 
-class NexusError(Exception):
-    """Nexus 调用失败的基类。"""
+class JarvisError(Exception):
+    """Jarvis 调用失败的基类。"""
 
 
-class NexusTimeoutError(NexusError):
+class JarvisTimeoutError(JarvisError):
     """超时（连接或读）。可重试。"""
 
 
-class NexusUnavailableError(NexusError):
+class JarvisUnavailableError(JarvisError):
     """连不上 / 连接中断。可重试。"""
 
 
-class NexusHTTPError(NexusError):
+class JarvisHTTPError(JarvisError):
     """收到了 HTTP 响应但状态码非 2xx。
 
     ``retriable`` 为 False 时（4xx）调用方应直接放弃，不要退避重试。
@@ -134,7 +134,7 @@ class NexusHTTPError(NexusError):
         self.retriable = retriable
 
 
-class NexusProtocolError(NexusError):
+class JarvisProtocolError(JarvisError):
     """响应不是合法 JSON，或缺少必需字段。重试无意义。"""
 
 
@@ -143,8 +143,8 @@ class NexusProtocolError(NexusError):
 # --------------------------------------------------------------------------- #
 
 
-class NexusClient:
-    """带重试与超时的 Nexus 客户端。
+class JarvisClient:
+    """带重试与超时的 Jarvis 客户端。
 
     **生命周期**：用 ``async with`` 或显式 ``await client.close()``。
     ``ClientSession`` 内部持有连接池，不关会漏 socket。
@@ -152,7 +152,7 @@ class NexusClient:
 
     def __init__(
         self,
-        config: NexusConfig,
+        config: JarvisConfig,
         session: aiohttp.ClientSession | None = None,
     ) -> None:
         self._config = config
@@ -178,7 +178,7 @@ class NexusClient:
             await self._session.close()
         self._session = None
 
-    async def __aenter__(self) -> "NexusClient":
+    async def __aenter__(self) -> "JarvisClient":
         self._get_session()
         return self
 
@@ -188,20 +188,20 @@ class NexusClient:
     # -- 公共 API ---------------------------------------------------------- #
 
     async def health(self) -> HealthResult:
-        """探查 Nexus 是否在线。不重试——这是探活，失败了调用方自然知道。"""
+        """探查 Jarvis 是否在线。不重试——这是探活，失败了调用方自然知道。"""
         url = f"{self._config.base_url}/v1/health"
         session = self._get_session()
         try:
             async with session.get(url) as resp:
                 body = await resp.text()
                 if resp.status >= 400:
-                    raise NexusHTTPError(resp.status, body, retriable=False)
+                    raise JarvisHTTPError(resp.status, body, retriable=False)
                 payload = _parse_json(body, url)
                 return HealthResult.from_payload(payload)
         except asyncio.TimeoutError as exc:
-            raise NexusTimeoutError(f"探活超时: {url}") from exc
+            raise JarvisTimeoutError(f"探活超时: {url}") from exc
         except aiohttp.ClientError as exc:
-            raise NexusUnavailableError(f"探活失败: {exc}") from exc
+            raise JarvisUnavailableError(f"探活失败: {exc}") from exc
 
     async def chat(
         self,
@@ -212,8 +212,8 @@ class NexusClient:
     ) -> ChatResult:
         """调用 ``POST /v1/chat``，内部处理重试与退避。
 
-        抛出：``NexusHTTPError`` / ``NexusTimeoutError`` / ``NexusUnavailableError``
-        / ``NexusProtocolError``。调用方（dispatcher）负责把异常翻译成
+        抛出：``JarvisHTTPError`` / ``JarvisTimeoutError`` / ``JarvisUnavailableError``
+        / ``JarvisProtocolError``。调用方（dispatcher）负责把异常翻译成
         「不回消息」或「回一句人话」。
         """
         payload = {
@@ -225,33 +225,33 @@ class NexusClient:
         url = f"{self._config.base_url}/v1/chat"
 
         attempts = self._config.max_retries + 1
-        last_error: NexusError | None = None
+        last_error: JarvisError | None = None
 
         for attempt in range(attempts):
             try:
                 return await self._chat_once(url, payload)
-            except NexusHTTPError as exc:
+            except JarvisHTTPError as exc:
                 # 4xx：请求写错了，重试没有意义，立即上抛
                 if not exc.retriable:
                     logger.error(
-                        "Nexus 拒绝请求（不重试）session=%s status=%s body=%s",
+                        "Jarvis 拒绝请求（不重试）session=%s status=%s body=%s",
                         session_id,
                         exc.status,
                         exc.body[:200],
                     )
                     raise
                 last_error = exc
-            except (NexusTimeoutError, NexusUnavailableError) as exc:
+            except (JarvisTimeoutError, JarvisUnavailableError) as exc:
                 last_error = exc
-            except NexusProtocolError:
+            except JarvisProtocolError:
                 # 响应格式不对：再发一次大概率还是不对
-                logger.error("Nexus 响应格式非法，不重试 session=%s", session_id)
+                logger.error("Jarvis 响应格式非法，不重试 session=%s", session_id)
                 raise
 
             if attempt < attempts - 1:
                 delay = self._config.backoff_for(attempt)
                 logger.warning(
-                    "Nexus 调用失败（第 %d/%d 次），%.1fs 后重试: %s",
+                    "Jarvis 调用失败（第 %d/%d 次），%.1fs 后重试: %s",
                     attempt + 1,
                     attempts - 1,
                     delay,
@@ -261,7 +261,7 @@ class NexusClient:
 
         assert last_error is not None  # 循环必然赋过值
         logger.error(
-            "Nexus 调用最终失败 session=%s retries=%d err=%s",
+            "Jarvis 调用最终失败 session=%s retries=%d err=%s",
             session_id,
             self._config.max_retries,
             last_error,
@@ -278,7 +278,7 @@ class NexusClient:
             async with session.post(url, json=payload) as resp:
                 body = await resp.text()
                 if resp.status >= 400:
-                    raise NexusHTTPError(
+                    raise JarvisHTTPError(
                         resp.status,
                         body,
                         # 5xx 可重试；4xx 不可
@@ -287,13 +287,13 @@ class NexusClient:
                 parsed = _parse_json(body, url)
                 return ChatResult.from_payload(parsed)
         except asyncio.TimeoutError as exc:
-            raise NexusTimeoutError(f"请求超时: {url}") from exc
+            raise JarvisTimeoutError(f"请求超时: {url}") from exc
         except aiohttp.ServerTimeoutError as exc:
             # aiohttp 的 sock_read 超时抛的是它，且它**不**继承
             # asyncio.TimeoutError，必须单独接
-            raise NexusTimeoutError(f"读超时: {url}") from exc
+            raise JarvisTimeoutError(f"读超时: {url}") from exc
         except aiohttp.ClientError as exc:
-            raise NexusUnavailableError(f"连接失败: {exc}") from exc
+            raise JarvisUnavailableError(f"连接失败: {exc}") from exc
 
 
 def _parse_json(body: str, url: str) -> Mapping[str, Any]:
@@ -302,9 +302,9 @@ def _parse_json(body: str, url: str) -> Mapping[str, Any]:
     try:
         data = json.loads(body)
     except ValueError as exc:
-        raise NexusProtocolError(
+        raise JarvisProtocolError(
             f"响应不是合法 JSON（{url}）: {body[:200]!r}"
         ) from exc
     if not isinstance(data, Mapping):
-        raise NexusProtocolError(f"响应顶层不是对象（{url}）: {type(data).__name__}")
+        raise JarvisProtocolError(f"响应顶层不是对象（{url}）: {type(data).__name__}")
     return data

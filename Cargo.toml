@@ -1,4 +1,4 @@
-# Nexus：决策部 / 执行部 分离的智能体内核
+# jarvis：决策部 / 执行部 分离的智能体内核
 #
 # 为什么重写而不是改造 AstrBot/DSH：
 #   两边都是 Python/Node，各有自己的生命周期、并发模型、配置系统。
@@ -6,22 +6,22 @@
 #   不如直接用一个进程内的 Rust 内核，决策与执行只是两套 trait 实现。
 #
 # crate 划分：
-#   nexus-proto    协议：帧定义、序列化、错误类型（两侧共享）
-#   nexus-core     内核：记忆、人格、任务、向量（纯逻辑，不含 I/O 循环）
-#   nexus-cvec     C 扩展：向量运算（SIMD 友好的热路径）
-#   nexus-brain    决策部：LLM 调用、人格守卫、记忆召回、任务编排
-#   nexus-exec     执行部：沙箱、子进程、工具调度
-#   nexus          主程序：把两侧装起来
+#   jarvis-proto    协议：帧定义、序列化、错误类型（两侧共享）
+#   jarvis-core     内核：记忆、人格、任务、向量（纯逻辑，不含 I/O 循环）
+#   jarvis-cvec     C 扩展：向量运算（SIMD 友好的热路径）
+#   jarvis-brain    决策部：LLM 调用、人格守卫、记忆召回、任务编排
+#   jarvis-exec     执行部：沙箱、子进程、工具调度
+#   jarvis          主程序：把两侧装起来
 
 [workspace]
 resolver = "2"
 members = [
-    "crates/nexus-proto",
-    "crates/nexus-core",
-    "crates/nexus-cvec",
-    "crates/nexus-brain",
-    "crates/nexus-exec",
-    "crates/nexus",
+    "crates/jarvis-proto",
+    "crates/jarvis-core",
+    "crates/jarvis-cvec",
+    "crates/jarvis-brain",
+    "crates/jarvis-exec",
+    "crates/jarvis",
 ]
 
 [workspace.package]

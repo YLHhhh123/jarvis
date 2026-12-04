@@ -1,9 +1,9 @@
-# Nexus QQ 适配器
+# Jarvis QQ 适配器
 
-> 本目录是 v1 单体实现，已被 adapters/core/nexus_adapter/builtin/qq/ 取代。
+> 本目录是 v1 单体实现，已被 adapters/core/jarvis_adapter/builtin/qq/ 取代。
 > 保留作为参考，新部署请用插件版。
 
-OneBot v11 **反向 WebSocket** 适配器：把 QQ 消息转发给 Nexus（Rust 内核）的 HTTP
+OneBot v11 **反向 WebSocket** 适配器：把 QQ 消息转发给 Jarvis（Rust 内核）的 HTTP
 接口，并把回复发回 QQ。
 
 ```
@@ -13,7 +13,7 @@ NapCat / SnowLuma          OneBot v11 实现，WS **客户端**，主动连过�
    ↕  WebSocket（反向 WS）
 本适配器                   WS **服务端**，监听 :6221/ws
    ↕  HTTP POST /v1/chat
-Nexus                      Rust 内核
+Jarvis                      Rust 内核
 ```
 
 ## 为什么是「反向」WebSocket
@@ -30,12 +30,12 @@ adapters/qq/
 ├── requirements.txt          运行期 + 测试依赖
 ├── pyproject.toml            打包与 pytest 配置
 ├── config.toml.example       配置模板
-├── nexus_qq_adapter/
+├── JARVIS_qq_adapter/
 │   ├── __init__.py           包说明与版本号
 │   ├── config.py             配置加载（TOML + 环境变量，frozen dataclass）
 │   ├── onebot.py             OneBot v11 事件与消息段解析（纯函数）
 │   ├── session.py            会话 id 生成（群共享 / 私聊隔离）
-│   ├── nexus_client.py       Nexus HTTP 客户端（超时、重试、退避）
+│   ├── JARVIS_client.py       Jarvis HTTP 客户端（超时、重试、退避）
 │   ├── dispatcher.py         处理判定、并发控制、长回复分段
 │   ├── server.py             反向 WS 服务端（继承 aiocqhttp）
 │   └── main.py               入口、日志、生命周期
@@ -44,7 +44,7 @@ adapters/qq/
     ├── test_onebot.py        事件解析（68 项中约 30 项）
     ├── test_session.py       会话 id
     ├── test_dispatcher.py    处理判定、并发串行、分段、失败降级
-    ├── test_nexus_client.py  超时、重试、4xx 不重试（真实本地 HTTP 服务）
+    ├── test_JARVIS_client.py  超时、重试、4xx 不重试（真实本地 HTTP 服务）
     ├── test_server.py        WS 鉴权、事件收发、心跳看门狗、echo 匹配
     ├── test_integration.py   端到端：WS → dispatcher → HTTP → 回包
     └── test_config.py        配置解析与校验
@@ -80,7 +80,7 @@ adapters/qq/
   上下文里没有，表现出来就是「刚说的事它立刻忘了」——不像群里的一个成员。
 - 私聊如果不隔离，A 跟它说的私事会出现在 B 的对话里。这不是体验问题，是事故。
 
-群聊正文还会带发言者前缀，因为 Nexus 只拿到一个 session_id，没法反查是谁说的：
+群聊正文还会带发言者前缀，因为 Jarvis 只拿到一个 session_id，没法反查是谁说的：
 
 ```
 [张三(10001)] 用户说的话
@@ -97,16 +97,16 @@ adapters/qq/
 ```
 
 **同一 session 必须串行**：用户连发「我叫什么」和「我刚才说了什么」，如果并发
-进 Nexus，第二问可能在第一问写入历史之前就被处理，模型会答「你没说过」。
+进 Jarvis，第二问可能在第一问写入历史之前就被处理，模型会答「你没说过」。
 
 **不同 session 必须并行**：A 群在等 60 秒长任务时，B 群的私聊不该被堵住。
 
-**全局上限用排队而不是拒绝**：Nexus 背后只有一块模型，堆到 200 并发只会让所有
+**全局上限用排队而不是拒绝**：Jarvis 背后只有一块模型，堆到 200 并发只会让所有
 人都超时。用户宁可慢一点，也不要收不到回话。
 
 锁表用引用计数清理——跑一个月不会攒下几万个空 `Lock`。
 
-### 4. Nexus 客户端
+### 4. Jarvis 客户端
 
 - **aiohttp** 而非 httpx：`ClientTimeout` 能把 `connect`（5s）和 `sock_read`
   （180s）拆开，正好对应需求。而且不与 aiocqhttp 内部的 httpx 连接池混在一起，
@@ -135,7 +135,7 @@ adapters/qq/
    `reportSelfMessage=false`，这是最后一道保险）
 3. 私聊 → 一律处理
 4. 群聊 → 只有「被艾特 / 命中前缀 / 开了全量响应」才处理
-5. 文本为空 → 丢（纯图片/纯表情不喂给 Nexus）
+5. 文本为空 → 丢（纯图片/纯表情不喂给 Jarvis）
 
 第 5 步放最后，是为了让「被艾特了但只发了个表情」的日志原因是 `empty_text`
 而不是 `group_not_addressed`——排障时原因要准确。
@@ -167,10 +167,10 @@ token 放环境变量，避免落盘：
 | `ADAPTER_PORT` | `server.port` |
 | `ADAPTER_PATH` | `server.path` |
 | `ADAPTER_ACCESS_TOKEN` | `server.access_token` |
-| `NEXUS_BASE_URL` | `nexus.base_url` |
-| `NEXUS_TIMEOUT_SECONDS` | `nexus.timeout_seconds` |
-| `NEXUS_CONNECT_TIMEOUT_SECONDS` | `nexus.connect_timeout_seconds` |
-| `NEXUS_MAX_RETRIES` | `nexus.max_retries` |
+| `JARVIS_BASE_URL` | `Jarvis.base_url` |
+| `JARVIS_TIMEOUT_SECONDS` | `Jarvis.timeout_seconds` |
+| `JARVIS_CONNECT_TIMEOUT_SECONDS` | `Jarvis.connect_timeout_seconds` |
+| `JARVIS_MAX_RETRIES` | `Jarvis.max_retries` |
 | `GROUP_PREFIX` | `behavior.group_prefix` |
 | `GROUP_RESPOND_ALL` | `behavior.group_respond_all` |
 | `MAX_REPLY_CHARS` | `behavior.max_reply_chars` |
@@ -183,27 +183,27 @@ token 放环境变量，避免落盘：
 检查配置是否生效（不启动服务）：
 
 ```bash
-.venv/bin/python -m nexus_qq_adapter.main --check
+.venv/bin/python -m JARVIS_qq_adapter.main --check
 ```
 
 ## 运行
 
 ```bash
-.venv/bin/python -m nexus_qq_adapter.main -c config.toml
+.venv/bin/python -m JARVIS_qq_adapter.main -c config.toml
 ```
 
 或装成命令：
 
 ```bash
 .venv/bin/pip install -e .
-.venv/bin/nexus-qq-adapter -c config.toml
+.venv/bin/jarvis-qq-adapter -c config.toml
 ```
 
 启动后日志应该长这样：
 
 ```
-配置检查通过：bind=0.0.0.0:6221/ws token=set nexus=http://127.0.0.1:8787 ...
-Nexus 就绪：ok=True version=0.1.0 model=... persona=main
+配置检查通过：bind=0.0.0.0:6221/ws token=set Jarvis=http://127.0.0.1:8787 ...
+Jarvis 就绪：ok=True version=0.1.0 model=... persona=main
 心跳看门狗已启动 timeout=300s
 监听 ws://0.0.0.0:6221/ws （等待 NapCat 主动连接）
 NapCat 已连接 self_id=xxxxx role=universal peer=127.0.0.1:5xxxx（当前 1 条连接）
@@ -216,7 +216,7 @@ NapCat 已连接 self_id=xxxxx role=universal peer=127.0.0.1:5xxxx（当前 1 �
 .venv/bin/pytest -v
 ```
 
-测试不连生产环境：Nexus 用本地假 HTTP 服务，NapCat 用 aiohttp WS 客户端扮演。
+测试不连生产环境：Jarvis 用本地假 HTTP 服务，NapCat 用 aiohttp WS 客户端扮演。
 全部走 127.0.0.1。
 
 ## 部署到 `api.example.com`
@@ -234,11 +234,11 @@ systemctl status astrbot --no-pager
 ```bash
 # 1. 传代码
 rsync -av --exclude .venv --exclude __pycache__ \
-  adapters/qq/ ru@api.example.com:~/nexus-qq-adapter/
+  adapters/qq/ ru@api.example.com:~/jarvis-qq-adapter/
 
 # 2. 建虚拟环境
 ssh ru@api.example.com
-cd ~/nexus-qq-adapter
+cd ~/jarvis-qq-adapter
 python3 -m venv .venv
 .venv/bin/pip install -q -r requirements.txt
 
@@ -246,15 +246,15 @@ python3 -m venv .venv
 cp config.toml.example config.toml
 $EDITOR config.toml
 #   [server] access_token = "YOUR_ONEBOT_ACCESS_TOKEN"   ← 必须与 NapCat 一致
-#   [nexus]  base_url = "http://127.0.0.1:8787"  ← Nexus 实际地址
-.venv/bin/python -m nexus_qq_adapter.main --check
+#   [Jarvis]  base_url = "http://127.0.0.1:8787"  ← Jarvis 实际地址
+.venv/bin/python -m JARVIS_qq_adapter.main --check
 
 # 4. 停 AstrBot（释放 6221）
 sudo systemctl stop astrbot
 sudo ss -tlnp | grep 6221      # 应该空了
 
 # 5. 起适配器（先前台跑，看日志）
-.venv/bin/python -m nexus_qq_adapter.main -c config.toml
+.venv/bin/python -m JARVIS_qq_adapter.main -c config.toml
 ```
 
 前台确认这三行出现后再转 systemd：
@@ -267,22 +267,22 @@ sudo ss -tlnp | grep 6221      # 应该空了
 
 ### systemd 单元
 
-`/etc/systemd/system/nexus-qq-adapter.service`：
+`/etc/systemd/system/jarvis-qq-adapter.service`：
 
 ```ini
 [Unit]
-Description=Nexus QQ Adapter (OneBot v11 reverse WS)
+Description=Jarvis QQ Adapter (OneBot v11 reverse WS)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=ru
-WorkingDirectory=/home/YOUR_USER/nexus-qq-adapter
+WorkingDirectory=/home/YOUR_USER/jarvis-qq-adapter
 Environment="ADAPTER_ACCESS_TOKEN=YOUR_ONEBOT_ACCESS_TOKEN"
-Environment="NEXUS_BASE_URL=http://127.0.0.1:8787"
+Environment="JARVIS_BASE_URL=http://127.0.0.1:8787"
 Environment="LOG_LEVEL=INFO"
-ExecStart=/home/YOUR_USER/nexus-qq-adapter/.venv/bin/python -m nexus_qq_adapter.main -c config.toml
+ExecStart=/home/YOUR_USER/jarvis-qq-adapter/.venv/bin/python -m JARVIS_qq_adapter.main -c config.toml
 Restart=always
 RestartSec=5
 StandardOutput=journal
@@ -294,12 +294,12 @@ WantedBy=multi-user.target
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now nexus-qq-adapter
-journalctl -u nexus-qq-adapter -f
+sudo systemctl enable --now jarvis-qq-adapter
+journalctl -u jarvis-qq-adapter -f
 ```
 
 > **注意**：token 写进 `Environment=` 会出现在 `systemctl show` 的输出里。更严格的
-> 做法是 `EnvironmentFile=/etc/nexus-qq-adapter.env`（`chmod 600`，属主 root）。
+> 做法是 `EnvironmentFile=/etc/jarvis-qq-adapter.env`（`chmod 600`，属主 root）。
 
 ## 与 AstrBot 共存 / 切换
 
@@ -308,8 +308,8 @@ journalctl -u nexus-qq-adapter -f
 ```bash
 # 切到适配器
 sudo systemctl stop astrbot
-sudo systemctl start nexus-qq-adapter
-journalctl -u nexus-qq-adapter -f     # 观察 30 秒
+sudo systemctl start jarvis-qq-adapter
+journalctl -u jarvis-qq-adapter -f     # 观察 30 秒
 
 # 观察期确认：
 #   1. 日志出现 "已连接（lifecycle.connect）"
@@ -318,7 +318,7 @@ journalctl -u nexus-qq-adapter -f     # 观察 30 秒
 #   4. 不 @ 时 bot 不插嘴
 
 # 不满意就回滚（30 秒内可完成）
-sudo systemctl stop nexus-qq-adapter
+sudo systemctl stop jarvis-qq-adapter
 sudo systemctl start astrbot
 ```
 
@@ -338,7 +338,7 @@ NapCat 支持配置多个 `wsClients`，每个都能独立收发。让 AstrBot �
 
 ```json
 {
-  "name": "nexus-adapter",
+  "name": "jarvis-adapter",
   "url": "ws://127.0.0.1:6222/ws",
   "accessToken": "YOUR_ONEBOT_ACCESS_TOKEN",
   "messageFormat": "array",
@@ -351,14 +351,14 @@ NapCat 支持配置多个 `wsClients`，每个都能独立收发。让 AstrBot �
 3. 重启 NapCat（`systemctl restart snowluma` 或对应的服务）
 4. 两边同时在线
 
-**并存的代价**：同一条 QQ 消息会**同时**被 AstrBot 和 Nexus 适配器处理，两个 bot
+**并存的代价**：同一条 QQ 消息会**同时**被 AstrBot 和 Jarvis 适配器处理，两个 bot
 都会回复。所以并存只适合「迁移期观察」，不适合长期。真要长期并行，得在
 NapCat 侧或 QQ 侧做分流（比如只让其中一个响应 @，另一个只响应前缀）。
 
 ### C. 彻底切回 AstrBot
 
 ```bash
-sudo systemctl disable --now nexus-qq-adapter
+sudo systemctl disable --now jarvis-qq-adapter
 sudo systemctl start astrbot
 sudo systemctl enable astrbot
 ```
@@ -395,27 +395,27 @@ sudo systemctl enable astrbot
    换成 Redis 之类的分布式锁。
 
 2. **不做多模态**：图片/语音/视频只转占位符（`[图片]` 等），不下载、不 OCR、
-   不上传。Nexus 侧拿不到媒体内容。
+   不上传。Jarvis 侧拿不到媒体内容。
 
 3. **不做上下文拼接**：`reply` 段只记录被回复的消息 id（`ParsedMessage.
    replied_message_id`），没有把它展开成原文。引用回复时模型看不到被引用的
    那条消息。要做得再调一次 `get_msg`，是一条额外 API 往返。
 
 4. **没有消息去重**：NapCat 在重连窗口内可能重发同一事件。目前没有基于
-   `message_id` 的去重表。实际影响很小（重连是秒级），但如果 Nexus 有计费或
+   `message_id` 的去重表。实际影响很小（重连是秒级），但如果 Jarvis 有计费或
    副作用（写文件、执行命令），需要考虑加一层 LRU 去重。
 
 5. **`message_sent` 只记日志**：`reportSelfMessage=true` 时自己发的会收到，
-   适配器忽略它。这意味着如果别的 bot 用同一个 QQ 号发消息，Nexus 不会知道。
+   适配器忽略它。这意味着如果别的 bot 用同一个 QQ 号发消息，Jarvis 不会知道。
 
-6. **长回复分段不考虑 QQ 的富文本**：每段都是纯 text 段。如果 Nexus 返回
+6. **长回复分段不考虑 QQ 的富文本**：每段都是纯 text 段。如果 Jarvis 返回
    markdown 或代码块，QQ 侧会原样显示（不渲染）。
 
-7. **没有 `/v1/health` 的周期性探活**：只在启动时探一次。Nexus 中途挂掉后
+7. **没有 `/v1/health` 的周期性探活**：只在启动时探一次。Jarvis 中途挂掉后
    适配器不会主动告警，只在每次 `chat` 失败时记 error 日志。要监控得靠外部
    日志告警或 Prometheus（本适配器不暴露 metrics 端点）。
 
-8. **群聊里同一个人的连续发言不做合并**：用户连发三条短消息，会触发三次 Nexus
+8. **群聊里同一个人的连续发言不做合并**：用户连发三条短消息，会触发三次 Jarvis
    调用（串行）。好处是每条都有回复，坏处是 token 消耗和延迟都翻三倍。真实
    场景里可以考虑加 1-2 秒的 debounce 窗口。
 
@@ -434,7 +434,7 @@ sudo systemctl enable astrbot
 | 日志只有「监听…」没有「已连接」 | NapCat 是否在跑？`ss -tlnp \| grep 6221` 确认端口；NapCat 的 `onebot.json` 里 url 是否指向本机 |
 | 「WebSocket 鉴权失败：header token 不匹配」 | 两边 token 逐字节对比（注意 CRLF、全角字符） |
 | 之后立刻断开（403） | token 错，或 `X-Client-Role` 不是 universal/api/event |
-| 连接正常但不回话 | `journalctl` 找 `Nexus 调用失败`；`curl http://127.0.0.1:8787/v1/health` |
+| 连接正常但不回话 | `journalctl` 找 `Jarvis 调用失败`；`curl http://127.0.0.1:8787/v1/health` |
 | 群里不响应 | 是否 @ 了 bot？或以 `/` 开头？或 `group_respond_all=true`？看 `跳过事件 reason=group_not_addressed` |
 | bot 自己跟自己说话 | `reportSelfMessage` 应为 `false`；检查日志里 `reason=self_message` |
 | 长回复只发了一段 | 看 `发送失败，放弃后续分段` 的 error 日志，通常是 NapCat 侧风控或消息过长 |

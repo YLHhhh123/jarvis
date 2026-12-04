@@ -1,4 +1,4 @@
-"""微信 iLink 插件（``nexus_adapter/builtin/ilink/``）测试。
+"""微信 iLink 插件（``jarvis_adapter/builtin/ilink/``）测试。
 
 五层，与模块一一对应：
 
@@ -32,18 +32,18 @@ from typing import Any
 import pytest
 from aiohttp import web
 
-from nexus_adapter.context import PluginContext, make_plugin_logger
-from nexus_adapter.errors import AdapterError
-from nexus_adapter.message import IncomingMessage, OutgoingMessage
+from jarvis_adapter.context import PluginContext, make_plugin_logger
+from jarvis_adapter.errors import AdapterError
+from jarvis_adapter.message import IncomingMessage, OutgoingMessage
 
-from nexus_adapter.builtin.ilink.adapter import (
+from jarvis_adapter.builtin.ilink.adapter import (
     BACKOFF_DELAY_SECONDS,
     MAX_CONSECUTIVE_FAILURES,
     RETRY_DELAY_SECONDS,
     ILinkAdapter,
     split_text,
 )
-from nexus_adapter.builtin.ilink.api import (
+from jarvis_adapter.builtin.ilink.api import (
     DEFAULT_BASE_URL,
     STALE_TOKEN_ERRCODE,
     ILinkAPI,
@@ -54,13 +54,13 @@ from nexus_adapter.builtin.ilink.api import (
     ILinkProtocolError,
     ILinkTokenStale,
 )
-from nexus_adapter.builtin.ilink.convert import (
+from jarvis_adapter.builtin.ilink.convert import (
     PLATFORM,
     item_list_to_text,
     item_to_text,
     message_to_incoming,
 )
-from nexus_adapter.builtin.ilink.crypto import (
+from jarvis_adapter.builtin.ilink.crypto import (
     KeyError_,
     PaddingError,
     aes_ecb_decrypt,
@@ -71,7 +71,7 @@ from nexus_adapter.builtin.ilink.crypto import (
     padded_size,
     pkcs7_pad,
 )
-from nexus_adapter.builtin.ilink.login import (
+from jarvis_adapter.builtin.ilink.login import (
     LoginState,
     MAX_QR_REFRESH,
     get_qrcode,
@@ -750,7 +750,7 @@ class TestAPI:
         assert len(msg["item_list"]) == 1
         assert msg["item_list"][0]["type"] == 1
         assert msg["item_list"][0]["text_item"]["text"] == "你好"
-        assert msg["client_id"].startswith("nexus:")
+        assert msg["client_id"].startswith("Jarvis:")
         assert body["base_info"]["channel_version"] == "3.0.1"
 
     async def test_send_without_context_token_still_sends(

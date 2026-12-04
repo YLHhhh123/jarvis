@@ -1,0 +1,25 @@
+[package]
+name = "jarvis-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jarvis-proto = { path = "../jarvis-proto" }
+# 向量数学算子（cosine / batch_cosine / normalize / topk）。
+# 单独成 crate 是为了将来能换 C/SIMD 后端而不动存储层。
+jarvis-cvec = { path = "../jarvis-cvec" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+# 嵌入客户端要调 OpenAI 兼容的 /v1/embeddings。
+# 用 workspace 里的定义（rustls-tls，不依赖系统 OpenSSL）：本机没有
+# OpenSSL 开发包，native-tls 会直接编不过。
+reqwest.workspace = true
+# `MemoryIndex` 的方法是 async，测试里要 `#[tokio::test]`。
+tokio.workspace = true

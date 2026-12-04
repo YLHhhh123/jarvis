@@ -1,5 +1,5 @@
 # ===========================================================================
-# Nexus QQ 适配器配置模板
+# Jarvis QQ 适配器配置模板
 # 复制成 config.toml 后按需修改；所有项都能被环境变量覆盖（见 README）。
 # ===========================================================================
 
@@ -15,12 +15,12 @@ path = "/ws"
 # 环境变量 ADAPTER_ACCESS_TOKEN 可覆盖（推荐，避免 token 落盘）。
 access_token = "改成你的"
 
-[nexus]
-# Nexus HTTP 接口基地址。末尾不要带 /。
+[Jarvis]
+# Jarvis HTTP 接口基地址。末尾不要带 /。
 base_url = "http://127.0.0.1:8787"
-# 读超时（秒）。Nexus 可能跑长任务（工具调用、多轮思考），不要调小。
+# 读超时（秒）。Jarvis 可能跑长任务（工具调用、多轮思考），不要调小。
 timeout_seconds = 180
-# 连接超时（秒）。Nexus 在本机/内网，5 秒连不上就是真连不上。
+# 连接超时（秒）。Jarvis 在本机/内网，5 秒连不上就是真连不上。
 connect_timeout_seconds = 5
 # 失败重试次数（只重试传输层失败与 5xx，4xx 一律不重试）。
 max_retries = 2
@@ -36,13 +36,13 @@ group_respond_all = false
 # 长回复分段字数上限。按句子切，不切断一句话。
 max_reply_chars = 1500
 # 全局并发上限。同一个 session 内部始终串行，这个值限制的是「同时有多少个
-# 不同 session 在等 Nexus」。Nexus 背后只有一块模型，堆太高只会全员超时。
+# 不同 session 在等 Jarvis」。Jarvis 背后只有一块模型，堆太高只会全员超时。
 max_concurrency = 8
 # 心跳超时（秒）。NapCat 每 30s 发一次 meta_event.heartbeat；
 # 超过这个时间一个字节都没收到就判定连接假死并主动关闭。
 heartbeat_timeout_seconds = 300
-# 命中群前缀时，是否把前缀从正文里去掉再发给 Nexus。
-# 例：group_prefix="/" 时 "/你好" → Nexus 收到 "你好"。
+# 命中群前缀时，是否把前缀从正文里去掉再发给 Jarvis。
+# 例：group_prefix="/" 时 "/你好" → Jarvis 收到 "你好"。
 strip_group_prefix = true
 
 [logging]

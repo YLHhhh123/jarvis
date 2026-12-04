@@ -12,21 +12,21 @@ from typing import Any
 
 import pytest
 
-from nexus_adapter.errors import ConfigError, PluginLoadError, PluginNotFoundError
-from nexus_adapter.manager import (
+from jarvis_adapter.errors import ConfigError, PluginLoadError, PluginNotFoundError
+from jarvis_adapter.manager import (
     PluginInfo,
     PluginManager,
     mask_secrets,
     read_manifest,
     validate_config,
 )
-from nexus_adapter.message import IncomingMessage
-from nexus_adapter.plugin import AdapterPlugin
+from jarvis_adapter.message import IncomingMessage
+from jarvis_adapter.plugin import AdapterPlugin
 
 #: 一个「记录调用」的标准插件体。``{class_name}``/``{name}``/``{desc}`` 由
 #: :func:`write_plugin` 填充；``{body}`` 是子类可以覆盖的方法。
 PLUGIN_TEMPLATE = """\
-from nexus_adapter import AdapterPlugin, OutgoingMessage
+from jarvis_adapter import AdapterPlugin, OutgoingMessage
 
 class {class_name}(AdapterPlugin):
     name = "{name}"
@@ -101,7 +101,7 @@ def write_plugin(
 def manager_for(tmp_path: Path, **kwargs: Any) -> PluginManager:
     """造一个只管 ``tmp_path`` 下目录插件的管理器。
 
-    默认关掉 entry_points：CI 环境里可能真装了些 ``nexus.adapters`` 包，
+    默认关掉 entry_points：CI 环境里可能真装了些 ``Jarvis.adapters`` 包，
     会让断言变得不可重复。
     """
     return PluginManager(
@@ -217,7 +217,7 @@ class TestDiscover:
             extra_files={"helper.py": "VALUE = 42\n"},
             source=textwrap.dedent(
                 """\
-                from nexus_adapter import AdapterPlugin, OutgoingMessage
+                from jarvis_adapter import AdapterPlugin, OutgoingMessage
                 from .helper import VALUE
 
                 class SimpleAdapter(AdapterPlugin):
@@ -244,7 +244,7 @@ class TestDiscover:
                 "pkg/__init__.py": "",
                 "pkg/adapter.py": textwrap.dedent(
                     """\
-                    from nexus_adapter import AdapterPlugin, OutgoingMessage
+                    from jarvis_adapter import AdapterPlugin, OutgoingMessage
 
                     class NestedAdapter(AdapterPlugin):
                         name = "nested"
@@ -400,7 +400,7 @@ class TestLifecycle:
             "bad",
             source=textwrap.dedent(
                 """\
-                from nexus_adapter import AdapterPlugin, OutgoingMessage
+                from jarvis_adapter import AdapterPlugin, OutgoingMessage
 
                 class SimpleAdapter(AdapterPlugin):
                     name = "bad"
@@ -433,7 +433,7 @@ class TestLifecycle:
             source=textwrap.dedent(
                 """\
                 import asyncio
-                from nexus_adapter import AdapterPlugin, OutgoingMessage
+                from jarvis_adapter import AdapterPlugin, OutgoingMessage
 
                 class SimpleAdapter(AdapterPlugin):
                     name = "stuck"
@@ -463,7 +463,7 @@ class TestLifecycle:
             "boom",
             source=textwrap.dedent(
                 """\
-                from nexus_adapter import AdapterPlugin, OutgoingMessage
+                from jarvis_adapter import AdapterPlugin, OutgoingMessage
 
                 class SimpleAdapter(AdapterPlugin):
                     name = "boom"
@@ -536,7 +536,7 @@ class TestLifecycle:
             "flaky",
             source=textwrap.dedent(
                 """\
-                from nexus_adapter import AdapterPlugin, OutgoingMessage
+                from jarvis_adapter import AdapterPlugin, OutgoingMessage
 
                 ATTEMPTS = 0
 

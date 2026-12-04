@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# build-linux.sh — Nexus 的 Linux 构建脚本
+# build-linux.sh — Jarvis 的 Linux 构建脚本
 #
 # 干什么：
 #   1. 默认构建 glibc 动态链接版（target/x86_64-unknown-linux-gnu）
@@ -28,7 +28,7 @@ set -euo pipefail
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 readonly DIST_DIR="$ROOT_DIR/dist"
-readonly BIN_NAME="nexus"
+readonly BIN_NAME="jarvis"
 
 readonly TARGET_GNU="x86_64-unknown-linux-gnu"
 readonly TARGET_MUSL="x86_64-unknown-linux-musl"
@@ -92,11 +92,11 @@ fi
 
 mkdir -p "$DIST_DIR"
 
-# C 加速后端（可选）。这个 feature 会让 nexus-cvec 编 C，不影响链接方式。
+# C 加速后端（可选）。这个 feature 会让 jarvis-cvec 编 C，不影响链接方式。
 FEATURE_ARGS=()
 if [ "$WANT_C_NATIVE" -eq 1 ]; then
-    FEATURE_ARGS=(--features nexus-cvec/c-native)
-    log "已请求 c-native：nexus-cvec 会用 C 实现编译"
+    FEATURE_ARGS=(--features jarvis-cvec/c-native)
+    log "已请求 c-native：jarvis-cvec 会用 C 实现编译"
 fi
 
 # --- 校验函数 ---------------------------------------------------------------
@@ -151,7 +151,7 @@ if [ "$WANT_GNU" -eq 1 ]; then
     cargo build --release --target "$TARGET_GNU" "${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}"
 
     SRC="$ROOT_DIR/target/$TARGET_GNU/release/$BIN_NAME"
-    DEST="$DIST_DIR/nexus-linux-gnu-x86_64"
+    DEST="$DIST_DIR/jarvis-linux-gnu-x86_64"
     cp -f "$SRC" "$DEST"
     chmod +x "$DEST"
     report_artifact "$DEST" "glibc 动态版"
@@ -187,7 +187,7 @@ if [ "$WANT_MUSL" -eq 1 ]; then
     cargo build --release --target "$TARGET_MUSL" "${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}"
 
     SRC="$ROOT_DIR/target/$TARGET_MUSL/release/$BIN_NAME"
-    DEST="$DIST_DIR/nexus-linux-musl-x86_64"
+    DEST="$DIST_DIR/jarvis-linux-musl-x86_64"
     cp -f "$SRC" "$DEST"
     chmod +x "$DEST"
     report_artifact "$DEST" "musl 静态版"
@@ -200,5 +200,5 @@ ls -lh "$DIST_DIR" | sed 's/^/  /'
 
 if [ "$WANT_MUSL" -eq 1 ]; then
     printf '\n\033[1;32m提示：musl 版是单文件，直接 scp 到任何 x86_64 Linux 即可运行。\033[0m\n'
-    printf '  scp %s/nexus-linux-musl-x86_64 user@host:/usr/local/bin/nexus\n' "$DIST_DIR"
+    printf '  scp %s/jarvis-linux-musl-x86_64 user@host:/usr/local/bin/jarvis\n' "$DIST_DIR"
 fi

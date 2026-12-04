@@ -7,7 +7,7 @@
 它会：
 1. 在临时目录造一个**目录插件**
 2. 在临时目录造一个**内置插件**（模拟 builtin/ 布局）
-3. 用 pip 装一个真带 ``nexus.adapters`` entry_point 的一次性包
+3. 用 pip 装一个真带 ``Jarvis.adapters`` entry_point 的一次性包
 4. 分别验证三种来源，并验证优先级与去重
 5. 跑一遍 ``--list-plugins`` / ``--check-config``
 """
@@ -25,12 +25,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from nexus_adapter.config import load_config  # noqa: E402
-from nexus_adapter.manager import PluginManager  # noqa: E402
+from jarvis_adapter.config import load_config  # noqa: E402
+from jarvis_adapter.manager import PluginManager  # noqa: E402
 
 
 PLUGIN_SRC = """\
-from nexus_adapter import AdapterPlugin, OutgoingMessage
+from jarvis_adapter import AdapterPlugin, OutgoingMessage
 
 class {cls}(AdapterPlugin):
     name = "{name}"
@@ -94,7 +94,7 @@ def main() -> int:
         stream=sys.stdout,
     )
 
-    work = Path(tempfile.mkdtemp(prefix="nexus-discovery-"))
+    work = Path(tempfile.mkdtemp(prefix="Jarvis-discovery-"))
     try:
         # ---- 1. 目录插件 ----
         rule("① 目录插件（plugin_dirs 扫描）")
@@ -121,7 +121,7 @@ def main() -> int:
         print(f"  -> 发现 {len(mgr.discovered)} 个")
 
         # ---- 2. 内置插件 ----
-        rule("② 内置插件（nexus_adapter/builtin/*/plugin.toml 布局）")
+        rule("② 内置插件（jarvis_adapter/builtin/*/plugin.toml 布局）")
         builtin = work / "builtin"
         make_plugin(builtin, "qq", name="qq", desc="OneBot v11 适配器（内置）")
         mgr2 = PluginManager(builtin_dir=builtin, include_entry_points=False)
@@ -129,14 +129,14 @@ def main() -> int:
             print(f"  {info.describe()}  source={info.source}")
 
         # ---- 3. entry_point 插件（真 pip 安装）----
-        rule("③ entry_point 插件（真装一个带 nexus.adapters 的包到独立目录）")
+        rule("③ entry_point 插件（真装一个带 Jarvis.adapters 的包到独立目录）")
         ep_site = work / "epsite"
-        pkg_src = ep_site / "nexus_adapter_demo"
+        pkg_src = ep_site / "jarvis_adapter_demo"
         pkg_src.mkdir(parents=True)
         (pkg_src / "__init__.py").write_text(
             textwrap.dedent(
                 """\
-                from nexus_adapter import AdapterPlugin, OutgoingMessage
+                from jarvis_adapter import AdapterPlugin, OutgoingMessage
 
                 class EntryPointAdapter(AdapterPlugin):
                     name = "entrypoint_demo"
@@ -158,13 +158,13 @@ def main() -> int:
         # 直接铺一个 dist-info：这就是 pip 装完之后 site-packages 里的真实形状。
         # 不用 ``pip install`` 是因为它需要 setuptools 在场（干净 venv 里不一定有），
         # 而 importlib.metadata 只读 dist-info + entry_points.txt，与 pip 无关。
-        dist_info = ep_site / "nexus_adapter_demo-3.2.1.dist-info"
+        dist_info = ep_site / "jarvis_adapter_demo-3.2.1.dist-info"
         dist_info.mkdir()
         (dist_info / "METADATA").write_text(
             textwrap.dedent(
                 """\
                 Metadata-Version: 2.1
-                Name: nexus-adapter-demo
+                Name: jarvis-adapter-demo
                 Version: 3.2.1
                 Summary: 演示用 entry_point 插件包
                 Requires-Python: >=3.11
@@ -176,8 +176,8 @@ def main() -> int:
         (dist_info / "entry_points.txt").write_text(
             textwrap.dedent(
                 """\
-                [nexus.adapters]
-                entrypoint_demo = nexus_adapter_demo:EntryPointAdapter
+                [Jarvis.adapters]
+                entrypoint_demo = jarvis_adapter_demo:EntryPointAdapter
                 """
             ),
             encoding="utf-8",
@@ -191,7 +191,7 @@ def main() -> int:
         importlib.invalidate_caches()
         ilmd.MetadataPathFinder.invalidate_caches()
         found_eps = [
-            (ep.name, ep.value) for ep in ilmd.entry_points(group="nexus.adapters")
+            (ep.name, ep.value) for ep in ilmd.entry_points(group="Jarvis.adapters")
         ]
         print(f"  importlib.metadata 看到: {found_eps}")
 
@@ -259,9 +259,9 @@ def main() -> int:
         )
         for args in (["--list-plugins"], ["--check-config"]):
             print()
-            print(f"$ python -m nexus_adapter.main --config config.toml {' '.join(args)}")
+            print(f"$ python -m jarvis_adapter.main --config config.toml {' '.join(args)}")
             proc = subprocess.run(
-                [sys.executable, "-m", "nexus_adapter.main", "--config", str(conf), *args],
+                [sys.executable, "-m", "jarvis_adapter.main", "--config", str(conf), *args],
                 capture_output=True,
                 text=True,
                 cwd=str(Path(__file__).resolve().parent.parent),

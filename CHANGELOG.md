@@ -6,7 +6,7 @@
 
 本轮把三个层次都改成了「稳定内核 + 可替换插件」，现有实现零改动。
 
-#### 决策部（nexus-brain）
+#### 决策部（jarvis-brain）
 
 ```
 kernel/   5,781 行   稳定内核（orchestrator / session / error / stats）
@@ -19,7 +19,7 @@ builtin/  2,092 行   8 个插件壳
 - `Arc<LlmClient>` → `Arc<dyn ChatProvider>` 用 unsize 强制转换，零成本
 - 现有 24 个实现文件 MD5 全部未变
 
-#### 执行部（nexus-exec）
+#### 执行部（jarvis-exec）
 
 ```
 kernel/     757 行   error / process
@@ -74,7 +74,7 @@ POST /v1/audio/speech              返回音频二进制
 
 #### 向量语义检索
 
-- 新增 `nexus index` 子命令（`status` / `rebuild`）
+- 新增 `jarvis index` 子命令（`status` / `rebuild`）
 - 修复 `rebuild` 不落盘的缺陷（此前报「成功」但索引文件不存在）
 - `doctor` 区分「已生效」与「配置了但没生效」
 

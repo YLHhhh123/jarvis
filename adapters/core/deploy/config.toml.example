@@ -1,15 +1,15 @@
 # =============================================================================
-# Nexus 适配器 —— 完整配置样例（五个平台全配）
+# Jarvis 适配器 —— 完整配置样例（五个平台全配）
 # =============================================================================
 #
-# 复制成 config.toml 后改。安装脚本安装到 /etc/nexus-adapter/config.toml。
+# 复制成 config.toml 后改。安装脚本安装到 /etc/jarvis-adapter/config.toml。
 #
 # 三条通用规则：
 #
 #   1. 优先级：环境变量 > 本文件 > 内置默认值。
-#      环境变量格式 NEXUS_ADAPTER__<节>__<字段>（双下划线走层级）：
-#        NEXUS_ADAPTER__CORE__NEXUS__BASE_URL=http://127.0.0.1:8787
-#        NEXUS_ADAPTER__ADAPTERS__QQ__ACCESS_TOKEN=xxxx
+#      环境变量格式 jarvis_adapter__<节>__<字段>（双下划线走层级）：
+#        jarvis_adapter__CORE__JARVIS__BASE_URL=http://127.0.0.1:8787
+#        jarvis_adapter__ADAPTERS__QQ__ACCESS_TOKEN=xxxx
 #
 #   2. 插件「没配 = 不启用」。装了五个插件只想跑一个，不用给别的手写
 #      enabled = false —— 但要显式写 enabled = true 才会启用。
@@ -19,7 +19,7 @@
 #
 # 分节速查：
 #   [core.behavior]  要不要回、回多长、并发、语音策略、黑白名单、群规则
-#   [core.nexus]     指向 Nexus HTTP 服务
+#   [core.Jarvis]     指向 Jarvis HTTP 服务
 #   [core.logging]   日志级别与文件
 #   [core.audio]     STT/TTS 参数（语音能力）
 #   [core]           目录插件扫描路径
@@ -40,7 +40,7 @@ group_respond_all = false
 # 超长回复会被切成多段按顺序发（切分保证不丢字）。
 max_reply_chars = 1500
 
-# 同时在途的 Nexus 调用上限。Nexus 背后是一个模型，堆太多只会一起超时。
+# 同时在途的 Jarvis 调用上限。Jarvis 背后是一个模型，堆太多只会一起超时。
 # 这是**排队**不是拒绝：超过上限的消息等前面的跑完再发。
 max_concurrency = 8
 
@@ -77,10 +77,10 @@ default_group_require_mention = true
 
 
 # -----------------------------------------------------------------------------
-# [core.nexus] 指向 Nexus
+# [core.Jarvis] 指向 Jarvis
 # -----------------------------------------------------------------------------
-[core.nexus]
-# Nexus HTTP 服务地址。同机部署就是 127.0.0.1:8787（nexus serve 的默认 bind）。
+[core.Jarvis]
+# Jarvis HTTP 服务地址。同机部署就是 127.0.0.1:8787（Jarvis serve 的默认 bind）。
 base_url = "http://127.0.0.1:8787"
 
 # 读超时：**两次 socket 读之间的空闲上限**，不是整轮总时长。
@@ -89,7 +89,7 @@ base_url = "http://127.0.0.1:8787"
 # 否则一个 3 分钟的工具调用必然被误杀。
 timeout_seconds = 180
 
-# 连接超时。Nexus 在本机/内网，5 秒连不上就是真连不上。
+# 连接超时。Jarvis 在本机/内网，5 秒连不上就是真连不上。
 connect_timeout_seconds = 5
 
 # 重试次数。只重试 5xx 与网络错误；4xx 立即失败（请求写错了，重试无用）。
@@ -121,14 +121,14 @@ plugin_dirs = ["plugins"]
 # [core.audio] 语音参数（STT 入站转写 / TTS 出站合成）
 # -----------------------------------------------------------------------------
 # 这一节管**参数**；「什么时候用语音」是 [core.behavior] voice_reply 管**策略**。
-# 上游地址与模型名不在这里 —— 它们在 Nexus 的 nexus.toml [audio.stt]/[audio.tts]。
-# 适配器只调用 Nexus 的 /v1/audio/transcriptions 与 /v1/audio/speech。
+# 上游地址与模型名不在这里 —— 它们在 Jarvis 的 jarvis.toml [audio.stt]/[audio.tts]。
+# 适配器只调用 Jarvis 的 /v1/audio/transcriptions 与 /v1/audio/speech。
 [core.audio]
 # 是否对入站语音做转写。关掉 = 完全不做网络调用，text 里原样保留 [语音]。
 stt_enabled = true
 
 # 单条语音体积上限（字节）。超过就不转写，标 [语音（过大）]。
-# 默认 25MB —— 与 Nexus 侧 /v1/audio/transcriptions 的 body 上限一致。
+# 默认 25MB —— 与 Jarvis 侧 /v1/audio/transcriptions 的 body 上限一致。
 max_audio_bytes = 26214400
 
 # 单次转写超时（秒）。超时按「转写失败」处理，消息照常走（不吞消息）。
@@ -140,7 +140,7 @@ stt_language = ""
 # 单次合成超时（秒）。超时降级成文字。
 tts_timeout_seconds = 90
 
-# 合成音色。空 = 用 Nexus / 上游的默认音色。
+# 合成音色。空 = 用 Jarvis / 上游的默认音色。
 # 具体可选值取决于上游 TTS 模型（如阿里云 sambert 的 "zhide"）。
 tts_voice = ""
 
@@ -149,7 +149,7 @@ tts_voice = ""
 # 平台 1：QQ（OneBot v11 反向 WebSocket）
 # =============================================================================
 # 链路：QQ → NapCat/SnowLuma（OneBot v11 客户端）→ 本适配器（WS 服务端，:6221）
-# 详细文档：nexus_adapter/builtin/qq/README.md
+# 详细文档：jarvis_adapter/builtin/qq/README.md
 [adapters.qq]
 enabled = true
 bind = "0.0.0.0"
@@ -168,7 +168,7 @@ bot_self_id = "10001"
 # =============================================================================
 # 平台 2：Telegram（Bot API，长轮询 / Webhook）
 # =============================================================================
-# 详细文档：nexus_adapter/builtin/telegram/README.md
+# 详细文档：jarvis_adapter/builtin/telegram/README.md
 [adapters.telegram]
 enabled = false
 # 必填。@BotFather → /newbot 拿到，形如 123456789:AAH...
@@ -194,7 +194,7 @@ webhook_url = ""
 # =============================================================================
 # 平台 3：Discord（Gateway WebSocket + REST）
 # =============================================================================
-# 详细文档：nexus_adapter/builtin/discord/README.md
+# 详细文档：jarvis_adapter/builtin/discord/README.md
 #
 # **必读**：intents 默认 37377 = GUILDS(1) | GUILD_MESSAGES(512)
 #          | DIRECT_MESSAGES(4096) | MESSAGE_CONTENT(32768)
@@ -220,7 +220,7 @@ request_timeout_seconds = 10
 # =============================================================================
 # 平台 4：企业微信（应用消息 + 群机器人 webhook）
 # =============================================================================
-# 详细文档：nexus_adapter/builtin/wecom/README.md
+# 详细文档：jarvis_adapter/builtin/wecom/README.md
 #
 # 与 QQ/Telegram 不同：企业微信是**回调**模式，需要一个公网可达的地址，
 # 并且后台填的 URL / Token / EncodingAESKey 必须与这里完全一致。
@@ -246,7 +246,7 @@ command_prefix = "/"
 # =============================================================================
 # 平台 5：微信 iLink（实验性，仅私聊）
 # =============================================================================
-# 详细文档：nexus_adapter/builtin/ilink/README.md
+# 详细文档：jarvis_adapter/builtin/ilink/README.md
 #
 # **风险先读**：绑定的是「微信 ClawBot」——腾讯账号体系里一个真实微信号。
 # 被判定异常时后果落在这个号上（轻则解绑，重则限制登录）。

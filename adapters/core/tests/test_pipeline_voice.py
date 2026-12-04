@@ -11,7 +11,7 @@
 16      合成失败 → 降级成文字
 ======  ==================================================
 
-全部走真实 HTTP（本地 Nexus 桩），只有插件是记录型替身。
+全部走真实 HTTP（本地 jarvis 桩），只有插件是记录型替身。
 """
 
 from __future__ import annotations
@@ -22,12 +22,12 @@ from typing import Any
 import pytest
 from aiohttp import web
 
-from nexus_adapter.brain import BrainClient
-from nexus_adapter.media import MediaProcessor
-from nexus_adapter.message import IncomingMessage, MediaAttachment, OutgoingMessage
-from nexus_adapter.pipeline import Pipeline
-from nexus_adapter.plugin import AdapterPlugin
-from nexus_adapter.router import BehaviorConfig
+from jarvis_adapter.brain import BrainClient
+from jarvis_adapter.media import MediaProcessor
+from jarvis_adapter.message import IncomingMessage, MediaAttachment, OutgoingMessage
+from jarvis_adapter.pipeline import Pipeline
+from jarvis_adapter.plugin import AdapterPlugin
+from jarvis_adapter.router import BehaviorConfig
 
 #: 合成的「音频」。够长，过得了最小长度检查。
 WAV = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 64
@@ -37,11 +37,11 @@ AUDIO = b"RIFFfa ke wave bytes" + b"\x00" * 32
 
 
 # --------------------------------------------------------------------------- #
-# 桩：Nexus（chat + 两个语音端点）
+# 桩：jarvis（chat + 两个语音端点）
 # --------------------------------------------------------------------------- #
 
 
-class Nexus:
+class Jarvis:
     """同时提供 chat / transcriptions / speech 的桩。"""
 
     def __init__(self) -> None:
@@ -53,7 +53,7 @@ class Nexus:
         self._runner: web.AppRunner | None = None
         self.base_url = ""
 
-    async def __aenter__(self) -> "Nexus":
+    async def __aenter__(self) -> "Jarvis":
         app = web.Application()
         app.router.add_post("/v1/chat", self._chat)
         app.router.add_post("/v1/audio/transcriptions", self._transcribe)
@@ -99,8 +99,8 @@ class Nexus:
 
 
 @pytest.fixture
-async def nexus() -> Any:
-    async with Nexus() as server:
+async def jarvis_server() -> Any:
+    async with Jarvis() as server:
         yield server
 
 
@@ -139,7 +139,7 @@ class VoicePlugin(AdapterPlugin):
         self.voices.append((msg, audio))
 
 
-def client_for(server: Nexus) -> BrainClient:
+def client_for(server: Jarvis) -> BrainClient:
     return BrainClient(server.base_url, max_retries=0, retry_backoff=(0.0,))
 
 
@@ -164,7 +164,7 @@ def text_msg(text: str = "你好") -> IncomingMessage:
 
 
 def make_pipeline(
-    server: Nexus,
+    server: Jarvis,
     brain: BrainClient,
     plugin: AdapterPlugin,
     *,
@@ -186,23 +186,23 @@ def make_pipeline(
 
 class TestNever:
     async def test_voice_input_still_answers_with_text(
-        self, nexus: Nexus
+        self, jarvis_server: Jarvis
     ) -> None:
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="never")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="never")
             await pipeline.handle(voice_msg())
 
         assert len(plugin.texts) == 1
         assert plugin.texts[0].text == "这是回复"
         assert plugin.voices == []
-        assert nexus.count("/v1/audio/speech") == 0, "never 不该调合成"
+        assert jarvis_server.count("/v1/audio/speech") == 0, "never 不该调合成"
         assert pipeline.stats.voice_sent == 0
 
-    async def test_as_voice_flag_is_false(self, nexus: Nexus) -> None:
+    async def test_as_voice_flag_is_false(self, jarvis_server: Jarvis) -> None:
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin)
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin)
             await pipeline.handle(text_msg())
 
         assert plugin.texts[0].as_voice is False
@@ -214,13 +214,13 @@ class TestNever:
 
 
 class TestAlways:
-    async def test_text_input_gets_voice_reply(self, nexus: Nexus) -> None:
+    async def test_text_input_gets_voice_reply(self, jarvis_server: Jarvis) -> None:
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="always")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="always")
             await pipeline.handle(text_msg())
 
-        assert nexus.count("/v1/audio/speech") == 1
+        assert jarvis_server.count("/v1/audio/speech") == 1
         assert len(plugin.voices) == 1
         msg, audio = plugin.voices[0]
         assert audio == WAV
@@ -228,22 +228,22 @@ class TestAlways:
         assert plugin.texts == [], "不该同时发文字"
         assert pipeline.stats.voice_sent == 1
 
-    async def test_speech_payload_uses_reply_text(self, nexus: Nexus) -> None:
+    async def test_speech_payload_uses_reply_text(self, jarvis_server: Jarvis) -> None:
         import json
 
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="always")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="always")
             await pipeline.handle(text_msg())
 
-        speech_calls = [c for c in nexus.calls if c["path"] == "/v1/audio/speech"]
+        speech_calls = [c for c in jarvis_server.calls if c["path"] == "/v1/audio/speech"]
         body = json.loads(speech_calls[0]["body"])
         assert body["input"] == "这是回复"
 
-    async def test_voice_input_also_voice(self, nexus: Nexus) -> None:
+    async def test_voice_input_also_voice(self, jarvis_server: Jarvis) -> None:
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="always")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="always")
             await pipeline.handle(voice_msg())
 
         assert len(plugin.voices) == 1
@@ -255,11 +255,11 @@ class TestAlways:
 
 
 class TestWhenInputIsVoice:
-    async def test_voice_input_replies_with_voice(self, nexus: Nexus) -> None:
+    async def test_voice_input_replies_with_voice(self, jarvis_server: Jarvis) -> None:
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             pipeline = make_pipeline(
-                nexus, brain, plugin, voice_reply="when_input_is_voice"
+                jarvis_server, brain, plugin, voice_reply="when_input_is_voice"
             )
             await pipeline.handle(voice_msg())
 
@@ -267,37 +267,37 @@ class TestWhenInputIsVoice:
         assert plugin.texts == []
         assert pipeline.stats.voice_sent == 1
 
-    async def test_text_input_replies_with_text(self, nexus: Nexus) -> None:
+    async def test_text_input_replies_with_text(self, jarvis_server: Jarvis) -> None:
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             pipeline = make_pipeline(
-                nexus, brain, plugin, voice_reply="when_input_is_voice"
+                jarvis_server, brain, plugin, voice_reply="when_input_is_voice"
             )
             await pipeline.handle(text_msg())
 
         assert len(plugin.texts) == 1
         assert plugin.voices == []
-        assert nexus.count("/v1/audio/speech") == 0
+        assert jarvis_server.count("/v1/audio/speech") == 0
 
-    async def test_placeholder_alone_is_not_voice_input(self, nexus: Nexus) -> None:
+    async def test_placeholder_alone_is_not_voice_input(self, jarvis_server: Jarvis) -> None:
         """正文里写着 ``[语音]`` 但**没有附件**：不算语音输入。"""
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             pipeline = make_pipeline(
-                nexus, brain, plugin, voice_reply="when_input_is_voice"
+                jarvis_server, brain, plugin, voice_reply="when_input_is_voice"
             )
             await pipeline.handle(text_msg("[语音] 假装是语音"))
 
         assert plugin.voices == []
         assert len(plugin.texts) == 1
 
-    async def test_transcription_happens_before_decision(self, nexus: Nexus) -> None:
+    async def test_transcription_happens_before_decision(self, jarvis_server: Jarvis) -> None:
         """纯语音（text 为空）必须先转写再判断，否则会被 EMPTY 跳过。"""
-        nexus.transcribe_text = "转写出来的话"
+        jarvis_server.transcribe_text = "转写出来的话"
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             pipeline = make_pipeline(
-                nexus, brain, plugin, voice_reply="when_input_is_voice"
+                jarvis_server, brain, plugin, voice_reply="when_input_is_voice"
             )
             # text 空串 + 有语音附件
             msg = IncomingMessage(
@@ -312,19 +312,19 @@ class TestWhenInputIsVoice:
             result = await pipeline.handle(msg)
 
         assert result is not None, "转写后不该被当成空消息跳过"
-        assert nexus.count("/v1/chat") == 1
+        assert jarvis_server.count("/v1/chat") == 1
         import json
 
-        chat = [c for c in nexus.calls if c["path"] == "/v1/chat"][0]
+        chat = [c for c in jarvis_server.calls if c["path"] == "/v1/chat"][0]
         assert "转写出来的话" in json.loads(chat["body"])["text"]
 
-    async def test_transcription_failure_still_replies(self, nexus: Nexus) -> None:
+    async def test_transcription_failure_still_replies(self, jarvis_server: Jarvis) -> None:
         """转写失败仍然要回（模型看到「（转写失败）」也能回应）。"""
-        nexus.transcribe_status = 400
+        jarvis_server.transcribe_status = 400
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             pipeline = make_pipeline(
-                nexus, brain, plugin, voice_reply="when_input_is_voice"
+                jarvis_server, brain, plugin, voice_reply="when_input_is_voice"
             )
             result = await pipeline.handle(voice_msg())
 
@@ -338,10 +338,10 @@ class TestWhenInputIsVoice:
 
 
 class TestUnsupportedPlugin:
-    async def test_falls_back_to_text(self, nexus: Nexus) -> None:
+    async def test_falls_back_to_text(self, jarvis_server: Jarvis) -> None:
         plugin = VoicePlugin(support=False)
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="always")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="always")
             await pipeline.handle(text_msg())
 
         assert len(plugin.texts) == 1
@@ -350,20 +350,20 @@ class TestUnsupportedPlugin:
         assert pipeline.stats.voice_skipped == 1
         assert pipeline.stats.voice_sent == 0
 
-    async def test_no_tts_call_wasted(self, nexus: Nexus) -> None:
+    async def test_no_tts_call_wasted(self, jarvis_server: Jarvis) -> None:
         """不支持时连合成都不该调（省一次上游调用）。"""
         plugin = VoicePlugin(support=False)
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="always")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="always")
             await pipeline.handle(text_msg())
 
-        assert nexus.count("/v1/audio/speech") == 0
+        assert jarvis_server.count("/v1/audio/speech") == 0
 
-    async def test_message_not_lost(self, nexus: Nexus) -> None:
+    async def test_message_not_lost(self, jarvis_server: Jarvis) -> None:
         """降级的核心要求：用户**必须**收到东西。"""
         plugin = VoicePlugin(support=False)
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="always")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="always")
             await pipeline.handle(text_msg("重要内容"))
 
         assert len(plugin.texts) == 1
@@ -376,46 +376,46 @@ class TestUnsupportedPlugin:
 
 
 class TestSynthesisFailure:
-    async def test_4xx_falls_back(self, nexus: Nexus) -> None:
-        nexus.speech = (400, b'{"error":"not configured"}', "application/json")
+    async def test_4xx_falls_back(self, jarvis_server: Jarvis) -> None:
+        jarvis_server.speech = (400, b'{"error":"not configured"}', "application/json")
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="always")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="always")
             await pipeline.handle(text_msg())
 
         assert len(plugin.texts) == 1
         assert plugin.voices == []
         assert pipeline.stats.voice_failed == 1
 
-    async def test_5xx_falls_back(self, nexus: Nexus) -> None:
-        nexus.speech = (500, b'{"error":"boom"}', "application/json")
+    async def test_5xx_falls_back(self, jarvis_server: Jarvis) -> None:
+        jarvis_server.speech = (500, b'{"error":"boom"}', "application/json")
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="always")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="always")
             await pipeline.handle(text_msg())
 
         assert len(plugin.texts) == 1
         assert pipeline.stats.voice_failed == 1
 
-    async def test_empty_audio_falls_back(self, nexus: Nexus) -> None:
+    async def test_empty_audio_falls_back(self, jarvis_server: Jarvis) -> None:
         """合成返回空字节：不该把它交给插件。"""
-        nexus.speech = (200, b"", "audio/wav")
+        jarvis_server.speech = (200, b"", "audio/wav")
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="always")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="always")
             await pipeline.handle(text_msg())
 
         assert len(plugin.texts) == 1
         assert plugin.voices == []
         assert pipeline.stats.voice_failed == 1
 
-    async def test_connection_error_falls_back(self, nexus: Nexus) -> None:
-        """Nexus 整个挂掉：chat 成功但 speech 超时/连不上。"""
-        nexus.speech = (200, WAV, "audio/wav")
+    async def test_connection_error_falls_back(self, jarvis_server: Jarvis) -> None:
+        """jarvis 整个挂掉：chat 成功但 speech 超时/连不上。"""
+        jarvis_server.speech = (200, WAV, "audio/wav")
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             pipeline = make_pipeline(
-                nexus, brain, plugin, voice_reply="always", tts_timeout_seconds=0.01
+                jarvis_server, brain, plugin, voice_reply="always", tts_timeout_seconds=0.01
             )
             await pipeline.handle(text_msg())
 
@@ -424,13 +424,13 @@ class TestSynthesisFailure:
 
 
 class TestSendVoiceFailure:
-    async def test_send_voice_exception_falls_back(self, nexus: Nexus) -> None:
+    async def test_send_voice_exception_falls_back(self, jarvis_server: Jarvis) -> None:
         """插件说支持、但发送时抛异常：重试用尽后降级成文字。"""
         plugin = VoicePlugin()
         plugin.voice_error = RuntimeError("平台拒绝")
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             pipeline = make_pipeline(
-                nexus, brain, plugin, voice_reply="always", send_retries=1
+                jarvis_server, brain, plugin, voice_reply="always", send_retries=1
             )
             await pipeline.handle(text_msg())
 
@@ -438,13 +438,13 @@ class TestSendVoiceFailure:
         assert plugin.voices == []
         assert pipeline.stats.voice_failed == 1
 
-    async def test_degraded_text_has_as_voice_false(self, nexus: Nexus) -> None:
+    async def test_degraded_text_has_as_voice_false(self, jarvis_server: Jarvis) -> None:
         """降级的文字消息不能带 ``as_voice=True``（否则会绕回合成）。"""
         plugin = VoicePlugin()
         plugin.voice_error = RuntimeError("平台拒绝")
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             pipeline = make_pipeline(
-                nexus, brain, plugin, voice_reply="always", send_retries=0
+                jarvis_server, brain, plugin, voice_reply="always", send_retries=0
             )
             await pipeline.handle(text_msg())
 
@@ -457,11 +457,11 @@ class TestSendVoiceFailure:
 
 
 class TestSegmentation:
-    async def test_only_last_segment_is_voice(self, nexus: Nexus) -> None:
+    async def test_only_last_segment_is_voice(self, jarvis_server: Jarvis) -> None:
         """长回复：前面发文字，最后一段发语音。"""
-        nexus.chat_reply = "一句。" * 40
+        jarvis_server.chat_reply = "一句。" * 40
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             pipeline = Pipeline(
                 brain,
                 behavior=BehaviorConfig(voice_reply="always", max_reply_chars=20),
@@ -481,34 +481,34 @@ class TestSegmentation:
 
 
 class TestMediaWiring:
-    async def test_pipeline_creates_processor_by_default(self, nexus: Nexus) -> None:
+    async def test_pipeline_creates_processor_by_default(self, jarvis_server: Jarvis) -> None:
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin)
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin)
             assert isinstance(pipeline.media, MediaProcessor)
             assert pipeline.media.enabled is True
 
-    async def test_shared_processor_passed_in(self, nexus: Nexus) -> None:
+    async def test_shared_processor_passed_in(self, jarvis_server: Jarvis) -> None:
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             processor = MediaProcessor(brain, enabled=False)
-            pipeline = make_pipeline(nexus, brain, plugin, media_processor=processor)
+            pipeline = make_pipeline(jarvis_server, brain, plugin, media_processor=processor)
             assert pipeline.media is processor
 
-    async def test_disabled_processor_leaves_placeholder(self, nexus: Nexus) -> None:
+    async def test_disabled_processor_leaves_placeholder(self, jarvis_server: Jarvis) -> None:
         import json
 
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
+        async with client_for(jarvis_server) as brain:
             processor = MediaProcessor(brain, enabled=False)
             pipeline = make_pipeline(
-                nexus, brain, plugin, media_processor=processor
+                jarvis_server, brain, plugin, media_processor=processor
             )
             await pipeline.handle(voice_msg())
 
-        chat = [c for c in nexus.calls if c["path"] == "/v1/chat"][0]
+        chat = [c for c in jarvis_server.calls if c["path"] == "/v1/chat"][0]
         assert json.loads(chat["body"])["text"] == "[语音]"
-        assert nexus.count("/v1/audio/transcriptions") == 0
+        assert jarvis_server.count("/v1/audio/transcriptions") == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -517,10 +517,10 @@ class TestMediaWiring:
 
 
 class TestStats:
-    async def test_voice_counters(self, nexus: Nexus) -> None:
+    async def test_voice_counters(self, jarvis_server: Jarvis) -> None:
         plugin = VoicePlugin()
-        async with client_for(nexus) as brain:
-            pipeline = make_pipeline(nexus, brain, plugin, voice_reply="always")
+        async with client_for(jarvis_server) as brain:
+            pipeline = make_pipeline(jarvis_server, brain, plugin, voice_reply="always")
             await pipeline.handle(text_msg())
 
         d = pipeline.stats.describe()

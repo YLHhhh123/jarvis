@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # =============================================================================
-# verify-linux.sh — Nexus 的 Linux 全量验证脚本
+# verify-linux.sh — Jarvis 的 Linux 全量验证脚本
 #
 # 跑什么（按顺序，任一步失败即整体失败）：
 #   1. 构建检查          cargo build --workspace
 #   2. 全量单元测试      cargo test --workspace
-#   3. c-native 一致性   cargo test -p nexus-cvec --features c-native
+#   3. c-native 一致性   cargo test -p jarvis-cvec --features c-native
 #                        → 核心是 cross_check 那 9 组「C 与 Rust 逐位相同」
 #   4. FMA 反向对照      用 -march=x86-64-v3 放开 FMA，确认测试真的会红
 #                        （不做这步，你无法区分「逐位一致」和「测试没生效」）
@@ -47,7 +47,7 @@ export no_proxy="localhost,127.0.0.1,::1"
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 readonly DIST_DIR="$ROOT_DIR/dist"
-readonly BIN_NAME="nexus"
+readonly BIN_NAME="jarvis"
 
 QUICK=0
 NO_CONTROL=0
@@ -126,7 +126,7 @@ rm -f "$TEST_LOG"
 # --- 3. c-native 逐位一致性 -------------------------------------------------
 log "3/6 c-native 逐位一致性（C 后端 vs Rust 参考实现）"
 CVEC_LOG="$(mktemp)"
-if CFLAGS="-O2 -ffp-contract=off" cargo test -p nexus-cvec --features c-native >"$CVEC_LOG" 2>&1; then
+if CFLAGS="-O2 -ffp-contract=off" cargo test -p jarvis-cvec --features c-native >"$CVEC_LOG" 2>&1; then
     CVEC_PASSED=$(grep -E '^test result' "$CVEC_LOG" | head -1 | awk -F'[ ;]' '{print $4}')
     CROSS_N=$(grep -cE '^test cross_check::.* \.\.\. ok' "$CVEC_LOG" || true)
     ok "c-native：$CVEC_PASSED passed，其中 cross_check ${CROSS_N} 组逐位一致"
@@ -149,7 +149,7 @@ if [ "$NO_CONTROL" -eq 0 ]; then
     log "4/6 FMA 反向对照（预期失败，用来证明断言有效）"
     CTRL_LOG="$(mktemp)"
     CFLAGS="-march=x86-64-v3 -ffp-contract=fast" \
-        cargo test -p nexus-cvec --features c-native >"$CTRL_LOG" 2>&1
+        cargo test -p jarvis-cvec --features c-native >"$CTRL_LOG" 2>&1
     CTRL_RC=$?
 
     if [ "$CTRL_RC" -ne 0 ]; then
@@ -174,14 +174,14 @@ for cand in \
     "$ROOT_DIR/target/x86_64-unknown-linux-musl/release/$BIN_NAME" \
     "$ROOT_DIR/target/release/$BIN_NAME" \
     "$ROOT_DIR/target/debug/$BIN_NAME" \
-    "$DIST_DIR/nexus-linux-musl-x86_64" \
-    "$DIST_DIR/nexus-linux-gnu-x86_64"
+    "$DIST_DIR/jarvis-linux-musl-x86_64" \
+    "$DIST_DIR/jarvis-linux-gnu-x86_64"
 do
     [ -x "$cand" ] && BIN="$cand" && break
 done
 
 if [ -z "$BIN" ]; then
-    bad "找不到任何可执行的 nexus 产物"
+    bad "找不到任何可执行的 jarvis 产物"
     record "CLI 冒烟" "FAIL" "先跑 build-linux.sh"
 else
     info "使用产物：$BIN"
@@ -193,33 +193,33 @@ else
     fi
 
     DOCTOR_DIR="$(mktemp -d)"
-    if "$BIN" doctor --data-dir "$DOCTOR_DIR" >/tmp/nexus-doctor.log 2>&1; then
-        OK_COUNT=$(grep -c '\[OK\]' /tmp/nexus-doctor.log || true)
-        BAD_COUNT=$(grep -cE '\[(FAIL|ERR|WARN)\]' /tmp/nexus-doctor.log || true)
+    if "$BIN" doctor --data-dir "$DOCTOR_DIR" >/tmp/jarvis-doctor.log 2>&1; then
+        OK_COUNT=$(grep -c '\[OK\]' /tmp/jarvis-doctor.log || true)
+        BAD_COUNT=$(grep -cE '\[(FAIL|ERR|WARN)\]' /tmp/jarvis-doctor.log || true)
         ok "doctor 通过（$OK_COUNT 项 OK，$BAD_COUNT 项异常）"
         record "doctor" "PASS" "$OK_COUNT OK"
     else
         bad "doctor 失败"
-        tail -20 /tmp/nexus-doctor.log | sed 's/^/      /'
+        tail -20 /tmp/jarvis-doctor.log | sed 's/^/      /'
         record "doctor" "FAIL" "见上方输出"
     fi
     rm -rf "$DOCTOR_DIR"
 
-    if timeout 120 "$BIN" wired >/tmp/nexus-wired.log 2>&1; then
-        WIRED_MSG=$(grep -E '接线自检通过' /tmp/nexus-wired.log | tail -1)
+    if timeout 120 "$BIN" wired >/tmp/jarvis-wired.log 2>&1; then
+        WIRED_MSG=$(grep -E '接线自检通过' /tmp/jarvis-wired.log | tail -1)
         ok "wired 通过：${WIRED_MSG:-（无摘要行）}"
         record "wired" "PASS" "5 阶段接线正常"
     else
         bad "wired 失败"
-        tail -20 /tmp/nexus-wired.log | sed 's/^/      /'
+        tail -20 /tmp/jarvis-wired.log | sed 's/^/      /'
         record "wired" "FAIL" "见上方输出"
     fi
 fi
 
 # --- 6. 静态产物检查 --------------------------------------------------------
 log "6/6 静态产物检查"
-if [ -x "$DIST_DIR/nexus-linux-musl-x86_64" ]; then
-    MUSL_BIN="$DIST_DIR/nexus-linux-musl-x86_64"
+if [ -x "$DIST_DIR/jarvis-linux-musl-x86_64" ]; then
+    MUSL_BIN="$DIST_DIR/jarvis-linux-musl-x86_64"
     LDD_OUT="$(ldd "$MUSL_BIN" 2>&1 || true)"
     if printf '%s' "$LDD_OUT" | grep -qi 'not a dynamic executable\|statically linked'; then
         SIZE="$(numfmt --to=iec --suffix=B "$(stat -c '%s' "$MUSL_BIN")")"

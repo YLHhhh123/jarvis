@@ -51,7 +51,7 @@ class SessionIdError(ValueError):
 class SessionId:
     """结构化 session id。
 
-    ``str(sid)`` 得到下发给 Nexus 的字符串。保存成对象而不是裸字符串，
+    ``str(sid)`` 得到下发给 Jarvis 的字符串。保存成对象而不是裸字符串，
     是为了让「群聊 / 私聊」这个语义在类型层面无法被搞混——裸字符串一多，
     迟早会有人把 group_id 传给私聊分支。
     """

@@ -1,0 +1,184 @@
+# Jarvis 配置文件
+# 所有字段都可用环境变量覆盖：JARVIS__LLM__API_KEY 对应 llm.api_key
+# 凭据建议只走环境变量（配置文件通常跟着仓库走，写进去容易误提交）：
+#   JARVIS_LLM_KEY   覆盖 llm.api_key
+#   JARVIS_EMBED_KEY 覆盖 embedding.api_key
+# 相对路径（memory.db_path / memory.index_path / persona.db_path）相对本文件所在目录解析，
+# 不是相对当前工作目录。
+
+[llm]
+# 主对话模型
+base_url = "http://api.example.com:3000/v1"
+api_key = ""              # 留空则读环境变量 JARVIS_LLM_KEY
+model = "sensenova-6.8-flash-lite"
+timeout_seconds = 120
+max_retries = 2
+temperature = 0.7
+max_tokens = 4096
+
+[embedding]
+# 向量模型
+base_url = "http://api.example.com:3000/v1"
+api_key = ""              # 留空则读环境变量 JARVIS_EMBED_KEY
+model = "nvidia/nemotron-3.5-embed-8b"
+batch_size = 32
+timeout_seconds = 60
+
+[memory]
+db_path = "jarvis-data/memory.db"
+index_path = "jarvis-data/vectors.bin"
+top_k = 8
+# 半衰期（小时），越小衰减越快
+half_life_hours = 168.0
+
+[persona]
+db_path = "jarvis-data/persona.db"
+# 默认人格 id，空表示不启用
+default_persona_id = ""
+
+[exec]
+timeout_seconds = 1800
+max_concurrent = 4
+# 命令白名单，空表示不限制
+allowed_commands = []
+
+[logging]
+level = "info"
+
+# ---------------------------------------------------------------------------
+# 语音能力（STT / TTS）—— 两节都可选，整节不写 = 语音关闭
+# ---------------------------------------------------------------------------
+# 为什么默认关闭：语音是可选能力，让「没配语音」变成启动错误毫无必要。
+# 两个方向互相独立：只听（STT）或只说（TTS）都是真实需求。
+#
+# 环境变量覆盖（两套写法都支持，专用前缀优先）：
+#   JARVIS_AUDIO__STT__API_KEY    / JARVIS__AUDIO__STT__API_KEY
+#   JARVIS_AUDIO__TTS__API_KEY    / JARVIS__AUDIO__TTS__API_KEY
+# 也可只给专用凭据（节必须已在文件里存在，否则不会凭空创建）：
+#   JARVIS_AUDIO_STT_KEY / JARVIS_AUDIO_TTS_KEY
+#
+# --- STT 的三种形态 ---
+#
+# 【形态一：只走 OpenAI 兼容 HTTP（老写法，仍然完全可用）】
+#   [audio.stt]
+#   base_url = "http://api.example.com:3000/v1"
+#   api_key  = ""
+#   model    = "paraformer-v2"          # 可用 /v1/models 查实际有哪些
+#   language = "zh"
+#
+# 【形态二：只走本地 CLI（不需要任何 HTTP 上游）】
+#   [audio.stt]
+#   backends = ["local"]
+#
+#   [audio.stt.local]
+#   command = "/usr/local/bin/whisper-cli"
+#   model   = "/models/ggml-large-v3.bin"
+#   timeout_seconds = 120
+#   args = ["-m", "{model}", "-f", "{input}", "-nt", "-otxt"]
+#   # {input} → 临时音频文件；{model} → 上面的 model；{language} → 请求里的语言
+#   # args 不写则默认 whisper.cpp 的 -m {model} -f {input} -nt
+#
+# 【形态三：本地优先，HTTP 兜底（推荐）】
+#   [audio.stt]
+#   backends = ["local", "openai"]
+#
+#   [audio.stt.openai]
+#   base_url = "http://api.example.com:3000/v1"   # 省略则继承 [audio.stt].base_url
+#   model    = "paraformer-v2"
+#
+#   [audio.stt.local]
+#   command = "/usr/local/bin/whisper-cli"
+#   model   = "/models/ggml-large-v3.bin"
+#
+# 后端按 backends 顺序尝试：跳过 is_available=false 的（本地二进制不在），
+# 运行期失败则 warn 并落到下一个；全失败才报错（报最后一个错误，最有诊断价值）。
+#
+# 环境变量也能配多后端：
+#   JARVIS_AUDIO__STT__BACKENDS=local,openai
+#   JARVIS_AUDIO__STT__LOCAL__COMMAND=/usr/local/bin/whisper-cli
+#   JARVIS_AUDIO__STT__OPENAI__MODEL=paraformer-v2
+
+[audio.stt]
+# 不写 backends 时：配了 [audio.stt.local] 就 local 优先，否则走扁平字段的 openai
+# backends = ["local", "openai"]
+base_url = "http://api.example.com:3000/v1"   # 可只到 /v1，也可给完整 /v1/audio/transcriptions
+api_key = ""                              # 留空则读 JARVIS_AUDIO_STT_KEY
+model = "whisper-1"                       # 也可用 paraformer-v2 / qwen-audio-3.0-asr-flash-streaming
+language = "zh"                           # 可选；不写交给上游自动识别
+# [audio.stt.local]
+# command = "/usr/local/bin/whisper-cli"
+# model = "/models/ggml-large-v3.bin"
+# timeout_seconds = 120
+# args = ["-m", "{model}", "-f", "{input}", "-nt", "-otxt"]
+
+# [audio.stt.openai]
+# base_url = ""       # 空 = 继承 [audio.stt].base_url
+# api_key = ""        # 空 = 继承 [audio.stt].api_key
+# model = ""          # 空 = 继承 [audio.stt].model
+
+# [audio.tts]
+# base_url = "http://api.example.com:3000/v1"
+# api_key = ""                              # 留空则读 JARVIS_AUDIO_TTS_KEY
+# model = "sambert-zhide-v1"                # 也可用 tts-1（若上游有该渠道）
+# voice = "zhide"                           # 默认音色；空表示走上游默认
+
+# ---------------------------------------------------------------------------
+# HTTP 服务 / OpenAI 兼容层（`jarvis serve` 专用）
+# ---------------------------------------------------------------------------
+# 不给这一节 = 不鉴权，启动时会打一条 WARNING。
+# 只在内网、或有反代白名单时才适合这种形态 —— 否则任何人都能刷你的模型额度。
+#
+# 三种请求头写法都接受：
+#   Authorization: Bearer sk-xxx
+#   Authorization: ApiKey sk-xxx
+#   X-API-Key: sk-xxx
+#
+# 会话隔离：不同 key 各自一套命名空间（`{key_id}:{session}`），
+# 同一个 session_id 在不同 key 下互不串味。
+
+# [server.api_keys]
+# keys = ["sk-jarvis-xxx", "sk-jarvis-yyy"]
+
+# ---------------------------------------------------------------------------
+# 多智能体团队（可选，默认关闭）
+# ---------------------------------------------------------------------------
+# 整个 `[team]` 节缺省 = 关闭。不写这一节时行为与改造前完全一致（单大脑）。
+#
+# 开启之后：
+#   用户消息 → 主代理（Supervisor，唯一对用户说话的）
+#               ├─ 自己能答 → 直接答
+#               └─ 需要专才 → 调 delegate_task 工具
+#                    ├─→ coder       写代码、改文件
+#                    ├─→ researcher  查资料、读文档（不能改文件）
+#                    └─→ ops         跑命令、查系统状态（只读）
+#               → 汇总 → 回复用户
+#
+# 四条硬约束（代码里保证，不靠配置）：
+#   1. 智能体不能再委派（单层，防递归炸弹）
+#   2. 智能体不直接对用户说话（输出只回给主代理）
+#   3. 串行分发（不并行，日志可追）
+#   4. 智能体 = 独立 system prompt + 独立工具白名单的 Orchestrator
+#
+# 内置三个智能体的「描述」与「system prompt」写死在代码里
+# （主代理靠描述分诊，配置不该改它），配置只能改下面三个运行参数。
+#
+# 查看实际装配结果：jarvis team list
+# 在 serve 下自查：curl /v1/health 里的 team 字段
+
+# [team]
+# enable = true
+# max_delegations = 3      # 单轮最多委派几次。0 = 等同未启用
+
+# [team.agents.coder]
+# enabled = true
+# max_turns = 1            # 最多干几轮，防跑飞
+# timeout_seconds = 300    # 单次任务超时
+
+# [team.agents.researcher]
+# enabled = true
+
+# [team.agents.ops]
+# enabled = true
+#
+# 自定义智能体：第一版不支持。`[team.agents.<未知id>]` 会被忽略并打 WARN
+# （原因：描述与 prompt 必须由人写、可 review，不该在运维配置里现编）。

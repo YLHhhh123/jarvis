@@ -1,6 +1,6 @@
-"""``pipeline.py``：消息 → 判断 → 问 Nexus → 分段 → 交给插件发。
+"""``pipeline.py``：消息 → 判断 → 问 Jarvis → 分段 → 交给插件发。
 
-这是整条链路的集成测试。用真的本地 HTTP server 当 Nexus，用记录型插件
+这是整条链路的集成测试。用真的本地 HTTP server 当 Jarvis，用记录型插件
 当发送方，只有时间被压掉（退避设为 0）。
 """
 
@@ -10,14 +10,14 @@ from typing import Any
 
 from aiohttp import web
 
-from nexus_adapter.brain import BrainClient
-from nexus_adapter.pipeline import Pipeline, PipelineBinder
-from nexus_adapter.router import BehaviorConfig
+from jarvis_adapter.brain import BrainClient
+from jarvis_adapter.pipeline import Pipeline, PipelineBinder
+from jarvis_adapter.router import BehaviorConfig
 
-from .conftest import MockNexus, RecordingPlugin, make_incoming
+from .conftest import MockJarvis, RecordingPlugin, make_incoming
 
 
-def client_for(server: MockNexus, **kwargs: Any) -> BrainClient:
+def client_for(server: MockJarvis, **kwargs: Any) -> BrainClient:
     defaults: dict[str, Any] = {"max_retries": 0, "retry_backoff": (0.0,)}
     defaults.update(kwargs)
     return BrainClient(server.base_url, **defaults)
@@ -25,11 +25,11 @@ def client_for(server: MockNexus, **kwargs: Any) -> BrainClient:
 
 class TestHappyPath:
     async def test_private_message_full_chain(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        mock_nexus.on("/v1/chat", (200, {"reply": "你好，有什么事？"}))
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "你好，有什么事？"}))
         plugin = recording_plugin
-        async with client_for(mock_nexus) as brain:
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=plugin)
             result = await pipeline.handle(
                 make_incoming(platform="recording", user_id="u1", text="在吗")
@@ -38,10 +38,10 @@ class TestHappyPath:
         assert result is not None
         assert result.reply == "你好，有什么事？"
 
-        # Nexus 收到的 payload
+        # Jarvis 收到的 payload
         import json
 
-        body = json.loads(mock_nexus.calls[0]["body"])
+        body = json.loads(mock_Jarvis.calls[0]["body"])
         assert body["session_id"] == "recording:private:u1"
         assert body["text"] == "在吗"  # 私聊不加前缀
         assert body["user_id"] == "u1"
@@ -55,10 +55,10 @@ class TestHappyPath:
         assert out.is_group is False
 
     async def test_group_message_gets_speaker_prefix(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        mock_nexus.on("/v1/chat", (200, {"reply": "收到"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "收到"}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             await pipeline.handle(
                 make_incoming(
@@ -74,16 +74,16 @@ class TestHappyPath:
 
         import json
 
-        body = json.loads(mock_nexus.calls[0]["body"])
+        body = json.loads(mock_Jarvis.calls[0]["body"])
         assert body["session_id"] == "recording:group:g1"  # 整群共享
         assert body["text"] == "[小明(10086)] 我明天请假"
 
     async def test_long_reply_split_into_segments(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         reply = "这是一句话。" * 100  # 600 字符
-        mock_nexus.on("/v1/chat", (200, {"reply": reply}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": reply}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(
                 brain,
                 behavior=BehaviorConfig(max_reply_chars=50),
@@ -97,10 +97,10 @@ class TestHappyPath:
         assert "".join(s.text for s in recording_plugin.sent) == reply.strip()
 
     async def test_reply_to_id_carried(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             await pipeline.handle(make_incoming(platform="recording", message_id="m-42"))
 
@@ -108,42 +108,42 @@ class TestHappyPath:
 
 
 class TestSkip:
-    async def test_empty_message_never_hits_nexus(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+    async def test_empty_message_never_hits_Jarvis(
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        async with client_for(mock_nexus) as brain:
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             assert await pipeline.handle(make_incoming(platform="recording", text="  ")) is None
 
-        assert mock_nexus.call_count == 0
+        assert mock_Jarvis.call_count == 0
         assert recording_plugin.sent == []
         assert pipeline.stats.skipped == 1
 
-    async def test_bot_self_never_hits_nexus(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+    async def test_bot_self_never_hits_Jarvis(
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        async with client_for(mock_nexus) as brain:
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin, bot_self_id="999")
             msg = make_incoming(platform="recording", user_id="999", text="我是 bot")
             assert await pipeline.handle(msg) is None
 
-        assert mock_nexus.call_count == 0
+        assert mock_Jarvis.call_count == 0
 
     async def test_group_without_mention_skipped(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        async with client_for(mock_nexus) as brain:
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             msg = make_incoming(platform="recording", is_group=True, text="闲聊")
             assert await pipeline.handle(msg) is None
-        assert mock_nexus.call_count == 0
+        assert mock_Jarvis.call_count == 0
 
 
 class TestBrainFailure:
-    async def test_nexus_down_returns_none_not_raises(
+    async def test_JARVIS_down_returns_none_not_raises(
         self, recording_plugin: RecordingPlugin
     ) -> None:
-        """Nexus 挂了不能把异常抛回插件的事件循环。"""
+        """Jarvis 挂了不能把异常抛回插件的事件循环。"""
         brain = BrainClient("http://127.0.0.1:1", timeout_seconds=1.0, max_retries=0)
         try:
             pipeline = Pipeline(brain, plugin=recording_plugin)
@@ -155,10 +155,10 @@ class TestBrainFailure:
         assert recording_plugin.sent == []
 
     async def test_empty_reply_not_sent(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        mock_nexus.on("/v1/chat", (200, {"reply": "   "}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "   "}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             await pipeline.handle(make_incoming(platform="recording"))
 
@@ -167,11 +167,11 @@ class TestBrainFailure:
 
 class TestSendFailure:
     async def test_send_failure_retried_once(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
         recording_plugin.send_error = RuntimeError("QQ 掉线")
-        async with client_for(mock_nexus) as brain:
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin, send_retries=1)
             await pipeline.handle(make_incoming(platform="recording"))
 
@@ -180,10 +180,10 @@ class TestSendFailure:
         assert recording_plugin.sent == []
 
     async def test_send_recovered_on_retry(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         """第一次失败、第二次成功：消息要发出去。"""
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
         calls = {"n": 0}
 
         original_send = recording_plugin.send
@@ -195,7 +195,7 @@ class TestSendFailure:
             await original_send(msg)
 
         recording_plugin.send = flaky  # type: ignore[method-assign]
-        async with client_for(mock_nexus) as brain:
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin, send_retries=1)
             await pipeline.handle(make_incoming(platform="recording"))
 
@@ -203,10 +203,10 @@ class TestSendFailure:
         assert pipeline.stats.segments_sent == 1
 
     async def test_mid_segment_failure_aborts_rest(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         """第 2 段彻底失败后不再发第 3 段（用户看到残缺回答比看到乱序好）。"""
-        mock_nexus.on("/v1/chat", (200, {"reply": "一句。" * 30}))
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "一句。" * 30}))
         sent_count = {"n": 0}
 
         async def fail_on_second(msg: Any) -> None:
@@ -216,7 +216,7 @@ class TestSendFailure:
             recording_plugin.sent.append(msg)
 
         recording_plugin.send = fail_on_second  # type: ignore[method-assign]
-        async with client_for(mock_nexus) as brain:
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(
                 brain,
                 behavior=BehaviorConfig(max_reply_chars=10),
@@ -232,9 +232,9 @@ class TestSendFailure:
 
 class TestConcurrency:
     async def test_same_session_serialized(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        """同一 session 的两条消息不能交错进 Nexus（历史会乱）。"""
+        """同一 session 的两条消息不能交错进 Jarvis（历史会乱）。"""
         order: list[str] = []
         state = {"n": 0}
 
@@ -249,8 +249,8 @@ class TestConcurrency:
             order.append(f"exit-{body['text']}")
             return web.json_response({"reply": "ok"})
 
-        mock_nexus.on("/v1/chat", tracked)
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", tracked)
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             a = make_incoming(platform="recording", user_id="same", text="A")
             b = make_incoming(platform="recording", user_id="same", text="B")
@@ -265,7 +265,7 @@ class TestConcurrency:
         assert order[3].startswith("exit")
 
     async def test_different_sessions_parallel(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         """不同 session 应能并行（总耗时明显小于串行和）。"""
         import asyncio
@@ -275,8 +275,8 @@ class TestConcurrency:
             await asyncio.sleep(0.1)
             return web.json_response({"reply": "ok"})
 
-        mock_nexus.on("/v1/chat", slow)
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", slow)
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             a = make_incoming(platform="recording", user_id="u1", text="A")
             b = make_incoming(platform="recording", user_id="u2", text="B")
@@ -287,11 +287,11 @@ class TestConcurrency:
         assert elapsed < 0.18, f"两路并行应 < 0.18s，实际 {elapsed:.2f}s"
 
     async def test_gate_cleanup(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         """跑完消息后 session 闸门要回收，否则跑一个月攒下几万个 Lock。"""
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             await pipeline.handle(make_incoming(platform="recording", user_id="u1"))
         assert pipeline.active_sessions == 0
@@ -299,34 +299,34 @@ class TestConcurrency:
 
 class TestBinder:
     async def test_same_plugin_reuses_pipeline(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        async with client_for(mock_nexus) as brain:
+        async with client_for(mock_Jarvis) as brain:
             binder = PipelineBinder(brain, BehaviorConfig())
             p1 = binder.for_plugin(recording_plugin, {})
             p2 = binder.for_plugin(recording_plugin, {})
         assert p1 is p2
 
     async def test_bot_self_id_from_config(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         """``bot_self_id`` 是每插件各自的，从它的配置节读。"""
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with client_for(mock_Jarvis) as brain:
             binder = PipelineBinder(brain, BehaviorConfig())
             pipeline = binder.for_plugin(recording_plugin, {"bot_self_id": "777"})
             msg = make_incoming(platform="recording", user_id="777")
             assert await pipeline.handle(msg) is None
 
-        assert mock_nexus.call_count == 0
+        assert mock_Jarvis.call_count == 0
 
 
 class TestStats:
     async def test_counters(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             await pipeline.handle(make_incoming(platform="recording", user_id="u1"))
             await pipeline.handle(make_incoming(platform="recording", user_id="u1", text=""))
@@ -346,11 +346,11 @@ class TestMemberDirectoryIntegration:
     """
 
     async def test_member_recorded_even_when_message_skipped(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         """群聊里 90% 的消息不回；只在回复时记账会让清单基本是空的。"""
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             # 第一条：普通群聊发言，不会回（群里未点名）。
             await pipeline.handle(
@@ -363,17 +363,17 @@ class TestMemberDirectoryIntegration:
                     is_group=True,
                 )
             )
-            assert mock_nexus.call_count == 0
+            assert mock_Jarvis.call_count == 0
 
         member = pipeline.members.get("recording", "g1", "silent")
         assert member is not None
         assert member.message_count == 1
 
     async def test_member_count_accumulates_across_messages(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             for i in range(3):
                 await pipeline.handle(
@@ -392,13 +392,13 @@ class TestMemberDirectoryIntegration:
         assert member.message_count == 3
 
     async def test_context_injected_before_body(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         """提示词顺序：先背景（成员清单）再正文。"""
         import json
 
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             # 先让两个人出现（第二个才让清单有信息量）。
             await pipeline.handle(
@@ -424,7 +424,7 @@ class TestMemberDirectoryIntegration:
                 )
             )
 
-        body = json.loads(mock_nexus.calls[-1]["body"])
+        body = json.loads(mock_Jarvis.calls[-1]["body"])
         text = body["text"]
         assert text.startswith("【本群成员】")
         assert "【当前发言者】小明(u1)" in text
@@ -434,28 +434,28 @@ class TestMemberDirectoryIntegration:
         assert "- 小明(u1) 发言 1 次" in text
 
     async def test_context_not_injected_for_private(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         import json
 
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             await pipeline.handle(
                 make_incoming(platform="recording", user_id="u1", text="在吗")
             )
 
-        body = json.loads(mock_nexus.calls[0]["body"])
+        body = json.loads(mock_Jarvis.calls[0]["body"])
         assert body["text"] == "在吗"
 
     async def test_injection_can_be_disabled(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         """关掉注入只影响上下文，名册照旧记录。"""
         import json
 
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(
                 brain, plugin=recording_plugin, inject_member_context=False
             )
@@ -481,19 +481,19 @@ class TestMemberDirectoryIntegration:
                 )
             )
 
-        body = json.loads(mock_nexus.calls[-1]["body"])
+        body = json.loads(mock_Jarvis.calls[-1]["body"])
         assert body["text"] == "[乙(b)] 二"
         # 名册仍然记着两个人。
         assert pipeline.members.stats() == {"channels": 1, "members": 2}
 
     async def test_admin_prefix_in_group_message(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         """管理员发言 —— 前缀里出现 ``admin``。"""
         import json
 
-        mock_nexus.on("/v1/chat", (200, {"reply": "ok"}))
-        async with client_for(mock_nexus) as brain:
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with client_for(mock_Jarvis) as brain:
             pipeline = Pipeline(brain, plugin=recording_plugin)
             await pipeline.handle(
                 make_incoming(
@@ -508,15 +508,15 @@ class TestMemberDirectoryIntegration:
                 )
             )
 
-        body = json.loads(mock_nexus.calls[0]["body"])
+        body = json.loads(mock_Jarvis.calls[0]["body"])
         # 只有一个人，不注入上下文；但消息前缀带 admin。
         assert body["text"] == "[admin 管理(adm)] 注意纪律"
 
     async def test_binder_shares_directory_across_plugins(
-        self, mock_nexus: MockNexus, recording_plugin: RecordingPlugin
+        self, mock_Jarvis: MockJarvis, recording_plugin: RecordingPlugin
     ) -> None:
         """同一份名册给多条管线用：``stats()`` 是全局视图。"""
-        async with client_for(mock_nexus) as brain:
+        async with client_for(mock_Jarvis) as brain:
             binder = PipelineBinder(brain, BehaviorConfig())
             p1 = binder.for_plugin(recording_plugin, {})
             p2 = binder.for_plugin(recording_plugin, {})

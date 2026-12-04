@@ -1,7 +1,7 @@
 """测试公用夹具。
 
 三样东西在这里造：
-1. ``sys.path`` 补丁（让 ``import nexus_adapter`` 不依赖安装）
+1. ``sys.path`` 补丁（让 ``import jarvis_adapter`` 不依赖安装）
 2. 可配置的假插件（记录 start/stop/send 调用）
 3. 本地 aiohttp mock server（真正跑一次 HTTP 往返，而不是 patch 掉 aiohttp
    的内部方法——后者会掩盖「超时参数到底传给谁了」这类错误）
@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# 让 tests/ 能 import 到同级的 nexus_adapter 包（不要求 pip install -e）。
+# 让 tests/ 能 import 到同级的 jarvis_adapter 包（不要求 pip install -e）。
 _CORE_ROOT = Path(__file__).resolve().parent.parent
 if str(_CORE_ROOT) not in sys.path:
     sys.path.insert(0, str(_CORE_ROOT))
@@ -22,8 +22,8 @@ import aiohttp  # noqa: E402
 import pytest  # noqa: E402
 from aiohttp import web  # noqa: E402
 
-from nexus_adapter.message import IncomingMessage, OutgoingMessage  # noqa: E402
-from nexus_adapter.plugin import AdapterPlugin  # noqa: E402
+from jarvis_adapter.message import IncomingMessage, OutgoingMessage  # noqa: E402
+from jarvis_adapter.plugin import AdapterPlugin  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -92,8 +92,8 @@ def make_incoming(**overrides: Any) -> IncomingMessage:
 # --------------------------------------------------------------------------- #
 
 
-class MockNexus:
-    """一个能按脚本回应的本地 Nexus 桩。
+class MockJarvis:
+    """一个能按脚本回应的本地 Jarvis 桩。
 
     ``routes`` 的值可以是：
 
@@ -109,7 +109,7 @@ class MockNexus:
         self._runner: web.AppRunner | None = None
         self.base_url: str = ""
 
-    async def __aenter__(self) -> "MockNexus":
+    async def __aenter__(self) -> "MockJarvis":
         app = web.Application()
         app.router.add_route("*", "/{tail:.*}", self._handle)
         self._runner = web.AppRunner(app)
@@ -160,9 +160,9 @@ class MockNexus:
 
 
 @pytest.fixture
-async def mock_nexus() -> Any:
-    """本地 mock Nexus，自动起停。"""
-    async with MockNexus() as server:
+async def mock_Jarvis() -> Any:
+    """本地 mock Jarvis，自动起停。"""
+    async with MockJarvis() as server:
         yield server
 
 

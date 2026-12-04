@@ -789,6 +789,99 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jarvis"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "futures-util",
+ "jarvis-brain",
+ "jarvis-core",
+ "jarvis-cvec",
+ "jarvis-exec",
+ "jarvis-proto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "jarvis-brain"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "jarvis-core",
+ "jarvis-proto",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "jarvis-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "jarvis-cvec",
+ "jarvis-proto",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "jarvis-cvec"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "jarvis-exec"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "jarvis-proto",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "jarvis-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -909,99 +1002,6 @@ name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
-
-[[package]]
-name = "nexus"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "clap",
- "futures-util",
- "nexus-brain",
- "nexus-core",
- "nexus-cvec",
- "nexus-exec",
- "nexus-proto",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "tower",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "nexus-brain"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "nexus-core",
- "nexus-proto",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "nexus-core"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "nexus-cvec",
- "nexus-proto",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-cvec"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "nexus-exec"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "nexus-proto",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nexus-proto"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
-]
 
 [[package]]
 name = "nu-ansi-term"

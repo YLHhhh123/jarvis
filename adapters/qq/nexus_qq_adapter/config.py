@@ -42,7 +42,7 @@ DEFAULT_PORT = 6221
 DEFAULT_PATH = "/ws"
 DEFAULT_ACCESS_TOKEN = ""
 
-DEFAULT_NEXUS_BASE_URL = "http://127.0.0.1:8787"
+DEFAULT_JARVIS_BASE_URL = "http://127.0.0.1:8787"
 DEFAULT_TIMEOUT_SECONDS = 180.0
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
 DEFAULT_MAX_RETRIES = 2
@@ -81,10 +81,10 @@ class ServerConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class NexusConfig:
-    """Nexus HTTP 客户端配置。"""
+class JarvisConfig:
+    """Jarvis HTTP 客户端配置。"""
 
-    base_url: str = DEFAULT_NEXUS_BASE_URL
+    base_url: str = DEFAULT_JARVIS_BASE_URL
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS
     max_retries: int = DEFAULT_MAX_RETRIES
@@ -93,18 +93,18 @@ class NexusConfig:
 
     def __post_init__(self) -> None:
         if not self.base_url:
-            raise ValueError("nexus.base_url 不能为空")
+            raise ValueError("Jarvis.base_url 不能为空")
         # 在这里统一去掉尾斜杠，而不是只在 load_config 里做：手写
-        # ``NexusConfig(base_url="http://x/")`` 同样要生成合法的 URL，
+        # ``JarvisConfig(base_url="http://x/")`` 同样要生成合法的 URL，
         # 否则会拼出 ``http://x//v1/chat``（有的框架会 404）。
         if self.base_url.endswith("/"):
             object.__setattr__(self, "base_url", self.base_url.rstrip("/"))
         if self.timeout_seconds <= 0:
-            raise ValueError("nexus.timeout_seconds 必须为正数")
+            raise ValueError("Jarvis.timeout_seconds 必须为正数")
         if self.connect_timeout_seconds <= 0:
-            raise ValueError("nexus.connect_timeout_seconds 必须为正数")
+            raise ValueError("Jarvis.connect_timeout_seconds 必须为正数")
         if self.max_retries < 0:
-            raise ValueError("nexus.max_retries 不能为负")
+            raise ValueError("Jarvis.max_retries 不能为负")
 
     def backoff_for(self, attempt: int) -> float:
         """第 ``attempt`` 次重试前应该等多久（attempt 从 0 开始）。"""
@@ -124,7 +124,7 @@ class BehaviorConfig:
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY
     # 多久收不到任何事件就认为连接假死（秒）。NapCat 心跳 30s，5 分钟足够宽容。
     heartbeat_timeout_seconds: float = DEFAULT_HEARTBEAT_TIMEOUT_SECONDS
-    # 命中群前缀时是否把前缀从正文里去掉再发给 Nexus
+    # 命中群前缀时是否把前缀从正文里去掉再发给 Jarvis
     strip_group_prefix: bool = DEFAULT_STRIP_GROUP_PREFIX
 
     def __post_init__(self) -> None:
@@ -149,7 +149,7 @@ class AppConfig:
     """整份配置。"""
 
     server: ServerConfig = ServerConfig()
-    nexus: NexusConfig = NexusConfig()
+    Jarvis: JarvisConfig = JarvisConfig()
     behavior: BehaviorConfig = BehaviorConfig()
     logging: LoggingConfig = LoggingConfig()
 
@@ -158,7 +158,7 @@ class AppConfig:
         return (
             f"bind={self.server.bind}:{self.server.port}{self.server.path} "
             f"token={'set' if self.server.access_token else 'none'} "
-            f"nexus={self.nexus.base_url} "
+            f"Jarvis={self.Jarvis.base_url} "
             f"group_prefix={self.behavior.group_prefix!r} "
             f"respond_all={self.behavior.group_respond_all} "
             f"concurrency={self.behavior.max_concurrency}"
@@ -225,10 +225,10 @@ _ENV_MAP: dict[str, tuple[str, str]] = {
     "ADAPTER_PORT": ("server", "port"),
     "ADAPTER_PATH": ("server", "path"),
     "ADAPTER_ACCESS_TOKEN": ("server", "access_token"),
-    "NEXUS_BASE_URL": ("nexus", "base_url"),
-    "NEXUS_TIMEOUT_SECONDS": ("nexus", "timeout_seconds"),
-    "NEXUS_CONNECT_TIMEOUT_SECONDS": ("nexus", "connect_timeout_seconds"),
-    "NEXUS_MAX_RETRIES": ("nexus", "max_retries"),
+    "JARVIS_BASE_URL": ("Jarvis", "base_url"),
+    "JARVIS_TIMEOUT_SECONDS": ("Jarvis", "timeout_seconds"),
+    "JARVIS_CONNECT_TIMEOUT_SECONDS": ("Jarvis", "connect_timeout_seconds"),
+    "JARVIS_MAX_RETRIES": ("Jarvis", "max_retries"),
     "GROUP_PREFIX": ("behavior", "group_prefix"),
     "GROUP_RESPOND_ALL": ("behavior", "group_respond_all"),
     "MAX_REPLY_CHARS": ("behavior", "max_reply_chars"),
@@ -260,14 +260,14 @@ def load_config(
         # 文件不存在：静默走默认值，由 describe() 在日志里体现最终生效值
 
     server_raw = dict(_section(raw, "server"))
-    nexus_raw = dict(_section(raw, "nexus"))
+    JARVIS_raw = dict(_section(raw, "Jarvis"))
     behavior_raw = dict(_section(raw, "behavior"))
     logging_raw = dict(_section(raw, "logging"))
 
     # 环境变量覆盖
     buckets = {
         "server": server_raw,
-        "nexus": nexus_raw,
+        "Jarvis": JARVIS_raw,
         "behavior": behavior_raw,
         "logging": logging_raw,
     }
@@ -276,12 +276,12 @@ def load_config(
             buckets[section][field_name] = env[env_key]
 
     # retry_backoff 支持 TOML 数组
-    backoff_raw = nexus_raw.pop("retry_backoff", None)
+    backoff_raw = JARVIS_raw.pop("retry_backoff", None)
     if backoff_raw is None:
         backoff = DEFAULT_RETRY_BACKOFF
     else:
         if not isinstance(backoff_raw, (list, tuple)):
-            raise ValueError("nexus.retry_backoff 必须是数组")
+            raise ValueError("Jarvis.retry_backoff 必须是数组")
         backoff = tuple(float(x) for x in backoff_raw)
 
     server = ServerConfig(
@@ -292,16 +292,16 @@ def load_config(
             server_raw.get("access_token"), DEFAULT_ACCESS_TOKEN
         ),
     )
-    nexus = NexusConfig(
-        base_url=_as_str(nexus_raw.get("base_url"), DEFAULT_NEXUS_BASE_URL),
+    Jarvis = JarvisConfig(
+        base_url=_as_str(JARVIS_raw.get("base_url"), DEFAULT_JARVIS_BASE_URL),
         timeout_seconds=_as_float(
-            nexus_raw.get("timeout_seconds"), DEFAULT_TIMEOUT_SECONDS
+            JARVIS_raw.get("timeout_seconds"), DEFAULT_TIMEOUT_SECONDS
         ),
         connect_timeout_seconds=_as_float(
-            nexus_raw.get("connect_timeout_seconds"),
+            JARVIS_raw.get("connect_timeout_seconds"),
             DEFAULT_CONNECT_TIMEOUT_SECONDS,
         ),
-        max_retries=_as_int(nexus_raw.get("max_retries"), DEFAULT_MAX_RETRIES),
+        max_retries=_as_int(JARVIS_raw.get("max_retries"), DEFAULT_MAX_RETRIES),
         retry_backoff=backoff,
     )
     behavior = BehaviorConfig(
@@ -331,5 +331,5 @@ def load_config(
     )
 
     return AppConfig(
-        server=server, nexus=nexus, behavior=behavior, logging=logging_cfg
+        server=server, Jarvis=Jarvis, behavior=behavior, logging=logging_cfg
     )

@@ -9,7 +9,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# 让测试能直接 import nexus_qq_adapter（不装包也能跑）
+# 让测试能直接 import JARVIS_qq_adapter（不装包也能跑）
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))

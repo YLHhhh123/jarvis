@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from nexus_adapter.errors import InvalidMessageError
-from nexus_adapter.message import IncomingMessage, OutgoingMessage
+from jarvis_adapter.errors import InvalidMessageError
+from jarvis_adapter.message import IncomingMessage, OutgoingMessage
 
 
 class TestIncomingMessage:

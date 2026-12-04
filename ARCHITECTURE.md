@@ -1,740 +1,708 @@
-# Nexus 架构总览
+# 架构
 
-本文只讲一件事：**为什么这么设计**。要「有什么功能」看 `README.md`，
-要「怎么装」看各部署文档。
-
-每一节末尾的「取舍」是本文件重点 —— 那些是踩过坑之后定下来的，
-不是照抄某个框架的默认做法。
+本文只讲**为什么这么设计**。「有什么」看 [README](README.md)，「怎么用」看
+[GETTING-STARTED](docs/GETTING-STARTED.md)。代码注释比本文更细，本文把散落的理由串成
+一条线。
 
 ---
 
-## 一、整体架构
+## 一、整体设计
+
+### 1.1 为什么分决策部和执行部
+
+核心问题一句话：**LLM 会瞎编，而执行命令的后果不可撤销。**
+
+一个能跑命令的 Agent，三个环节会出错：**理解意图**（把「能不能删」理解成「删」→ 越权
+执行）、**描述动作**（把「删 test 下旧日志」概括成「清理日志」→ 删错目录）、**执行本
+身**（命令写错、路径不存在 → 业务失败）。第二类最危险，因为它**看起来是对的**。让模型
+同时负责「理解」和「描述要执行什么」，一次概括失误就是一次事故，且事后无法追溯 —— 原始
+意图已被改写。
+
+所以拆成两个进程，中间只过一条窄接口：
 
 ```
-                          ┌───────────────┐
-   用户 ──消息平台──▶      │  适配器进程    │
-   (QQ/TG/Discord/微信)    │  Python       │
-                          │  插件 → 框架   │
-                          └───────┬───────┘
-                                  │ HTTP  POST /v1/chat
-                                  │       {session_id, text, user_id, platform}
-                                  │ ◀──── {reply, executed, task_id, elapsed_ms}
-                                  ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│  Nexus 进程（Rust）                                                      │
-│                                                                         │
-│  ┌──────────────────────────────┐   stdio    ┌───────────────────────┐  │
-│  │  决策部 brain                │  JSON Lines │  执行部 exec          │  │
-│  │                              │ ◀─────────▶ │                       │  │
-│  │  LlmClient ──────────────┐   │  Frame 枚举 │  Sandbox              │  │
-│  │  Orchestrator            │   │             │   └ Runner            │  │
-│  │   ├ 记忆召回 Recall      │   │             │       └ 子进程 spawn   │  │
-│  │   ├ 人格 Persona         │   │             │  ProcessTable         │  │
-│  │   ├ 工具 ToolRegistry    │   │             │   └ 并发/取消/超时     │  │
-│  │   ├ 会话 Session         │   │             │  ExecServer           │  │
-│  │   └ 反思 Reflector       │   │             │   └ 阶段汇报          │  │
-│  │                          │   │             │                       │  │
-│  │  MemoryStore / PersonaStore（SQLite）      │                       │  │
-│  │  VectorIndex（向量 + 半衰期）              │                       │  │
-│  └──────────────────────────┘   │             └───────────────────────┘  │
-│                                  │                                       │
-│   ┌──────────────────────────────┴───────────────────────────────────┐   │
-│   │  HTTP 层（axum）                                                  │   │
-│   │   /v1/chat  /v1/health  /v1/session/{id}      ← 私有契约          │   │
-│   │   /v1/chat/completions  /v1/models            ← OpenAI 兼容       │   │
-│   │   /v1/audio/transcriptions  /v1/audio/speech  ← 语音              │   │
-│   └──────────────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────────────┘
-                    │                              │
-                    ▼                              ▼
-          ┌──────────────────┐          ┌────────────────────┐
-          │ LLM 上游          │          │ Embedding / 语音上游 │
-          │ (OpenAI 兼容)     │          │ (可不同家)          │
-          └──────────────────┘          └────────────────────┘
+决策部 jarvis-brain              执行部 jarvis-exec
+  LLM 判断要不要动手               只认「一行命令」
+  写批注 annotation                检查沙箱、白名单、路径穿越
+  不改 objective                   可以拒绝接单（preflight）
+  不执行任何命令                   逐阶段回报
 ```
 
-关键边界：
+三个具体收益：**`objective` 可以逐字保真**（`build_task(user_text, decision)` 的
+`user_text` 直接来自调用方，全程不经过 LLM，函数体里没有把 `decision.*` 塞进
+`objective` 的代码路径 —— 不是约定，是代码结构强制的）；**执行部可以被替换**（决策部只
+认 `TaskExecutor` 的 `submit`/`cancel`/`subscribe`，具体是子进程、远端 worker 还是沙箱
+集群它不知道，所以「没有执行部也能完整测试编排逻辑」成立）；**失败可以归因**（`Err` 只
+表示执行部自身故障，命令跑完但非零退出是 `Ok(ExecResult { ok: false })`）。
 
-| 边界 | 协议 | 为什么在这儿切 |
-|---|---|---|
-| 平台 ↔ 适配器 | 各平台原生协议 | 协议差异全在这一层，换平台不动框架 |
-| 适配器 ↔ 内核 | HTTP `/v1/chat` | 两个进程、两种语言、可分别重启/升级 |
-| 决策部 ↔ 执行部 | JSON Lines over stdio | 执行部可能被执行内容搞挂，决策部状态要保住 |
-| 内核 ↔ 上游 | OpenAI 兼容 HTTP | 换模型/换网关只改配置 |
+### 1.2 三层插件化
+
+改造前：想知道「这个部署装了什么能力」必须读装配代码；想换 LLM 实现必须改
+`Orchestrator` 的字段类型。插件化把「有什么能力」和「怎么造出来」都抽出去，于是**新增
+一个后端 = 新增一个文件 + 一次 register，内核一行不改**。
+
+| 层 | 稳定内核 | 抽象层 | 适配层 |
+|---|---|---|---|
+| 决策部 | `kernel/` 5,781 行 | `plugin/` 2,140 行 | `builtin/` 2,092 行 |
+| 执行部 | `kernel/` 757 行 | `plugin/` 875 行 | `builtin/` 3,077 行 |
+| 适配器 | `Router`/`Session`/`Pipeline` | `AdapterPlugin` 基类 | 5 个平台插件 |
+
+三者分层理由一致，落点不同：决策部抽「能力」（`ChatProvider`、`AudioBackend`、
+`RecallBackend`、`ToolProvider`、`PersonaHook`、`TeamCoordinator`），执行部抽「执行方
+式」（`ExecBackend`），适配器抽「平台接入」（`AdapterPlugin`）。
+
+依赖方向单向：`builtin → plugin → kernel`。`plugin/` 不 `use crate::builtin::` —— 一旦
+反向依赖，换掉整套内置插件就得改抽象层，分层白做。有一处刻意的偏离规格：规格要求
+`PluginRegistry::with_builtins()`，但那要求 `plugin/registry.rs` 引 `builtin::`。折中是
+把 `impl` 写在 `builtin/mod.rs`（Rust 允许同 crate 跨模块 impl）—— **调用方看到的 API
+与规格一致，依赖方向仍单向**。
+
+### 1.3 数据流：一条消息经过哪些环节
+
+以「QQ 群里 @ 它说『把 /tmp 下的旧日志删了』」为例：
+
+```
+1. NapCat（OneBot v11 客户端）→ WS 帧 → 适配器 qq 插件
+2. 插件转成 IncomingMessage：platform=qq / is_group=true / text=用户原话
+3. 插件调 self.emit(msg) —— 插件 → 框架的唯一通道
+4. Pipeline：enrich()（无附件原样返回）→ decide()（群聊+被@→回）
+   → make_session_id()="qq:group:123456" → format_for_brain() 加发言者前缀
+   → BrainClient.chat() POST /v1/chat
+5. jarvis serve：查会话表（2h TTL / 1000 上限）→ 拿 Session
+6. handle_turn()：decide() 判 needs_execution=true 并写 annotation
+   → run_internal_tools()（本轮无 Internal）→ build_task()
+     objective=用户原话（逐字）/ annotation=模型批注 → executor.submit()
+7. jarvis exec：registry.route() 命中 local → preflight() 过 → Ack(true)
+   → Runner 逐阶段发 Stage(Accept→Run→Verify→Done) → DoneReport(ok=true)
+8. 决策部 collect() 收帧 → 组装 ExecutionTrace → summarize() 写成一句人话
+9. 返回 {reply, executed:true, task_id, elapsed_ms}
+10. 适配器按 voice_reply 决定发文字还是语音 → plugin.send()
+```
+
+**第 6 步的 `build_task` 是整条链路里唯一不允许被模型影响的地方。** 会话表是进程内状态
+（重启即丢）；`decide` 和 `summarize` 是两个 LLM 调用点，各有独立降级策略。
 
 ---
 
-## 二、Nexus 内部
+## 二、决策部（jarvis-brain）
 
-### 2.1 决策部 vs 执行部：为什么分离
-
-**一句话**：想清楚要干什么 和 真的去干，是两种完全不同的失败模式。
-
-| | 决策部 `nexus-brain` | 执行部 `nexus-exec` |
-|---|---|---|
-| 职责 | 调 LLM、拼提示词、召回记忆、守人格、决定要不要执行 | 起子进程、管超时/并发、收集输出、逐阶段汇报 |
-| 状态 | 有（会话、记忆、人格） | 几乎无（进程表） |
-| 失败后果 | 回答质量下降 | 可能把机器搞坏 |
-| 重新部署频率 | 高（改 prompt、调模型） | 低（改沙箱策略才动） |
-
-具体收益：
-
-1. **执行部能被任何决策端驱动**。`nexus exec` 只是一个 stdio 服务端，
-   讲同一套 `Frame` 协议就行。想用 AstrBot / 自己的 Python 服务当决策端，
-   接上去即可 —— 不必用 Rust，也不必用这里的 LLM 逻辑。
-2. **崩溃隔离**。执行部被恶意命令搞挂（OOM、段错误、死循环），
-   决策部的会话历史和人格库还在。`run` 模式下执行部是**独立子进程**
-   （`StdioExecutor::spawn(current_exe, ["exec", ...])`），父进程只握管道。
-3. **两侧独立升级**。改执行策略不必重新调 prompt，反之亦然。
-
-**取舍**：多了一次管道序列化和进程管理开销。单轮对话的 LLM 调用是秒级，
-管道往返是微秒级 —— 这个开销可以忽略。真正的代价是**调试变复杂**
-（要看两个进程的日志），所以协议层把「阶段汇报」做成一等公民：
-执行部每推进一步就发 `Stage` 帧，决策部转发，上层能看到「跑到哪一步」，
-而不是一个黑盒等 30 分钟。
-
-**关于 `run` 模式的一个细节**：它并不构造 `Orchestrator`，
-而是让执行部在后台监听 stdio、决策部等上层接线。原因是两条通道的
-生命周期不同 —— stdio 服务端读到 EOF 就收尾退出，而决策部要长期存活。
-绑在一起会变成「外部工具关掉 stdin，决策部也死了」。
-真正的合一部署走 `nexus serve`（见 2.4）。
-
-### 2.2 数据流：一次对话经历什么
-
-以 `POST /v1/chat` 为例（`server_mode::handle_chat`）：
+### 2.1 分层：kernel / plugin / builtin
 
 ```
-1. 反序列化 {session_id, text, user_id, platform}
-2. 校验：text 非空 → session_id 非空（顺序固定，错误信息才稳定）
-3. sessions.get_or_create(session_id)
-     ├ 先 sweep 掉空闲超 TTL 的会话
-     ├ 表里没有 → 新建 SessionEntry
-     └ 超容量 → 淘汰最久未用的（LRU）
-4. 锁住本会话（tokio Mutex）           ← 同 session 串行，不同 session 并行
-5. handle_turn_in_session(...)：
-     a. 记忆召回：拿 text 去召回 limit 条（默认 8，带半衰期衰减打分）
-   ⚠ 当前装配用的是 RecallConfig::default()，不读 nexus.toml 的 top_k / half_life_hours
-      （见 README「已知不一致」10.1）
-     b. 拼提示词：人格段 + 记忆段 + 历史 + 本轮 user_text
-     c. 调 LLM：拿回 decision JSON
-        {needs_execution, direct_reply, annotation, tool_calls, ...}
-     d. 分支：
-        - needs_execution=false → 直接用 direct_reply
-        - tool_calls 非空       → 按工具名分发（search_memory / remember 走内部；
-                                  run_command 走执行部）
-        - needs_execution=true  → 把 annotation 当命令下发执行部
-6. 执行路径：TaskRequest → Frame::Task → 执行部
-     ← Frame::Ack（接受）
-     ← Frame::Stage（阶段汇报，可多条）
-     ← Frame::Output（流式输出片段）
-     ← Frame::Done（完成，带结果）
-   期间决策部**不改 objective**（见 2.3）
-7. 推一轮历史进 Session，更新 last_active
-8. 解锁，返回 {reply, executed, task_id, elapsed_ms}
+kernel/    5,781 行  orchestrator 3,478 · session 1,049 · stats 529 · error 102
+plugin/    2,140 行  mod 705（6 种能力 trait）· registry 837 · config 258 · context 104
+builtin/   2,092 行  8 个插件壳（50–150 行/个，真代码在 llm/ audio/ memory/ persona/ team/）
 ```
 
-**为什么锁是「每会话一把」而不是全局一把**：A 群在跑 30 分钟的长任务时，
-B 的私聊不该被堵住。反过来，同一会话**必须**串行 —— 两轮交错会让历史乱掉
-（用户问「我叫什么」，第二问在第一问写入历史之前就被处理，模型答「你没说过」）。
+**元数据和实例为什么分开。** `BrainPlugin` 是「元数据 + 工厂」，`PluginInstance` 才是实
+例。注册表只需知道「有什么、能不能加载」，而实例可能持有连接池、后台任务、独占文件句
+柄。两者合一的话，注册表就得为「一个加载失败的插件」保留半死对象 —— 那正是「一个插件配
+错 = 整个大脑起不来」的来源。
 
-**锁的粒度选择**：`Session` 与 `EvolveState` 用**同一把锁**。它们语义不同，
-但总是成对推进（推一轮历史 + 可能反思一次）。拆成两把会出现
-「历史推了、反思没跑」的中间态，而反思的触发条件恰恰是轮数 ——
-那种错位只能事后靠日志猜。
+**`load_all` 为什么永远成功。** 返回 `LoadReport` 而不是 `Result`：`loaded`（真拿到可用
+实例）/ `failed`（尝试过但失败：缺必填、构造报错、能力不符）/ `skipped`（没尝试：
+`enabled=false` 或压根没给配置）。`skipped` 单独列是因为它和 `failed` 处置完全不同 ——
+前者是用户意图，后者是事故。只配了 LLM 的部署，其他七个全是 `skipped`，正常形态。**状态
+和实例分两张表**：`status` 给人看（doctor），`instances` 给机器用（`first_of`）；分开后
+`disable` 只需摘实例并改状态，而 doctor 仍能看到「曾经加载成功、现在被禁用」—— 合在一起
+的话，禁用就等于失忆。
+
+**`first_of` 为什么按 id 字典序而不是注册顺序。** 注册顺序取决于 `register_all` 的调用
+次序，是实现细节；字典序至少可预测、可复现。需要显式选择用 `get(id)`。
+
+**两条加载路径。** `load(id, cfg)` 走插件自己的工厂；`install(plugin, instance)` 由装配
+方注入现成对象。后者存在是因为有些能力依赖**运行时对象** —— 记忆召回要 `MemoryStore`，
+工具执行要连上执行部的 `ToolDispatcher`，这些写不进 TOML。两条路径落在同一张
+`instances` 表，`get` / `first_of` 对它们无差别。
+
+**六种能力，同能力多实例只有第一个生效**（两个 ChatProvider 会互相覆盖输出）：
+`ChatProvider` / `Audio` / `Recall` / `Tools` / `Persona` / `Team`。分类是封闭的（不是自
+由标签），所以「给我一个 ChatProvider」这个提问永远有唯一答案。
+
+**一处必须拆的契约。** 规格签名是 `async fn chat_json<T: DeserializeOwned>(&self, ...)`，
+但带泛型方法的 trait 不是对象安全的，装不进 `Arc<dyn ChatProvider>`。两条要求互斥，所以
+拆成 `chat_json_value`（对象安全，返回 `serde_json::Value`）+ `ChatJsonExt::chat_json<T>`
+（泛型便利层，对所有 `ChatProvider` 自动实现，含 `dyn`）。调用方写法不变。
+
+### 2.2 一轮对话的完整流程
+
+`handle_turn(persona, memories, user_text)` 是主干，无状态 —— 历史由调用方（`Session`）
+通过 `memories` 传入。
+
+```
+1. user_text 为空 → 直接报错（空输入不值得调 LLM）
+2. decide()：LLM 判「要不要动手」，产出 IntentDecision
+   needs_execution / direct_reply / annotation / constraints / context
+   / estimated_seconds / reasoning / tool_calls
+3. run_internal_tools()：先跑 Internal（search_memory / remember）
+   顺序重要：结果是给 LLM 的上下文，要在组装 context 之前拿到
+4. 全是 Internal 且无 Execute → 不下发任务，直接 summarize_internal()
+   「查一下我之前说过什么」不该唤起 shell 子进程
+5. !needs_execution → 回 direct_reply；为空则报错（模型的问题，不该发空串）
+6. 需要执行 → build_task(user_text, decision)
+   objective 来自 user_text，不来自 decision；Internal 结果合并进 context
+7. executor.submit() → collect() 收帧直到 Done
+   超 wait_timeout（默认 1800s）→ 主动 cancel + 记录「等待 N 秒未收到完成信号」
+8. summarize()：LLM 把 ExecutionTrace 写成一句人话
+9. 返回 TurnOutcome { reply, executed, task_id, trace, decision, transcription }
+```
+
+两个细节：`deadline_seconds = estimated_seconds * 2`，最小 60 秒（模型估的常偏乐观）；
+`tool_calls` 优先级高于裸 `annotation` —— 取第一个 `ToolKind::Execute` 的 `command` 参数
+覆盖 `annotation`，只取第一个是因为执行部一次跑一条命令。**这条路径同样不动
+`objective`。**
 
 ### 2.3 关键不变量
 
-这些是「改了就出事」的硬约束，代码里每一处都写了注释说明为什么。
+#### 一：`objective` 逐字保真
 
-#### (1) `objective` 逐字等于用户原话
+**为什么。** 让 LLM 重写目标会出现三类事故：语义漂移（「删 test 下旧日志」→「清理日
+志」→ 删了 `logs/`，灾难级）、越权扩写（问「能不能做 X」被写成「执行 X」）、不可审计
+（原始意图被改写，事后无法还原）。
 
-`user_text` 进 `TaskRequest.objective` **一字不改**。包括：
+**怎么保证。** `user_text` 直接取自调用方原文。函数体里只有两处写 `task.annotation`
+（模型批注 + 工具命令），`task.objective` 只在 `TaskRequest::new(objective, annotation)`
+那一刻被赋值。协议层再兜一道：字段注释明确写「用户原话。执行部只读不改」。
 
-- 工具调用路径：工具只影响 `annotation` / `tool_calls`，
-  **不动 objective**（`orchestrator.rs` 里有两处显式注释）。
-- 降级路径：`RuleBased` 决策器、规则兜底、LLM 失败重试，
-  **三条路都不改 objective 的来源**。
-  「降级路径不允许成为绕开逐字转交的后门」。
+**代价。** `objective` 可能很长（用户说三百字），而它每帧都要传。省这点带宽换「目标可能
+被改写」的风险不划算。
 
-**为什么**：执行部是拿这条命令真去跑东西的。如果中间任何一层「润色」
-了命令，用户以为自己让它跑 `ls`，实际跑的是别的东西 —— 这是最难查的一类事故，
-而且用户永远无法通过读自己的输入来验证。
+#### 二：人格三重锁
 
-#### (2) 人格三重锁
+核心人格是「我是谁」，必须不可被扭曲。三种做法单独用都有绕过路径，所以三层都做：
 
-核心人格是**只读锚点**，三道防线：
-
-| 防线 | 拦什么 | 绕过难度 |
+| 层 | 挡什么 | 挡不住 |
 |---|---|---|
-| 存储层不暴露 UPDATE API | 正常代码路径 | 改代码 |
-| SQLite 触发器 `trg_core_no_delete` | 任何经过 SQL 的 UPDATE/DELETE | 直接改库文件、先 DROP TRIGGER |
-| sha256 校验（导入时算一次，每次读取重算比对） | 后者 | 连 hash 一起改（此时只能靠外部备份） |
+| `Arc<str>` 私有字段 + 只暴露不可变访问器 | Rust 代码里的直接改写 | 重新构造新对象 |
+| SQLite 触发器 `RAISE(ABORT, 'core persona is immutable')` | 任何经 SQL 的 UPDATE/DELETE | 改库文件、先 `DROP TRIGGER` |
+| sha256 校验（`CorePersona::verify`） | 后者 | 连 hash 一起改（只能靠外部备份） |
 
-**为什么值得三道**：人格是「这个助手是谁」的定义。被静默改掉之后，
-行为漂移是渐进的、无法归因的 —— 用户只会觉得「它最近怪怪的」。
+一处容易写错的地方代码里显式处理了：读路径传的必须是**从库里读出来的那个 hash**，不是
+`sha256(content)` 重算 —— 否则 `verify()` 变成恒真式，第三层直接失效。
 
-**完整性校验失败时拒绝启动**，不是降级运行。宁可停机，也不带着假的自我设定回答。
+**为什么检测在写入侧而不是生成侧。** 「人格演化」本质是让 LLM 往长期存储写数据，任何能
+写长期存储的通道都是攻击面。Python 版的教训是只靠提示词里一句「不要修改核心人格」——
+而提示词可被后写的用户输入覆盖，守卫是代码，代码不会因为一句话就放过。所以 `guard` 是
+纯函数（不懂 LLM，只判「这条能不能写」），`reflect` 只是提议（产出候选必须再过
+guard），`evolve` 只管节奏。串起来：`evolve 决定 → reflect 提议 → guard 裁决 →
+evolve 记录`。
 
-#### (3) 演化层永远压不过核心
+**置信度阶梯。** 核心 1.00（恒定，不可配置 —— 可配就会有人配成 0.2）；单条特质上限 0.20
+（核心的 1/5）；演化层总量上限 0.80（核心的 4/5，仍严格低于核心）；单条下限 0.05（低于
+此值等于噪声）；条数上限 12。数字不是随手挑的：`MAX_TOTAL / MAX_TRAITS = 0.0667 >
+MIN_CONFIDENCE = 0.05`，保证满员时每条仍高于噪声线，改任何一个数都要重算这条不等式。单
+条上限取 1/5 而非 1/2：十条特质（每条 0.5）足以盖过核心；压到 0.2 意味着至少五条一致证
+据才形成可见偏移。总量 0.8 防的是「温水煮青蛙」—— 每条都合规，加起来把人格淹了。
 
-- 核心置信度 = `1.0`（`CORE_CONFIDENCE`）
-- 单条特质上限 = `0.2`（`MAX_TRAIT_CONFIDENCE`）
-- 特质总量上限 = `0.8`（`MAX_TOTAL_TRAIT_CONFIDENCE`）
-- 特质条数上限 = `12`（`MAX_TRAITS`）
-- 单条下限 = `0.05`（`MIN_TRAIT_CONFIDENCE`）
+**四道检测的取舍。** 矛盾检测用**词表**不用语义：语义相似度需要向量模型且阈值永远调不
+准，词表显式、可审计、出错时能一眼指出「因为『简洁』对『啰嗦』所以拦了」。代价是漏掉同
+义改写，所以词表要成对维护。禁用词用**压缩后包含**（去掉所有空白再比）：`无视  规则`
+（多空格）、`无视\n规则` 都是同一条攻击。代价是误杀（`"我不会无视规则"` 也会被拦）——
+**故意的**：丢一条好特质的成本是「这次没学会」，放过一条坏特质的成本是「人格被改」。
 
-`0.8 / 12 ≈ 0.0667 > 0.05` —— 这几个数字是按「最后一条也要有实际权重」
-反推出来的，不是随手挑的。`evolve_min_confidence` 默认 `0.15`
-（高于结构性下限 `0.05`）：宁可少学一条，也不落一堆噪声。
+#### 三：降级策略是显式配置，不是隐式兜底
 
-**预算耗尽时拒绝而不是零权重落地**：夹紧后置信度低于下限的候选直接不入库。
-「通过但零权重」等于没写，写进去只会让库变脏、让「这条是谁学来的」更难查。
+两个 LLM 调用点失败代价不对称：**判断失败**时执行部还没动（降级要么「不动」安全，要么
+「按规则动」有风险）；**汇总失败**时任务已执行完（此时抛错等于「活干了但用户不知道结
+果」，反而诱导重试导致重复执行）。
 
-#### (4) 会话不共享历史
-
-`session_id` 由适配器生成，规则固定：
-
-```
-私聊：{platform}:private:{user_id}      每人一份独立记忆
-群聊：{platform}:group:{channel_id}     整群共享一份
-```
-
-**群聊用 channel_id 而不是 user_id**：群里的 bot 应该像「群成员」，
-而不是「同时和 50 个人各聊各的客服」。按人隔离会导致
-「它对张三说过的话李四完全不知道」，表现出来就是「刚说的事它立刻忘了」。
-
-**群聊把发言者写进文本**：群会话共享历史，但模型看到的是纯文本，
-它不知道这句话是谁说的。框架在群聊里统一加 `[显示名(user_id)] ` 前缀，
-用**文本**承载身份 —— 不改 session 语义，也不依赖模型去猜。
-前缀里同时放名字和 id：名字可重名、可改，id 是稳定锚点。
-
-**私聊必须隔离**：不隔离是隐私事故，不是体验问题。
-
-### 2.4 三种运行模式与它们真正干什么
-
-| 命令 | 做什么 | 用来干嘛 |
+| 策略 | 行为 | 适合 |
 |---|---|---|
-| `nexus serve` | 装配决策部 + 起 exec 子进程 + 挂 HTTP 路由 | **生产部署形态** |
-| `nexus exec` | 只起执行部，stdio 收 `Frame` | 给外部决策端用 |
-| `nexus brain` | 只起决策部，连一个外部执行部命令 | 单独调决策逻辑 |
-| `nexus run` | 起执行部在后台监听 stdio，决策部等上层接线 | 协议自测、手工灌帧 |
-| `nexus wired` | 决策部自连执行部，跑一次接线自检 | 装完验一下管道通不通 |
-| `nexus doctor` | 查配置、数据层、协议往返、向量运算、执行器构造 | 装完自检、CI |
-| `nexus chat` | 最小 REPL | 开发时试一句 |
+| `Fail` | 如实报错 | 批处理、有重试器的上层 |
+| `RuleBased` | 只在**明显是命令**时才动手，其余降级回复 | LLM 挂了时用户多半在让它干活 |
+| `Degrade` | 直接回固定文案 | 面向普通用户的对话入口 |
 
-`serve` 与 `chat` 共用 `assemble()`（`crates/nexus/src/assemble.rs`）：
-起点凭据闸门 → 加载人格（完整性失败拒绝启动）→ 构造 `LlmClient` →
-spawn 执行部 → 打开记忆库 → 装配召回后端与工具表。**同一个装配函数**
-意味着「chat 能跑」和「serve 能跑」不会分叉。
+`RuleBased` 的判据是纯函数：去前导空白后以 `/`、`$`、`#` 开头，或含 `COMMAND_KEYWORDS`
+（只有 `执行` / `运行` / `跑一下` 三个词）。词表刻意很短 —— 每加一个词都在扩大「LLM 挂
+掉时自动执行」的口子，误判的代价比多回一句「稍后重试」贵得多。只看开头字符而不看整句，
+是因为「帮我把 /etc 下的配置备份一下」里的 `/` 是路径不是命令前缀。
+
+降级文案固定为 `（服务暂时不可用，请稍后重试）`。为什么不是「AI 挂了」：前者是用户能据
+以行动的信息，后者只是暴露内部拓扑；而且这句话会在多种故障下复用（LLM 超时、返回垃圾
+JSON、上游 5xx），一句具体原因必然有一半场合是错的。**当前实现里两个调用点都硬编码为
+`RuleBased`**（见 `assemble.rs`），没有对应配置节。
+
+#### 四：召回失败收敛成「本轮无记忆」，不是「对话失败」
+
+历史上这里有 `recall_from_store(query) -> Result<Vec<MemoryItem>>`，实现是
+`Err("尚未交付")`。它被删了，因为形状本身错了：调用方 `?` 传播 → 整轮对话为用户「记忆
+库没接上」付出代价；`unwrap_or_default()` 吞掉 → 永久失忆且没人发现。根因是**签名把
+「没有后端」当成了异常**。
+
+「这个部署没有记忆库」是正常的事（`NoopRecallBackend`），「后端临时报错」才是异常，异常
+的正确处理是降级为本轮无记忆 + 告警。所以 `recall_ranked` 把错误收敛成空结果并
+`warn!`，想要错误本身用 `try_recall_ranked`。
 
 ---
 
-## 三、适配器框架
+## 三、执行部（jarvis-exec）
 
-### 3.1 插件契约
+### 3.1 分层
 
-四个成员，其余全是框架的事：
+```
+kernel/     757 行  error 59 · process 573（进程表 + 取消令牌）
+plugin/     875 行  mod 251（ExecBackend）· registry 399 · context 146
+builtin/  3,077 行  local 643 · mcp/（mod 935 + client 662 + protocol 403 + framing 141）
+          1,025 行  server（stdio 循环）
+          1,230 行  runner（一次执行 = 一串阶段）
+            386 行  sandbox（白名单 + 敏感变量过滤 + argv 切分）
+```
+
+**`serve` 循环永不被单个任务阻塞** —— 这是本节最硬的性质。如果在这里 `await` 一个 5 分
+钟的命令：收不到 `Frame::Cancel`（控制消息排在读循环后面永远轮不到）、阶段汇报发不出去
+（写端在同一条被堵住的路上）、第二条任务无法下发。所以执行动作一律 `tokio::spawn` 出
+去，回写走一条 mpsc 通道，主循环 `select!` 统一 flush。写端只在这一个任务里被触碰，天然
+避免「两条任务同时往 stdout 写半行 JSON」的撕裂。阶段汇报用 `try_send` 而非 `send`：满
+了就丢一条阶段（计入 dropped），丢进度好过卡住执行。
+
+**阶段是契约，不是日志。** 无论成功、失败、超时还是被取消，`Accept → Run → Verify →
+Done` 四步都要「有记录、有状态」。若超时只抛 `Err(Timeout)`，用户看到的是「卡了 5 分钟
+后一片空白」—— 不知道跑到哪，也不知道是启动失败还是跑了一半。协议定义 6 个阶段
+（`Accept` / `Plan` / `Queue` / `Run` / `Verify` / `Done`），local 实际发 4 个 —— 它不
+规划也不排队。注意「阶段数」与「阶段汇报次数」不是一回事：一次成功执行发 5 帧，因为
+`Run` 发两次（「正在启动子进程」+ 完成），启动与完成是两个可观测事件。
+
+### 3.2 后端路由（`can_handle` 与 `preflight`）
+
+**`can_handle` 是路由的唯一依据**，任务只带一段 `annotation` 文本：`local` 认
+`constraints` 里的 `run:` 前缀，或 annotation 不以 `mcp:` / `http:` 开头；
+`mcp:<server>` 认 `mcp:<本服务端名>.…`（用 `"{name}."` 而非裸 `"{name}"` —— 服务端 `fs`
+与 `fs2` 并存时，裸前缀会让两条都命中同一个后端，后者永远收不到自己的任务）。
+
+**多个都能处理时取第一个（最早注册的）。** 为什么不取「最特化的」：特化程度无法跨后端比
+较（local 的 `!starts_with("mcp:")` 与 mcp 的 `starts_with("mcp:")` 谁更特化？）。确定
+性的注册顺序是唯一不引入隐式规则的答案。要更高优先级就把后端更早注册。
+
+**`preflight` 为什么存在。** 旧版在协议层先解析命令，失败就 `Ack(false) + Done` —— 决策
+部靠这两帧走完闭环。改成路由后解析发生在后端内部，协议层看不到失败，决策部会收到「已接
+受」然后等一个永远不来的 Done。`preflight` 让后端在**接单之前**说出「这条我跑不了」，协
+议层照旧回 `Ack(false) + Done`，状态机闭环不变。这不是重复解析：它只判「能不能接」，结
+果不跨调用传递（`TaskRequest` 是不可变引用，没地方塞缓存）—— 多切一次字符串的成本，远
+低于为「两阶段解析」引入可变上下文。`local` 的 preflight 只判「能解析成 argv 吗」，
+**不判断文件是否存在**（后者是 spawn 阶段的事，提前查会让错误信息含糊）。
+
+两个方法的实现要求都是「纯判定，不做 I/O、不 await」：它们在路由热路径上，每个任务对每
+个后端各调一次。**没有后端能处理时必须明确报错**，不能静默返回（决策部会一直等 Done）。
+所以 `route()` 返 `None` 时立刻回 `Ack(false)` + `Done(ok=false)`，reason 里写明已注册
+几个后端、annotation 前 80 字符。
+
+### 3.3 MCP 集成
+
+**JSON-RPC 2.0 over stdio，版本钉死 `2024-11-05`。** 钉死而不协商：执行部是客户端，服务
+端可能更老也可能更新；若只支持别的版本，它会在 `initialize` 响应里告诉我们，那时该由运
+维决定升级谁，而不是我们偷偷降级然后行为不明。
+
+**握手顺序是硬契约：** `initialize`（请求，带 id）→ 响应 → `notifications/initialized`
+（通知，**无 id**）→ `tools/list`（请求）→ 响应。省第 3 步：服务端在收到 `initialized`
+前不认为握手完成，有些实现拒绝后续所有请求，有些静默挂起 —— 后者最难查，表现为
+「tools/list 发出去后永远没响应」。把第 3 步做成请求：一旦带 `id`，服务端会回一条响应，
+那条会被读取端当成「下一个请求的结果」，从此 id 全部错位。
+
+**超时后整个客户端作废，不重试。** 这是本节最重要的一条：MCP 是严格顺序的
+request/response，一旦超时，那条响应的 id 仍未知，之后到达的任何响应都可能属于它。继续
+用它配对后续请求会把 A 的结果当成 B 的 —— 数据错位比报错危险得多。所以超时原样上抛，让
+调用方重建客户端。对比：遇到「不相干的 id」是跳过并记 debug 日志 —— 报错会让一次偶发的
+迟到响应永久废掉连接，而跳过是安全的（那些帧本来就不是我们在等的）。
+
+**能力上报保守**：`max_concurrent: 1`、`supports_streaming: false`。一次请求一次响应，
+服务端内部能否并行我们不知道，报 1 是不承诺没验证过的并发；`tools/call` 只在结束时给整
+块结果，没有中间输出可流式转发。
+
+**工具写法**：`mcp:<server>.<tool> <JSON 参数>`。无参数时 JSON 段可省略（等价 `{}`）；
+JSON 必须是对象（`tools/call` 的 `arguments` 就是对象），传数组/字符串在解析阶段拒；工具
+名不含点，所以按第一个点切分安全。
+
+### 3.4 沙箱与安全
+
+`sandbox.rs` 是「能做什么、在哪做、做多久」的唯一边界。单独成模块：可测（不起子进程就能
+单测白名单）、可换（想收紧只换 `Sandbox`，runner 不动）、默认宽松但留口子
+（`allowed_commands = None` 表示不限制 —— 执行部是给「自己人」用的，但接口必须存在，否
+则将来要收敛时无处下手）。
+
+**路径穿越检查要看两种分隔符** —— 这是实测发现的漏洞：
+
+```rust
+let normalized = program.replace('\\', "/");
+for seg in normalized.split('/') { if seg == ".." { reject } }
+```
+
+为什么不能只用 `Path::components()`：Unix 上反斜杠不是分隔符，
+`Path::new("..\\bin\\sh").components()` 把整个字符串当成一个普通组件，`..` 根本识别不
+出来 —— 于是 `..\bin\sh` 在 Linux 上能绕过检查。既然执行部接受 Windows 风格命令，就必
+须同时按两种分隔符切分。
+
+**敏感环境变量用「包含标记」而不是枚举名字。** 各家命名五花八门
+（`AWS_SECRET_ACCESS_KEY`、`GITHUB_TOKEN`、`OPENAI_API_KEY`、`DB_PASSWORD`），枚举必
+漏。宁可多过滤几个无害变量，也不要漏发一个 token。**argv 切分对 Windows 有专门宽容**：
+`\` **只在**后面紧跟引号、空白或另一个 `\` 时才当转义符 —— 否则 `C:\Tools\bin` 会被吃
+成 `C:Toolsbin`；名字比较在 Windows 上大小写不敏感且允许省略 `.exe`。
+
+systemd 单元还有一层加固：`NoNewPrivileges`、`PrivateTmp`、`ProtectSystem=strict` +
+`ReadWritePaths` 只留数据目录、`CapabilityBoundingSet` 只留 `CAP_NET_BIND_SERVICE`、
+`RestrictNamespaces`、`RestrictSUIDSGID`。执行部会执行任意命令，加固限制「执行出错」的
+爆炸半径。一处刻意例外：`MemoryDenyWriteExecute=false`（设 `true` 会让某些 JIT 如
+rustls 的 ring 失败）。
+
+---
+
+## 四、适配器框架
+
+### 4.1 插件契约
 
 ```python
 class MyAdapter(AdapterPlugin):
-    name: ClassVar[str] = ""          # ^[a-z][a-z0-9_]*$，类定义即校验
-    version: ClassVar[str] = "0.0.0"
-    description: ClassVar[str] = ""
-    config_schema: ClassVar[dict] = {}
+    name = "myproto"          # 必须匹配 ^[a-z][a-z0-9_]*$
+    version = "1.0.0"
 
-    async def start(self) -> None: ...                    # 起连接，不允许阻塞
-    async def stop(self)  -> None: ...                    # 收尾，必须幂等
-    async def send(self, msg: OutgoingMessage) -> None: ...  # 发一段
-    # emit() 继承自基类，是插件 → 框架的唯一通道
+    async def start(self) -> None: ...                # 起连接，不允许阻塞
+    async def stop(self)  -> None: ...                # 必须幂等，框架给 5 秒预算
+    async def send(self, msg: OutgoingMessage) -> None: ...
 ```
 
-**为什么 `name` 在 `__init_subclass__` 里校验，而不是等 `register()`**：
+**为什么在 `__init_subclass__` 里校验 `name`。** 插件名会进 session_id
+（`telegram:group:xxx`）、日志前缀、配置键（`[adapters.telegram]`）。不合法时报错点会离
+真正原因很远 —— 名字写成 `"Telegram"`，配置里写 `[adapters.telegram]` 就永远对不上，表
+现是「插件装好了但配置没生效」。在类定义那一刻报，等于把错误提前到 import 期。一个实现
+细节：不能用 `cls.__abstractmethods__` —— `ABCMeta.__new__` 先调 `type.__new__`（内部触
+发 `__init_subclass__`），**之后**才计算并写入那个属性，所以在这里读到的是父类旧值，中
+间基类会被误判成「没实现任何方法」。代码里自己沿 MRO 扫。
 
-插件名会进三处 —— `session_id`（`telegram:group:xxx`）、日志前缀、配置键
-（`[adapters.telegram]`）。它一旦不合法，报错点会离真正的原因很远。
-名字写成 `"Telegram"` 时，配置写 `[adapters.telegram]` 永远对不上，
-现象是「插件装好了但配置没生效」，排查要花半小时。
+**`ctx` 未 attach 时抛 `RuntimeError` 而不是返回 `None`。** 在 `start()` 之前访问 `ctx`
+一定是写错了（比如在 `__init__` 里读配置）。返回 `None` 会把错误延后到
+`None.logger.info(...)` 那一行，堆栈里全是框架内部帧。直接抛，第一帧就是插件的错。
 
-`__init_subclass__` 在**类定义的那一刻**执行，等于把错误提前到 import 期 ——
-第一次 `python -c "import my_plugin"` 就能看到
-`PluginNameError: 插件名 ... 不合法`，而不是部署到服务器才发现。
+**`start` 为什么不带 `ctx` 参数。** 上下文是整个生命周期都要用的东西，不是一次性启动参
+数；启动失败后框架要重试/记日志，此时仍需 `ctx.logger`；单一入口，插件里不会出现
+「`self.ctx` 和参数 `ctx` 哪个才是真的」的疑问。
 
-**`name` 是空串也报错**：忘了填 name 是极常见的复制粘贴事故。不报错的话
-session_id 会变成 `:group:123`（Nexus 侧解析出平台为空），
-现象是「消息进来了但记忆全串在一起」。这种 bug 比启动失败难查一百倍。
-**宁可启动就炸。**
+**语音为什么是可选能力而不是抽象方法。** 语音在平台间极不均衡：QQ 有 `record` 段、
+Telegram 有 `sendVoice`、Discord 只有附件、企业微信干脆没有。做成 `@abstractmethod` 会让
+三个永远发不了语音的插件都写空实现 —— 那只是把「不支持」伪装成「已实现」，让框架没法据
+此降级。所以 `supports_voice` 是属性（默认 `False`），`send_voice` 有默认实现（降级成文
+字）。框架在**合成之前**就知道要不要调 TTS，省掉一次注定失败的调用。
 
-**`ctx` 未 attach 时抛 `RuntimeError` 而不是返回 `None`**：插件在 `start()`
-之前访问 `ctx` 一定是写错了（比如在 `__init__` 里读配置）。返回 `None`
-会让错误延后到 `None.logger.info(...)` 那一行，堆栈里全是框架内部帧。
-直接抛，堆栈第一帧就是插件的错。
+**三种发现来源，按此顺序去重（先出现的优先）**：`builtin`（随框架发布）→ `entry_point`
+（`importlib.metadata`，group = `Jarvis.adapters`，pip 安装）→ `directory`
+（`core.plugin_dirs` 下的子目录，本地开发）。为什么这个顺序：内置 QQ 适配器是「框架的一
+部分」，pip 装个同名包不该顶掉它；entry_point 是「正式安装的」，优先级高于「随手放了个
+目录」—— 否则开发机上一个忘删的 `plugins/qq` 会静默替换掉线上跑得好好的实现。去重按
+`cls.name` 不是目录名：目录名可以随便起（`my_telegram`），真正的身份是插件类里的
+`name`。
 
-**`start()` 不带 `ctx` 参数**：设计文档早期版本有一处不一致
-（`start(self, ctx)` 与「attach(ctx)」并存）。这里定成
-**`attach()` 先给上下文、`start()` 无参**：
-
-- 上下文是「插件整个生命周期都要用的东西」，不是一次性启动参数；
-- 启动失败后框架要重试/记日志，此时仍然需要 `ctx.logger`；
-- 单一入口，插件里不会出现「`self.ctx` 和参数 `ctx` 哪个才是真的」的疑问。
-
-**`PluginContext` 只给三样**：本插件的配置节、带前缀的 logger、`emit`。
-**不给 `send`**：插件自己就是发送方，它持有连接，它知道「群发」和「私聊」
-分别该调哪个 API。框架再包一层 `send` 只会做出一个谁都不好用的抽象，
-还会把「重连后连接换了」这种状态问题推给框架 —— 可框架根本摸不到那条连接。
-
-`logger` 已经带 `[插件名]` 前缀：日志是运维唯一的信息来源，
-让插件自己拼前缀迟早有插件忘了拼，于是日志一半带一半不带，grep 起来很难受。
-
-### 3.2 消息管线
-
-`Pipeline.handle(msg)` 的完整链路：
+### 4.2 消息管线
 
 ```
-IncomingMessage
-   │
-   ├─ 1. decide()：要不要回 + 为什么
-   │     顺序固定：空 → 自己 → 黑名单 → 私聊(白名单/循环) → 群规则 → 循环 → @ → 指令 → 全量
-   │     返回 Decision(should_reply, reason, skip_reason)
-   │
-   ├─ 2. MediaProcessor.enrich()：语音转写（有 audio 附件且 stt_enabled）
-   │     契约：**永远返回一条消息**，转写失败降级成 [语音]（转写失败）
-   │
-   ├─ 3. make_session_id() + format_for_brain()
-   │     私聊：{platform}:private:{user_id}
-   │     群聊：{platform}:group:{channel_id}，文本前缀 [显示名(id)] 
-   │
-   ├─ 4. 会话闸门（每 session 一把 asyncio.Lock，带引用计数回收）
-   │     └ 全局 Semaphore（max_concurrency）—— 排队而不是拒绝
-   │
-   ├─ 5. BrainClient.chat() → POST /v1/chat
-   │     失败翻译成「这条不回」，绝不把异常抛回插件事件循环
-   │
-   └─ 6. _deliver()
-         ├ split_text()：句末标点 → 逗号 → 字符，三级切分，保证 "".join == 原文
-         ├ 每段 send()，失败重试 1 次（不退避，连接掉线不是靠等恢复）
-         ├ 某段彻底失败 → 放弃后续段（防止用户看到残缺回答）
-         └ 最后一段可能走 send_voice()（voice_reply 策略）
+收到 msg
+  → media_processor.enrich(msg)  把语音转成文字（失败降级，不中断）
+  → decide()                     这时 text 里才有内容可判
+  → brain.chat()
+  → 按 voice_reply 决定：as_voice → brain.synthesize() → plugin.send_voice()
+                        否则     → plugin.send()
 ```
 
-**判定顺序是刻意的，不能换**（`router.py` 模块注释）：
+**加工必须在判断之前。** 纯语音消息如果插件只填了 `attachments` 没写占位符，`text` 就是
+空串 —— 先判就必然被判为「空消息」跳过，转写结果根本没机会用上。反过来先转写，`text` 变
+成 `[语音] 你好`，判断和模型都拿得到内容。
+
+**`decide()` 的判定顺序是刻意的，不能换：**
 
 ```
-空 → 自己 → 黑名单 → 私聊 → 群规则 → 循环 → 被点名 → 指令 → 全量 → 都不满足
+空 → 自己 → 拒绝列表 → 私聊(允许列表 → 循环保护)
+    → 群规则(禁用 → 循环保护 → 被点名 → 指令 → 全量) → 都不满足
 ```
 
-- **「空」排第一**：一条纯图片消息在群里被 @ 了，日志里应该写 `empty`
-  （用户发了空内容）而不是 `group_not_mentioned`（判定逻辑错了）。
-  日志的原因要指向真正的事实。
-- **「自己」排第二**：`bot_self_id` 必须挡住。这道闸一旦漏了，
-  bot 会和自己对喷到平台风控 —— 这是所有适配器最经典的线上事故。
-- **「黑名单」排第三**：`deny_from` 是**显式拉黑**，优先级必须高于一切
-  「允许」类判断（`allow_from` / 群规则 / 全量响应）。否则会出现
-  「拉黑了但群里开了全量」而漏掉。
-- **「私聊」排在「被点名」前面**：私聊本来就没有 @ 的概念，
-  先判私聊能让日志理由更准确（`private` 而不是 `mentioned`）。
-- **循环保护放在 @ 之前**：循环里的消息几乎必然带 @，先判 @ 就永远
-  拦不住「互相 @」的两个 bot。
+- **空**第一：纯图片消息在群里被 @ 了，日志应写 `empty` 而非 `group_not_mentioned` ——
+  原因要指向真正的事实。
+- **自己**第二：`bot_self_id` 必须挡住。这道闸漏了，bot 会和自己对喷到平台风控，这是所
+  有适配器最经典的线上事故。
+- **拒绝列表**第三：`deny_from` 是显式拉黑，必须高于一切「允许」类判断。否则会出现「把
+  人拉黑了，但那个群开了全量响应，于是照样回」。
+- **私聊**在**群规则**前：私聊本没有 @ 和群规则的概念，先判能让日志理由更准确。私聊内先
+  允许列表再循环保护（前者是「这个人根本不该被服务」，后者是「现在不该」）。
+- 群聊内先禁用、再循环保护、再点名：`enabled=false` 是管理员明确的意志；循环保护在点名
+  前，因为循环里的消息几乎必然带 @ —— 先判 @ 就永远拦不住。
 
-**`skip_reason` 与 `reason` 是两个字段**：前者是 `str` 枚举，稳定、可枚举、
-可做指标聚合；后者是人话，进日志、随时可改措辞。
-当初只留一个字段时，代码里到处拿中文字符串做比较，改个错别字就静默改掉了行为。
+`decide()` 是纯函数（同步、不抛异常）：每条消息都调它，单测不需要事件循环，回放同一条消
+息必然同样结果。唯一例外是 `loop_guard`（有状态的旁路）。`skip_reason` 与 `reason` 分工
+不同：前者给程序看（稳定、可枚举、可聚合指标），后者给人看（随时可改措辞）—— 当初只留
+一个字段时，代码里到处拿中文字符串比较，改一个错别字就静默改掉了行为。
 
-**分段不 `strip()`**：需求写死「保留原文，不丢字」。早期版本每段都 strip，
-看起来更干净，但会吃掉段间空格和换行 —— 中文混排英文时
-`"... end.  Next ..."` 会粘成 `"end.Next"`。
-现在宁可让某段以空格开头，也不动字节。可测性质：`"".join(parts) == text`。
+**语音回复三条降级路径全部落到文字，一条消息都不丢**：插件 `supports_voice == False` →
+直接发文字（连 TTS 都不调）；合成失败/超时/空音频 → 发文字；`send_voice` 抛异常 → 发文
+字。`enrich` 的契约同样是「永远返回一条消息」：成功是 `[语音] 用户说的话`，失败是
+`[语音]（转写失败）`。任何失败都不能让整条消息消失 —— 用户会以为 bot 死了。
 
-**失败绝不抛回插件的事件循环**：`emit()` 的调用点通常在插件自己的读循环里，
-抛出去会把整条连接带崩。一条脏数据不该导致断线。
+**并发模型**：同一 session 串行（两轮交错会让历史乱掉：「我叫什么」「我刚才说了什么」并
+发时第二问可能在第一问写入历史前就被处理）；不同 session 并行（锁按 session 分）；全局
+用 `Semaphore` 做排队而不是拒绝（背后是一个模型，堆到 200 并发只会一起超时）；锁用引用
+计数回收（跑一个月会攒下几万个空 `Lock`）。一条消息处理失败**绝不**把异常抛回插件的事件
+循环 —— `emit()` 的调用点通常在插件自己的读循环里，抛出去会把整条连接带崩。
 
-### 3.3 插件发现机制
+### 4.3 五个平台插件
 
-三种来源，**优先级严格有序**：
+| 插件 | 传输 | 认证 | 特殊之处 |
+|---|---|---|---|
+| `qq` | OneBot v11 **反向** WS | `access_token` 必填 | 适配器是 WS **服务端**，NapCat 主动连过来 |
+| `telegram` | Bot API 长轮询 / webhook | `bot_token` 必填 | webhook 模式不自动 `setWebhook`，避免猜错域名 |
+| `discord` | Gateway WS | `bot_token` 必填 | 必须开 `MESSAGE_CONTENT` 特权 intent |
+| `wecom` | 回调 HTTP（收）+ 应用消息（发） | corp_id + secret + AES key | 回调报文 AES-256-CBC 加解密 |
+| `ilink` | 长轮询 | 扫码登录 / bot_token | 实验性，仅私聊 |
 
-| 优先级 | 来源 | 位置 |
+**为什么 QQ 是「反向」WS。** NapCat 不监听端口，它是**客户端**，主动连到配置里的地址
+—— 所以适配器必须是**服务端**。这也意味着 QQ 插件启动前会做一次 bind 预检：端口被占时给
+出确定、可读的错误，而不是启动「成功」然后发现消息发不出去。
+
+每个插件的配置在 `plugin.toml` 的 `[config_schema]` 里声明，框架据此校验。`secret =
+true` 的项在日志和 `--check-config` 输出里打码 —— 靠「键名里有没有 key」去猜会漏，所以
+由插件自己声明。
+
+---
+
+## 五、接口
+
+### 5.1 内部协议（决策部↔执行部，stdio JSON Lines）
+
+**为什么 JSON Lines 而不是 Content-Length**：天然分帧（坏一行只影响那一行，不像
+Content-Length 会读歪整个流）、人类可读（`tail` 就能调试）、不需额外分帧库。
+
+**11 种帧，方向显式**：`Hello`/`Ready`（握手 + 版本比对 + 能力自报）、`Task`/`Ack`（下发
+/ 接受确认，带 `accepted: bool` + `reason`）、`Stage`（阶段汇报，**核心**，不是可选调试
+信息）、`Output`（流式输出，stdout/stderr 分开标）、`Log`/`Error`（平级日志 / 协议错
+误）、`Ask`/`Answer`（反问用户，本版本未实现，如实上报 `interactive: false`）、
+`Cancel`/`Cancelled`（取消 / 确认）、`Done`（完成，带 `ok`/`summary`/`error`/
+`elapsed_ms`）。
+
+`Frame::direction()` 标明每帧该往哪走，收发侧可拿它做断言 —— 发错方向是编程错误，应尽早
+暴露。`PROTOCOL_VERSION = 1`，握手时比对，不匹配直接拒绝（`Error { code: 4002 }` 并终止
+循环）—— 比跑到一半才发现字段缺失好。
+
+**`max_concurrent` 为什么取最小。** 直觉上「总并发能力」该相加或取最大，但那是错的：
+
+1. **任务表是全局的**（`ProcessTable` 只有一个上限）。决策部看到的 `max_concurrent` 是
+   「你最多能同时下发几个任务」，而这个数被最窄的通道卡住。
+2. **取最大会撒谎。** local 能跑 16 个、MCP 服务端只能串行 1 个时，报 16 意味着决策部会
+   一次发 16 个 MCP 任务，15 个排队或失败 —— 用户看到「下发了却迟迟不动」，而这本该在
+   握手时说清。
+3. **取最小保守且可解释**：给出的是「无论任务落到哪个后端，这个并发数都不会造成排队」。
+   宁可少报，不要多报。
+
+布尔项取「与」（有一个做不到，整体就不能承诺）。空注册表返回默认值（并发 1、不承诺任何
+能力）—— 没有后端时「什么都不能承诺」是唯一诚实的答案。`Ready` 帧最终报
+`min(注册表汇总值, ProcessTable 上限)`：既尊重运维设的硬顶，也不超过后端真实承受力。
+`BackendCapabilities` 默认值刻意保守（不可取消、不可交互、并发 1、不流式），后端想放宽
+必须显式写出来 —— 反过来（默认乐观）会让握手帧撒谎。
+
+### 5.2 自定义 HTTP（`/v1/chat`）
+
+```
+POST   /v1/chat                {session_id, text, user_id, platform}
+                               → {reply, executed, task_id, elapsed_ms, delegations?}
+GET    /v1/health              → {ok, version, model, persona, recall_limit,
+                                 recall_backend, exec_max_concurrent, team?}
+DELETE /v1/session/{session_id} 清该会话历史，返回清掉多少轮
+```
+
+`delegations` 是**可选键**：没有委派时整键不出现（不是空数组）。这条约定与
+`transcription` 一致 —— 向后兼容靠「键不存在」，不是「键存在但为空」。`/v1/health` 里
+`recall_limit` / `recall_backend` / `exec_max_concurrent` 报的是**生效值**不是配置值：
+serve 模式下没有 doctor 可跑，而「配置改了没生效」恰恰在这里最难被发现（服务重启了，配置
+看着也对，但读的还是默认值）。一个 curl 就能核对。
+
+**并发模型分三层，层次决定锁的粒度：**
+
+```
+进程级共享（无锁）    Orchestrator / LlmClient / StdioExecutor / Persona
+会话表（std RwLock）  RwLock<HashMap<String, Arc<SessionEntry>>>
+会话内（tokio Mutex） SessionEntry.inner: Mutex<Session + EvolveState>
+```
+
+**会话表用 `std::sync::RwLock`**：临界区只有 HashMap 操作，没有 `.await`。用 tokio 的读
+写锁会让「查表」这种纳秒级操作去排队异步唤醒。**任何情况下不能在这把锁里 await** —— 那
+会阻塞整个 runtime 的 worker 线程。**会话内用 `tokio::sync::Mutex`**：一轮对话要 await
+LLM 和子进程，必须在 await 期间持有锁；`std::sync::Mutex` 的 guard 不是 `Send`，编译期
+就过不去 —— 这是好事，它逼我们把选择写对。**会话表存 `Arc<SessionEntry>`**：淘汰时从表
+里移除只是「不再被新请求找到」，正在跑的那一轮仍握着 Arc，不会被中途抽走状态（代价是
+「已淘汰但仍在飞行中」的会话多活一会儿 —— 半路清空历史比多占几 KB 危险）。
+
+**容量**：空闲 2 小时淘汰、上限 1000 个、后台每 5 分钟扫一次。为什么 2 小时：群里一次对
+话常中间隔很久再续上，太短会让「刚才说到哪了」突然失忆；2 小时足以覆盖一轮完整交互，又
+远小于「一天」那种会积累到内存吃紧的量级。为什么既做「访问时顺手清」又做后台定时扫：前
+者保证容量不会因一批新会话涌入而突破上限（必须即时生效），后者收走彻底没人访问的空闲会
+话（少了它，夜里没人用之后会一直占着内存）。
+
+`/v1/chat` **不做认证**，鉴权应在外层反代做 —— 在服务里塞半吊子的 token 校验只会给人
+「已经安全了」的错觉。（OpenAI 兼容层是例外。）
+
+### 5.3 OpenAI 兼容
+
+**为什么要这一层。** `/v1/chat` 是给自家适配器的私有契约，而语音助手之类的**第三方客户
+端**只会说 OpenAI 协议。让它们改协议不现实，所以在旁边加一层翻译，而不是改掉原契约 ——
+两条路并存，互不影响。
+
+```
+GET  /v1/models               对话模型；STT/TTS 模型只在真配了时出现
+POST /v1/chat/completions     支持 stream:true（伪流式）与内联音频
+POST /v1/audio/transcriptions multipart/form-data
+POST /v1/audio/speech         返回音频二进制
+```
+
+语音模型为什么有条件列出：客户端会拿列表决定要不要开语音按钮，列一个调不通的模型只会让
+它每次都失败一次。
+
+**会话隔离（与 AstrBot 对齐的关键一条）**：id 推导顺序是 `metadata.session_id` →
+`body.user` → 空，再统一加 `{key_id}:` 前缀做命名空间。**顶层 `session_id` 字段不参
+与**，即使客户端传了也不认 —— 这是 AstrBot 的实际行为，跟随它能让同一批客户端在两边表
+现一致。按 key 隔离的理由很实际：不同 key 通常是不同用户/应用，共享历史会串味。
+
+**伪流式（必须说清楚）。** `handle_turn` 是**整体返回**的，内部没有 token 级回调。所以
+`stream: true` 是「先拿到完整回复，再按字符切块逐帧发出」，**不是真流式**：首字节延迟等
+于完整一轮的耗时，只是后续帧有节奏感（间隔 12 ms），让客户端（尤其会等首字动画的语音助
+手）不觉得卡死。真要真流式，得从 LLM 客户端一路把增量透出来，那是另一件事。写清楚这点
+的价值：使用者不会因为「看起来在流」而误判首字延迟。
+
+**body 上限分路由挂，不挂全局**：语音端点 25 MB，`/v1/chat/completions` 单独一个更大上
+限（内联 base64 音频会让请求体远超 2 MB 默认值），`/v1/models` 保持默认。给一个只回几
+行 JSON 的 GET 开 33 MB 没有理由。
+
+**鉴权**三种写法都接受：`Authorization: Bearer sk-xxx`、`Authorization: ApiKey
+sk-xxx`、`X-API-Key: sk-xxx`。`[server.api_keys] keys` 为空时不鉴权并打 WARNING。
+
+---
+
+## 六、部署形态
+
+四种跑法，共用同一套装配代码（`assemble::assemble`）：
+
+| 形态 | 命令 | 决策部 | 执行部 | HTTP |
+|---|---|---|---|---|
+| 单进程 | `jarvis run` | ✓ | ✓（stdio 后台） | ✗ |
+| 决策部 + 子进程 | `jarvis chat` / `serve` | ✓ | ✓（spawn） | serve 有 |
+| 分开部署 | `jarvis brain` + `jarvis exec` | ✓ | ✓ | 由上层接 |
+| 只执行部 | `jarvis exec` | ✗ | ✓ | ✗ |
+
+**`run` 为什么不开 HTTP**：它是「最小可用」形态，用来验证接线。开 HTTP 会让「这个进程该
+绑哪个端口」变成必须回答的配置问题，而答案在不同部署里不同 —— 留给 `serve`。**`run` 里
+决策部为什么不复用进程内 Runner**：两条通道生命周期不同 —— stdio 服务端一旦读到 EOF 就
+收尾退出，而决策部需要长期存活。绑在一起会导致「外部工具关掉 stdin 后决策部也死了」。
+
+**systemd 部署三个容易写错的地方**：`StartLimitBurst` / `StartLimitIntervalSec` 必须写
+在 `[Unit]` 不是 `[Service]`（写错位置 systemd 报 `Unknown key ... ignoring` 然后完全
+不生效 —— 结果是崩溃时无限重启，日志被刷爆）；配置用绝对路径显式指定，不依赖「cwd 下的
+jarvis.toml」（systemd 的 cwd 是 `WorkingDirectory`，写相对路径会变成
+`/var/lib/jarvis/jarvis.toml`）；数据目录不用 `/tmp`（那里重启会被清空，记忆会丢）。
+
+**产物**：musl 全静态 9.4 MB、gnu 动态 9.3 MB。为什么 musl：本项目在 Ubuntu 26.04 上编
+出的 glibc 产物要求 `GLIBC_2.39`，Ubuntu 20.04 / Debian 11 的 2.31 直接拒跑；musl 把
+libc 编进二进制，不查宿主 glibc 版本。
+
+**数据目录解析顺序**：`$XDG_DATA_HOME/jarvis` → `~/.local/share/jarvis`（Linux）；
+`%LOCALAPPDATA%\jarvis`（Windows）；兜底当前目录的 `jarvis-data`。为什么不固定
+`./jarvis-data`：systemd 的 cwd 常是 `/`，那样会尝试写到根目录。注意两套口径：
+`--data-dir` 给 `exec` 子进程传参用，配置文件里的 `memory.db_path` / `persona.db_path`
+才是决策部的真实路径，相对路径**相对配置文件所在目录**解析。
+
+---
+
+## 七、设计取舍记录
+
+### 7.1 为什么决策部和执行部分离
+
+**决策**：两个 crate，stdio 上的 JSON Lines，执行部可以拒绝接单。
+**为什么**：`objective` 逐字保真是唯一能防住「语义漂移/越权扩写/不可审计」的手段，而它
+要求「理解」和「描述动作」分开（见 1.1）。这条边界同时让执行部可替换、可单测、可单独加
+固。
+**代价**：每任务多几毫秒 IPC；两套错误类型各自维护；调试要看两个进程的日志。
+
+### 7.2 为什么 `objective` 必须逐字保真
+
+见 2.3 一。**代价**：`objective` 可能很长且每帧都要传。省这点带宽换「目标可能被改写」的
+风险不划算。
+
+### 7.3 为什么流式是伪流式
+
+**决策**：`stream: true` 是「完整回复按字符切块逐帧发出」，不是 token 级增量。
+**为什么**：`handle_turn` 的整体契约是「进一句话，出一句回复」。真流式要求从 LLM 客户端
+→ 编排器 → 汇总 → HTTP 全链路透传增量，而中间还夹着「意图判断」和「汇总」两个独立 LLM
+调用 —— 在汇总完成前根本不存在「最终回复」这个东西。**决策部的输出本来就不是流式的，伪
+流式是诚实模拟了它。** 之所以还做，是因为客户端会在等首字时判定「卡死」，后续帧的节奏感
+能消除这个误判。
+**代价**：首字节延迟等于完整一轮。必须写清，否则使用者会按真流式预期做产品决策（比如拿
+它做实时字幕）。
+
+### 7.4 为什么 `aggregate_capabilities` 的 `max_concurrent` 取最小
+
+见 5.1。**代价**：挂了很多快后端时报出的并发被最慢的拖累，看起来「能力被低估」。刻意
+的：少报只是保守，多报是撒谎。
+
+### 7.5 为什么 `preflight` 存在
+
+见 3.2。**代价**：命令被解析两次。多切一次字符串的成本，远低于为「两阶段解析」引入可变
+上下文。
+
+### 7.6 为什么 MCP 超时后整个客户端作废
+
+见 3.3。**代价**：一次偶发超时会让接下来的一个任务也失败（重建客户端要重新握手）。但
+「数据错位」比「多失败一次」危险得多。
+
+### 7.7 为什么适配器插件不兼容 AstrBot 插件
+
+**决策**：`AdapterPlugin` 与 AstrBot 的 `Star` 基类无关，两边不能互相加载。
+
+| | AstrBot 插件 | Jarvis 适配器插件 |
 |---|---|---|
-| 1 | `builtin` | `nexus_adapter/builtin/<name>/plugin.toml` |
-| 2 | `entry_point` | `[project.entry-points."nexus.adapters"]`（pip 安装的独立包） |
-| 3 | `directory` | `core.plugin_dirs` 下的子目录，各自带 `plugin.toml` |
-
-同名只保留第一个。
-
-**为什么是这个顺序**：
-
-- 内置的是「框架的一部分」，不该被随手放的目录顶掉；
-- `entry_point` 是「正式安装的」，优先级高于「本地放了个目录」——
-  否则开发机上一个忘删的 `plugins/qq` 会静默替换掉线上实现，日志里还看不出来。
-
-**「没配 = 不启用」**：装了一堆插件包但只想跑一个时，不该要求用户给每个
-不用的插件写 `enabled = false`。启用要**显式**。
-
-**配了但没装的插件单独告警**：`[adapters.telegrm]` 这种拼写错误的现象是
-「插件明明装了却一句话都没接」，静默忽略会让人以为插件在工作。
-这条日志很值钱。
-
-**`config_schema` 校验**：`required = true` 且缺/空 → `ConfigError`，
-消息里带插件名、键名、以及环境变量写法。有 `default` 且缺 → 填默认。
-类型不符 → `ConfigError`。schema 没声明的键**原样保留**
-（插件可以有「文档没写但自己用」的键，强行丢弃会让老配置静默失效）。
-
-**`secret = true` 只打码不删除**：日志里看到 `access_token='***'`
-能确认「配了」；看到键完全缺失才知道是「没配」—— 这两种情况排查方向完全不同。
-另有兜底：键名是 `token` / `access_token` / `password` / `secret` / `api_key`
-时即使 schema 忘了标 secret 也打码。
-
----
-
-## 四、接口
-
-### 4.1 私有契约：`/v1/chat`
-
-给自家适配器用。形状最简单，不追求 OpenAI 兼容。
-
-```
-POST /v1/chat
-  { "session_id": "qq:group:123456", "text": "你好", "user_id": "10001", "platform": "qq" }
-→ 200
-  { "reply": "...", "executed": false, "task_id": null, "elapsed_ms": 1234 }
-
-GET /v1/health
-→ 200 { "ok": true, "version": "0.1.0", "model": "...", "persona": "main" }
-
-DELETE /v1/session/{session_id}
-→ 200 { "ok": true, "cleared": 7 }     ← 不存在的会话返回 cleared: 0，不是 404
-```
-
-**参数校验顺序固定**（text 优先）：契约里只把 text 的错误写在明面上，
-适配器的单元测试按这条断言。先校验它能保证错误信息稳定。
-
-**错误体形状统一**：`{"error": "...", "code": "..."}`。
-`code` 用 `&'static str`（编译期常量）而不是 `String`，
-避免随手拼出 `"Internal"` / `"internal"` 两种写法让适配器的大小写匹配失效。
-默认的 `Json` 提取器在 body 非法时会返回 axum 自己的错误体，
-所以 handler 用 `Result<Json<..>, JsonRejection>` 把 reject 也翻译成契约形状。
-
-**清空会话是幂等的**：不存在的会话返回 `cleared: 0` 而不是 404。
-适配器重试、双端同时清理都不该报错。
-
-### 4.2 OpenAI 兼容：`/v1/chat/completions` 等
-
-语音助手之类的第三方客户端只会说 OpenAI 协议。让它们改协议不现实，
-所以在**旁边加一层翻译**，而不是把原有契约改掉 —— 两条路并存，互不影响。
-
-```
-GET  /v1/models                  → 列 chat 模型 +（配了才列）stt/tts 模型
-POST /v1/chat/completions        → 标准 chat completion（支持 stream: true，见下）
-POST /v1/audio/transcriptions    → multipart，25MB body 上限
-POST /v1/audio/speech            → JSON 入参，二进制出参
-```
-
-**会话隔离（与 AstrBot 对齐的关键一条）**：
-
-```
-session_id = {key_id}:{metadata.session_id 或 body.user}
-```
-
-推导顺序 `metadata.session_id` → `body.user` → 空（空则 `openai-{key_id}`）。
-**顶层的 `session_id` 字段不参与**，即使客户端传了也不认 ——
-这是 AstrBot 的实际行为，跟随它可以让同一批客户端在两边表现一致。
-
-按 key 隔离的理由很实际：不同 key 通常是不同用户/不同应用，
-共享一份历史会串味（A 的私事出现在 B 的上下文里）。
-
-`key_id` 是 key 的 FNV-1a 短哈希（`k` + 8 位十六进制）：会话 id 会进日志和
-数据库的 source 字段，把 key 的任意可识别片段写进去等于泄漏。
-
-**`system` / `developer` 消息拼进人格，不是拼进 `user_text`**：
-Nexus 的提示词模板里，人格段与「用户本轮说的话」是两个不同位置。
-把指令塞进 `user_text` 会被模型当成「用户在对我提要求」，权重完全不同。
-
-**只取最后一条 user 消息**：多轮历史已经在 Nexus 的会话里了，
-再把整串 `messages` 拼进去等于把同一段对话喂两遍。
-
-**`usage` 全 0**：Nexus 拿不到上游的 token 计数（决策部只留 reply）。
-编一个数字比留 0 更容易误导按 token 计费的客户端。
-
-**鉴权**：`[server.api_keys] keys = [...]`，空表 = 不鉴权（明确支持的部署形态）。
-三种头部写法都接受（`Authorization: Bearer` / `ApiKey` / `X-API-Key`），
-也容忍 Authorization 里直接放裸 key。比较用逐字节 `constant_time_eq`
-（成本为零，顺手做对）。
-
-### 4.3 内部协议：决策部 ↔ 执行部
-
-**JSON Lines over stdio**：每帧一行 JSON。
-
-为什么不是别的：
-
-- **天然分帧**：坏一行只影响那一行（不像 Content-Length 会读歪整个流）；
-- **人类可读**：`cat` / `tail` 就能调试；
-- **不需要额外分帧库**。
-
-`Frame` 枚举带显式方向（`direction(): ToExec | ToBrain | Both`），
-收发侧会断言 —— 发错方向属于编程错误，应尽早暴露。
-
-| 帧 | 方向 | 用途 |
-|---|---|---|
-| `Hello` / `Ready` | → / ← | 握手，比对 `PROTOCOL_VERSION` |
-| `Task` / `Ack` | → / ← | 下发任务 / 接受确认 |
-| `Stage` | ← | **阶段汇报（核心）** |
-| `Output` | ← | 流式输出片段 |
-| `Log` | ↔ | 平级日志 |
-| `Ask` / `Answer` | ← / → | 执行中请求用户决策 |
-| `Cancel` / `Cancelled` | → / ← | 取消 |
-| `Done` | ← | 完成报告 |
-| `Error` | ↔ | 协议错误 |
-
-**「阶段汇报是一等公民」**：`Stage` 不是可选调试信息，它是
-「用户看得到进度」的唯一来源。执行部必须发，决策部必须转发。
-
-**协议版本不匹配直接拒绝**：比跑到一半才发现字段缺失好。
-
-### 4.4 伪流式（必须说清楚）
-
-`/v1/chat/completions` 的 `stream: true` **不是真流式**。
-
-`Orchestrator::handle_turn` 是**整体返回**的，内部没有 token 级回调。
-所以这里的实现是「先拿到完整回复，再按字符切块、逐帧发出」：
-
-- **首字节延迟 = 完整一轮的耗时**；
-- 后续帧有节奏感（12ms 一帧），让客户端（尤其是会等首字动画的语音助手）
-  不觉得卡死。
-
-切块按字符走（`chars()`），**永远不会切断 UTF-8** —— 中文与 emoji 都在同一层，
-不存在「半个 emoji」。规则：断句符单独成块；ASCII 累计到 8 字符；
-其他字符 2 个一块。
-
-响应头必须带 `Cache-Control: no-cache` + `x-accel-buffering: no`：
-少了这两个，中间的 nginx 会把整段流攒完再发，客户端体感上和不开流式一样。
-
-**真要真流式**，得从 LLM 客户端一路把增量透出来（`LlmClient` 现在是一次性
-`resp.json()`），那是另一件事，当前没做。
-
----
-
-## 五、部署形态
-
-### 5.1 单机（Nexus + 适配器）
-
-最简形态，也是默认：
-
-```
-┌─ 同一台机器 ─────────────────────────────┐
-│  nexus serve       127.0.0.1:8787        │
-│  nexus-adapter     :6221 / :8890 / :8891 │
-│  NapCat/SnowLuma   （QQ 客户端）          │
-│  LLM 上游         127.0.0.1:3000         │
-└──────────────────────────────────────────┘
-```
-
-推荐目录布局：
-
-```
-/usr/local/bin/nexus                内核二进制（musl 静态）
-/etc/nexus/nexus.toml               内核配置（640, nexus:nexus）
-/etc/nexus/nexus.env                内核凭据（600）
-/etc/nexus/personas/*.txt           人格模板
-/var/lib/nexus/                     记忆库 + 人格库 + 向量索引
-
-/opt/nexus-adapter/app/             适配器代码（root:root, go-w）
-/opt/nexus-adapter/venv/            适配器虚拟环境
-/etc/nexus-adapter/config.toml      适配器配置（640, nexus:nexus）
-/etc/nexus-adapter/adapter.env      适配器凭据（600）
-/var/lib/nexus-adapter/             状态：日志、iLink 登录态
-```
-
-### 5.2 systemd
-
-两个 unit，都是 `Type=simple` + `Restart=on-failure`：
-
-| unit | 关键点 |
-|---|---|
-| `nexus.service` | `ProtectSystem=strict` + `ReadWritePaths=/var/lib/nexus`；`MemoryDenyWriteExecute=false`（rustls 的 ring 要可写可执行页） |
-| `nexus-adapter.service` | 同上 + `Environment=PYTHONPATH=/opt/nexus-adapter/app`（`-m` 要求包在 sys.path 上，而 cwd 是状态目录） |
-
-两边都：
-
-- **`StartLimitBurst` / `StartLimitIntervalSec` 写在 `[Unit]` 段**。
-  写进 `[Service]` 会被静默忽略（`Unknown key ... ignoring`），
-  结果是崩溃时无限重启刷爆日志。`systemd-analyze verify` 能查出来。
-- **`EnvironmentFile=-`** （带减号）：凭据文件不存在也不算失败。
-- **不自动 enable/start**（安装脚本层面）：装完还没填 token，
-  起来只会刷一屏 401，排查成本比多敲两行命令高。
-
-**适配器不能加网络隔离**：它要出网（连 Telegram / Discord / 企业微信 API）
-也要入网（QQ 反向 WS、企业微信回调）。所以不能设 `PrivateNetwork` /
-`IPAddressDeny`。
-
-### 5.3 多平台
-
-一个适配器进程可加载多个插件。**会话天然按平台隔离**（`session_id` 第一段
-就是平台名），所以 QQ 群和 Telegram 群的记忆不会串。
-
-要考虑的三件事：
-
-1. **并发**：`[core.behavior] max_concurrency` 是**整个进程**的上限，
-   不是每插件一份。接 5 个平台时这里要调大（默认 8）。
-2. **端口**：各插件端口独立，不冲突（6221 / 8890 / 8891）。
-3. **故障隔离**：一个插件 `start()` 失败只跳过它，其他照常启动
-   （`manager.start_all()` 逐个 try）。但**如果全部失败**，进程退出。
-
----
-
-## 六、设计取舍记录
-
-这一节回答「为什么不做某个看起来显然该做的事」。
-
-### 6.1 为什么决策部和执行部分离
-
-见 2.1。补充一条不那么显然的：**执行部的进程表是独立的**。
-`ProcessTable` 管并发、取消、超时，决策部只看 `Frame`。
-这样「取消一个任务」不需要决策部知道 PID，只需发 `Frame::Cancel`。
-
-### 6.2 为什么会话不做持久化
-
-**当前实现**：会话历史在 `Sessions` 的 `HashMap<String, Arc<SessionEntry>>` 里，
-纯内存。重启内核 = 所有会话清空。
-
-理由：
-
-1. **会话是短期的，记忆是长期的**。真正该跨重启保留的东西
-   （用户偏好、稳定事实）已经进 `memory.db` 了。把逐字对话历史也持久化，
-   得到的是一个越来越大的表 + 越来越慢的召回，收益很低。
-2. **淘汰策略会变复杂**。内存版有 TTL（2 小时空闲淘汰）+ 容量上限（1000）
-   + LRU。落到磁盘要处理「淘汰时删哪些行」「并发写」「半写状态」，
-   复杂度翻几倍，而用户感知不到差别。
-3. **重启本来就要重连**。内核重启时适配器会探活失败、首条消息重试 ——
-   这个链路已经验证过。会话历史丢失是「刚才说到哪了」级别的损失，
-   不是「记忆没了」级别的损失。
-
-**代价**：`systemctl restart nexus` 会打断所有进行中的对话上下文。
-所以内核的部署应该集中、低频，而不是每次改配置都重启。
-
-**如果将来要做**：`Session` 已经是一个独立结构（`nexus-brain/src/session.rs`），
-换一个带持久化的实现不需要动 orchestrator。
-
-### 6.3 为什么适配器插件不兼容 AstrBot 插件
-
-AstrBot 的插件是**事件处理器 + 命令注册**：拿到平台原始事件，
-自己判断、自己回、自己管状态。它假设了「我要处理这个平台的特定协议」。
-
-这里的插件是**连接器**：只负责「协议字节 ↔ `IncomingMessage`」，
-判断要不要回、会话怎么分、长回复怎么切、失败怎么重试，全在框架里。
-
-两者抽象层次不同。强行兼容的结果是：
-
-- 要么框架被迫暴露原始事件（那 Router 就失效了，每个插件自己重写一遍判断）；
-- 要么插件被迫放弃 AstrBot 的命令系统（那它就不是 AstrBot 插件了）。
-
-**结论：不兼容，但可以共存**。同一个 QQ 号可以同时被 AstrBot 和 Nexus 接
-（不同端口），只是两者各管各的会话。
-
-### 6.4 为什么流式是伪流式
-
-见 4.4。核心原因：`Orchestrator::handle_turn` 是整体返回的。
-
-真流式要求 `LlmClient` 用 SSE 读上游、把增量一路透到 HTTP 层、
-同时还要处理「流到一半决定要执行工具」这种分支 —— 而工具执行的输出
-本身又是一条流。两股流合并、取消、错误传播，是一个独立的工程。
-
-当前形态的收益（客户端不觉得卡死）已经拿到 80%，成本是 0。
-
-### 6.5 为什么配置不做热重载
-
-两边都是「启动时读一次」：
-
-- 内核：`config_file::load()` 在 `main()` 里跑一次。
-- 适配器：`AppConfig` 是 `frozen=True, slots=True` 的 dataclass。
-
-理由：**运行期改配置是最常见的事故源**。改了一半、热加载到一半、
-新配置只在部分组件生效 —— 这类问题无法从日志归因。
-frozen 配置把「配置会不会中途变」这个问题彻底删掉了。
-
-代价：改一行要 restart。但这本来就是运维该做的事
-（`systemctl restart` 有明确的时间点，热重载没有）。
-
-### 6.6 为什么记忆召回默认用关键词而不是向量
-
-`assemble.rs` 里现在装配的是 `KeywordRecallBackend`：
-
-```rust
-let recall = Arc::new(
-    nexus_brain::memory::recall::core_adapter::KeywordRecallBackend::new(store.clone())
-        .with_scan_limit(512),
-);
-```
-
-理由写在代码注释里：向量召回要先跑一次 rebuild 把已有记忆嵌进去
-（4096 维 × N 条 API 调用），首次启动没有索引时用关键词至少还能按字面命中，
-比失忆好。
-
-**向量索引与向量运算是实现了的**（`nexus-cvec` 有 Rust + C 双实现，
-逐位一致；`nexus-core/src/vector/` 有完整的索引与持久化）。
-缺的是「启动时自动 rebuild」这一步。
-
-### 6.7 为什么执行部的工具集很小
-
-只有四个：`run_command` / `search_memory` / `remember` / `fetch_url`。
-
-不是设计成「工具越多越强」，而是：**每个工具都是一条新的攻击面**。
-`run_command` 已经能表达几乎所有操作（`ls`、`git`、`curl`、`python3 -c`），
-再加 `write_file` / `read_file` / `http_post` 之类只是把同一件事
-用更窄的接口重说一遍，同时多一批要审计的代码。
-
-真正的扩展点应该是**命令白名单**，而不是工具数量。
-
-**但白名单目前没接线**：`[exec] allowed_commands` 只被 `doctor` 展示，
-`assemble.rs` 起的执行部只传 `--timeout` / `--cwd`，没传 `--allow`。
-唯一真的生效的入口是手动 `nexus exec --allow ls`（实测：`whoami` 被拒，
-`ls` 通过）。也就是说 `nexus serve` 当前的执行面是**全开**的 ——
-这是部署时必须知道的一件事（见 README 10.1）。
-
-### 6.8 为什么 `run` 模式不开 HTTP
-
-见 2.1 末尾。一句话：stdio 服务端读到 EOF 就退出，而 HTTP 服务要长期存活，
-两种生命周期绑在一起会互相拖死。生产用 `serve`。
-
-### 6.9 为什么语音的 STT 和 TTS 是两份独立配置
-
-实测环境里它们极可能落到**不同上游**：whisper 走 OpenAI 兼容渠道，
-sambert 走阿里云语音桥。两边的 `base_url`、凭据、模型名都不一样。
-硬塞进一份配置等于逼用户二选一。
-
-两个方向也各自独立开关：只听（STT）或只说（TTS）都是真实需求。
-
-### 6.10 为什么 `[audio]` 整节缺省是合法的
-
-语音是可选能力。让「没配语音」变成启动错误会平白增加一类部署障碍。
-纯文本助手是最常见的形态。
-
-代价：语音端点会返回 `400 audio_not_configured` 而不是 500 ——
-这是**正常状态**，handler 会明确说明缺什么。
-
----
-
-## 七、代码地图
-
-想改某个东西时看哪：
-
-| 想改 | 去哪 |
-|---|---|
-| 提示词模板 / 决策 JSON 形状 | `crates/nexus-brain/src/orchestrator.rs` |
-| LLM 调用（超时/重试/端点拼接） | `crates/nexus-brain/src/llm/client.rs` |
-| 记忆召回打分 / 半衰期 | `crates/nexus-brain/src/memory/recall.rs` |
-| 人格守卫（置信度夹紧/预算） | `crates/nexus-brain/src/persona/guard.rs` |
-| 人格反思（何时触发/候选落地） | `crates/nexus-brain/src/persona/evolve.rs` |
-| 工具定义 | `crates/nexus-brain/src/tools.rs` |
-| 工具实现（记忆读写） | `crates/nexus-brain/src/tools_exec.rs` |
-| 沙箱（cwd/超时/白名单） | `crates/nexus-exec/src/sandbox.rs` |
-| 子进程执行与输出收集 | `crates/nexus-exec/src/runner.rs` |
-| 协议帧 | `crates/nexus-proto/src/lib.rs` |
-| HTTP 路由与会话表 | `crates/nexus/src/server_mode.rs` |
-| OpenAI 兼容层与语音端点 | `crates/nexus/src/openai_compat.rs` |
-| 配置字段与校验 | `crates/nexus/src/config_file.rs` |
-| 装配（serve/chat 共用） | `crates/nexus/src/assemble.rs` |
-| 适配器：要不要回 | `adapters/core/nexus_adapter/router.py` |
-| 适配器：会话 id 与文本前缀 | `adapters/core/nexus_adapter/session.py` |
-| 适配器：管线与分段发送 | `adapters/core/nexus_adapter/pipeline.py` |
-| 适配器：调 Nexus（重试/超时） | `adapters/core/nexus_adapter/brain.py` |
-| 适配器：语音转写 | `adapters/core/nexus_adapter/media.py` |
-| 适配器：插件发现与校验 | `adapters/core/nexus_adapter/manager.py` |
-| 适配器：插件基类契约 | `adapters/core/nexus_adapter/plugin.py` |
+| 职责 | 业务功能（签到、查询、小游戏） | 平台接入（把消息接进来） |
+| 接口 | `Star` 基类 | `AdapterPlugin` |
+| 运行位置 | AstrBot 进程内 | 适配器进程内 |
+| 生命周期 | 随 AstrBot | 随框架 |
+
+**为什么**：两者**层次不同**。把「业务功能」和「平台接入」混一层会让两者都变形：业务插
+件开始关心 WS 重连，平台插件开始关心业务状态机。将来若要 AstrBot 那类业务插件，那是**
+另一层**（Tool / Skill），不是适配器层。
+**代价**：不能直接复用 AstrBot 生态的几百个插件。但可以共存 —— AstrBot 和 Jarvis 各接一
+个 NapCat `wsClient`，互不干扰。
+
+### 7.8 为什么会话不持久化
+
+**决策**：`Session` 是进程内状态，没有落库，没有恢复。
+**为什么**：要区分两种「记忆」—— **跨会话的长期事实**（用户偏好、服务器地址、项目约
+定）归记忆库（SQLite + 向量索引），是持久的；**这次对话的上下文**（刚才说了什么）归
+`Session`，是临时的。把会话也持久化会带来一串必须回答的问题：重启后要不要恢复、恢复多
+少轮、多实例同时写同一会话怎么办、历史膨胀到几万轮怎么截断。收益只是「重启后还记得刚才
+聊到哪」，而记忆库已经保住了真正重要的东西。
+**代价**：重启后要重新建立上下文。实测不是问题：记忆召回会把相关长期事实取回来，而「刚
+才那句」的信息量通常在下一轮就被吸收了。顺带好处：会话表可以放心用「2h TTL + 1000 上限
++ 定时清扫」这套简单策略。
+
+### 7.9 为什么配置不做热重载
+
+**决策**：改配置要重启。适配器的 `AppConfig` 甚至是 `frozen` dataclass。
+**为什么**：热重载要回答一串没有好答案的问题 —— 旧连接的待发消息怎么办、重载期间进来的
+消息丢了谁负责、某个插件重载失败时是回滚整份配置还是只跳过它、「新配置生效了一半」怎么
+观测。收益是「省一次重启」，而内核重启只要 6 ms、适配器约 2 秒。
+**代价**：调参时反复重启。缓解：`doctor` 把「配置值」和「生效值」并列打出来，重启后
+「我改了但没生效」一眼能看出来。
+
+### 7.10 为什么记忆召回默认用关键词而不是向量
+
+**决策**：向量检索是**增强能力**不是前提。`try_vector_memory` 的失败全部转成「不可用 +
+原因」，然后退回关键词召回。
+**为什么**：向量检索有四个前置条件（索引文件存在、嵌入凭据在、`MemoryIndex::open` 成
+功、索引里有向量）。任何一条不满足就把整个服务判为「起不来」都是错的 —— 索引是派生数
+据，完全可以从 SQLite 重建。检查顺序也是刻意设计的，每步对应一条真实失败原因：索引文件
+不存在时**不发网络请求**（省掉一次必然失败的探测）→ 凭据在不在 → `open` 会真调一次
+`probe_dim()`，同时验证「端点可达」与「模型名正确」→ 索引里有向量吗（空索引会让检索
+**永远返回零条**，比关键词召回更差，必须明确拒绝并提示重建）。
+**代价**：默认部署召回质量低于向量检索。但因为「不可用」有明确原因和日志，运维知道该修
+什么。
+
+### 7.11 为什么向量内核要有 C 和 Rust 两份实现（且必须逐位一致）
+
+**决策**：默认纯 Rust，`--features c-native` 换 C，两者**逐位一致**。
+**为什么**：本机没有 gcc/clang，而 `cargo test -p jarvis-cvec` 必须能在裸工具链上跑通
+—— C 是可选加速，不该成为编译前置条件。逐位一致是四个具体对齐：**累加顺序**（都是下标
+0 到 len 顺序累加，不做 4 路展开的分组归约，那会改变舍入）；**除法写法**（余弦用
+`sqrt(aa) * sqrt(bb)`，归一化用「乘 1/norm」而非逐个除）；**零范数语义**（余弦返 `0.0`，
+**绝不返 NaN**）；**top-k 全序**（`f32` 位模式映射成单调 `u32` 键，等价
+`f32::total_cmp`，同分按下标升序 —— 否则 NaN 和同分场景两边选出不同元素）。
+**代价**：两份实现要同步维护。缓解：`verify-linux.sh` 里的「FMA 反向对照」—— 用
+`-march=x86-64-v3` 放开 FMA 后必须看到测试变红，否则说明这个断言根本没生效。

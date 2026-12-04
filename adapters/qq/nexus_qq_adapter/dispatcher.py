@@ -1,22 +1,22 @@
-"""消息分发核心：决定「处理不处理」→ 调 Nexus → 把回复发回 QQ。
+"""消息分发核心：决定「处理不处理」→ 调 Jarvis → 把回复发回 QQ。
 
 这个模块是唯一有副作用的业务层。为了让 ``tests/test_dispatcher.py`` 能在
-不连 QQ、不连 Nexus 的前提下把时序测准，它对外只依赖两个**可替换的端口**：
+不连 QQ、不连 Jarvis 的前提下把时序测准，它对外只依赖两个**可替换的端口**：
 
 - :class:`MessageSender` —— 发消息（生产实现是 aiocqhttp 的 ``bot.send_msg``）
-- :class:`ChatBackend`   —— 调模型（生产实现是 ``NexusClient.chat``）
+- :class:`ChatBackend`   —— 调模型（生产实现是 ``JarvisClient.chat``）
 
 并发模型（为什么这么设计）
 --------------------------
-1. **同一 session 串行**：两轮对话交错会让 Nexus 的会话历史乱掉。比如用户连发
-   「我叫什么」「我刚才说了什么」，如果并发进 Nexus，第二问可能在第一问写入
+1. **同一 session 串行**：两轮对话交错会让 Jarvis 的会话历史乱掉。比如用户连发
+   「我叫什么」「我刚才说了什么」，如果并发进 Jarvis，第二问可能在第一问写入
    历史之前就被处理，模型就会答「你没说过」。
    实现：``dict[session_id, asyncio.Lock]``，同一个 lock 内串行。
 
-2. **不同 session 并行**：A 群在等 Nexus 的 60 秒长任务时，B 群的私聊不该被
+2. **不同 session 并行**：A 群在等 Jarvis 的 60 秒长任务时，B 群的私聊不该被
    堵住。所以锁是按 session 分的，不是全局锁。
 
-3. **全局并发上限**：即使 session 各不相同，也不能无限往上堆 —— Nexus 背后是
+3. **全局并发上限**：即使 session 各不相同，也不能无限往上堆 —— Jarvis 背后是
    一个模型，堆到 200 个并发只会让所有人都超时。用 ``asyncio.Semaphore``
    做「排队」而不是「拒绝」：超了就等着，用户宁可慢一点也不要收不到回话。
 
@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Protocol, Sequence
 
 from .config import BehaviorConfig
-from .nexus_client import ChatResult, NexusError
+from .JARVIS_client import ChatResult, JarvisError
 from .onebot import (
     ParsedMessage,
     format_group_line,
@@ -71,7 +71,7 @@ class MessageSender(Protocol):
 
 
 class ChatBackend(Protocol):
-    """调 Nexus。生产实现是 ``NexusClient``。"""
+    """调 Jarvis。生产实现是 ``JarvisClient``。"""
 
     async def chat(
         self, session_id: str, text: str, user_id: str, platform: str = "qq"
@@ -101,7 +101,7 @@ class Decision:
     handle: bool
     reason: str
     parsed: ParsedMessage | None = None
-    text_for_nexus: str = ""
+    text_for_Jarvis: str = ""
 
     def __bool__(self) -> bool:
         return self.handle
@@ -133,7 +133,7 @@ def decide(
     2. 自己发的 → 丢（``self_id == user_id``，防自问自答死循环）
     3. 私聊 → 一律处理
     4. 群聊 → 只有「被艾特 / 命中前缀 / 开了全量响应」才处理
-    5. 文本为空 → 丢（纯图片/纯表情不喂给 Nexus）
+    5. 文本为空 → 丢（纯图片/纯表情不喂给 Jarvis）
 
     第 5 步放在最后，是因为「被艾特了但只发了个表情」应该被判成空而不是
     「没被艾特」——日志上的原因要准确。
@@ -304,7 +304,7 @@ class DispatchStats:
 
 
 class Dispatcher:
-    """把 OneBot 事件变成 Nexus 调用，再把回复发回 QQ。"""
+    """把 OneBot 事件变成 Jarvis 调用，再把回复发回 QQ。"""
 
     def __init__(
         self,
@@ -397,9 +397,9 @@ class Dispatcher:
 
         # 群聊正文加发言者前缀；私聊不加（一对一，没有歧义）
         if sid.is_group:
-            payload_text = format_group_line(nickname, user_id, decision.text_for_nexus)
+            payload_text = format_group_line(nickname, user_id, decision.text_for_Jarvis)
         else:
-            payload_text = decision.text_for_nexus
+            payload_text = decision.text_for_Jarvis
 
         logger.info(
             "处理消息 session=%s reason=%s len=%d",
@@ -433,7 +433,7 @@ class Dispatcher:
         sid: SessionId,
         event: Mapping[str, Any],
     ) -> ChatResult | None:
-        """调 Nexus，并把失败翻译成「不回复」。"""
+        """调 Jarvis，并把失败翻译成「不回复」。"""
         try:
             return await self._backend.chat(
                 session_id=session_id,
@@ -441,15 +441,15 @@ class Dispatcher:
                 user_id=user_id,
                 platform=self._platform,
             )
-        except NexusError as exc:
+        except JarvisError as exc:
             self.stats.failed += 1
-            logger.error("Nexus 调用失败 session=%s: %s", session_id, exc)
+            logger.error("Jarvis 调用失败 session=%s: %s", session_id, exc)
             return None
         except asyncio.CancelledError:
             raise
         except Exception:  # 兜底：未知异常不能带崩连接
             self.stats.failed += 1
-            logger.exception("Nexus 调用出现未预期异常 session=%s", session_id)
+            logger.exception("Jarvis 调用出现未预期异常 session=%s", session_id)
             return None
 
     # -- 发送 -------------------------------------------------------------- #
@@ -459,7 +459,7 @@ class Dispatcher:
     ) -> None:
         reply = (reply or "").strip()
         if not reply:
-            logger.warning("Nexus 返回空回复，跳过发送 session=%s", sid)
+            logger.warning("Jarvis 返回空回复，跳过发送 session=%s", sid)
             return
 
         chunks = split_reply(reply, self._behavior.max_reply_chars)

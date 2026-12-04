@@ -1,13 +1,13 @@
 """OneBot v11 事件与消息段解析测试。
 
-全部离线：不连 WS、不连 Nexus，只喂 dict。
+全部离线：不连 WS、不连 Jarvis，只喂 dict。
 """
 
 from __future__ import annotations
 
 import pytest
 
-from nexus_qq_adapter.onebot import (
+from JARVIS_qq_adapter.onebot import (
     describe_event,
     format_group_line,
     is_group_message,

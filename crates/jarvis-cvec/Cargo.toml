@@ -1,0 +1,18 @@
+[package]
+name = "jarvis-cvec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "向量检索核心：纯 Rust 实现（默认）+ 可选 C 加速（feature = c-native）"
+
+[features]
+# 默认不启用 C：本机无 gcc/clang，项目必须能直接编译。
+default = []
+# 真正的 C 加速。需要 cc 工具链，默认关闭。
+c-native = ["dep:cc"]
+
+[build-dependencies]
+# 只有 c-native 打开时才会被解析编译；关闭时 cc 完全不参与构建。
+cc = { version = "1", optional = true }
+
+[dependencies]

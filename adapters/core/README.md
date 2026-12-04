@@ -1,8 +1,8 @@
-# nexus-adapter-core
+# jarvis-adapter-core
 
-Nexus 适配器框架。**接入一个新消息平台 = 写一个插件。**
+Jarvis 适配器框架。**接入一个新消息平台 = 写一个插件。**
 
-框架只管三件事：**收消息 → 问 Nexus → 发回复**。协议细节全归插件。
+框架只管三件事：**收消息 → 问 Jarvis → 发回复**。协议细节全归插件。
 
 设计文档：[`../../ADAPTER-FRAMEWORK.md`](../../ADAPTER-FRAMEWORK.md)
 
@@ -15,13 +15,13 @@ python -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
 # 只列插件
-.venv/bin/python -m nexus_adapter.main --list-plugins
+.venv/bin/python -m jarvis_adapter.main --list-plugins
 
 # 校验配置
-.venv/bin/python -m nexus_adapter.main --config config.toml --check-config
+.venv/bin/python -m jarvis_adapter.main --config config.toml --check-config
 
 # 启动
-.venv/bin/python -m nexus_adapter.main --config config.toml
+.venv/bin/python -m jarvis_adapter.main --config config.toml
 ```
 
 跑测试：
@@ -38,7 +38,7 @@ python -m venv .venv
 
 ```python
 # plugins/myproto/adapter.py
-from nexus_adapter import AdapterPlugin, IncomingMessage, OutgoingMessage
+from jarvis_adapter import AdapterPlugin, IncomingMessage, OutgoingMessage
 
 
 class MyAdapter(AdapterPlugin):
@@ -106,8 +106,8 @@ token = "abc"
 
 | 来源 | 位置 | 用途 |
 |---|---|---|
-| `builtin` | `nexus_adapter/builtin/<name>/plugin.toml` | 随框架发布 |
-| `entry_point` | `[project.entry-points."nexus.adapters"]` | `pip install` 的独立包 |
+| `builtin` | `jarvis_adapter/builtin/<name>/plugin.toml` | 随框架发布 |
+| `entry_point` | `[project.entry-points."Jarvis.adapters"]` | `pip install` 的独立包 |
 | `directory` | `core.plugin_dirs` 下的子目录 | 本地开发 / 私有插件 |
 
 优先级：**builtin > entry_point > directory**。同名只保留第一个。
@@ -126,10 +126,10 @@ entry_point 是「正式安装的」，优先级高于「本地放了个目录�
 [core.behavior]
 group_respond_all = false    # 群聊不看 @ 就回（默认关，开了等于刷屏）
 max_reply_chars = 1500       # 单段回复上限，按字符不按字节
-max_concurrency = 8          # 并发 Nexus 调用上限
+max_concurrency = 8          # 并发 Jarvis 调用上限
 voice_reply = "never"        # 语音回复策略，见下节
 
-[core.nexus]
+[core.Jarvis]
 base_url = "http://127.0.0.1:8787"
 timeout_seconds = 180        # 读超时（长任务要 3 分钟）
 connect_timeout_seconds = 5  # 连接超时
@@ -141,7 +141,7 @@ max_audio_bytes = 26214400   # 单条语音上限（25 MiB）
 stt_timeout_seconds = 60     # 单次转写超时
 stt_language = ""            # 空 = 上游自动识别
 tts_timeout_seconds = 90     # 单次合成超时
-tts_voice = ""               # 空 = Nexus / 上游默认音色
+tts_voice = ""               # 空 = Jarvis / 上游默认音色
 
 [core.logging]
 level = "INFO"
@@ -158,9 +158,9 @@ access_token = "xxx"
 环境变量（双下划线走层级，单下划线留在字段名里）：
 
 ```bash
-export NEXUS_ADAPTER__CORE__NEXUS__BASE_URL=http://10.0.0.5:8787
-export NEXUS_ADAPTER__CORE__BEHAVIOR__GROUP_RESPOND_ALL=1
-export NEXUS_ADAPTER__ADAPTERS__QQ__ACCESS_TOKEN=xxx
+export jarvis_adapter__CORE__JARVIS__BASE_URL=http://10.0.0.5:8787
+export jarvis_adapter__CORE__BEHAVIOR__GROUP_RESPOND_ALL=1
+export jarvis_adapter__ADAPTERS__QQ__ACCESS_TOKEN=xxx
 ```
 
 **配置文件不存在**不算错误：全默认 + 一条 WARNING，方便直接试跑。
@@ -304,7 +304,7 @@ class MyAdapter(AdapterPlugin):
 ## 目录
 
 ```
-nexus_adapter/
+jarvis_adapter/
 ├── __init__.py     公开 API
 ├── message.py      IncomingMessage / OutgoingMessage / MediaAttachment
 ├── plugin.py       AdapterPlugin 基类（含 supports_voice / send_voice）
@@ -312,7 +312,7 @@ nexus_adapter/
 ├── router.py       要不要回 + 分段 + voice_reply 策略
 ├── session.py      session_id + 喂给大脑的文本
 ├── media.py        MediaProcessor（语音转文字）
-├── brain.py        Nexus HTTP 客户端（chat / transcribe / synthesize）
+├── brain.py        Jarvis HTTP 客户端（chat / transcribe / synthesize）
 ├── pipeline.py     消息处理管线（转写→判断→调用→分段→发送/合成语音）
 ├── manager.py      插件发现/加载/生命周期
 ├── config.py       配置加载与校验

@@ -1,6 +1,6 @@
 # 运行期依赖
 aiocqhttp>=1.2.0        # OneBot v11 反向 WS 的成熟实现（Quart + hypercorn）
-aiohttp>=3.9            # Nexus HTTP 客户端（连接/读超时可分离）
+aiohttp>=3.9            # Jarvis HTTP 客户端（连接/读超时可分离）
 tomli>=2.0; python_version < "3.11"   # 3.11+ 用标准库 tomllib
 
 # 测试

@@ -41,12 +41,12 @@ env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
 
 `scripts/verify-linux.sh` 已内置这段清理。
 
-### `nexus-brain` 用串行跑
+### `jarvis-brain` 用串行跑
 
-`nexus-brain` 的 mock LLM 用真实 TCP 服务器。并行跑时高并发下会偶发丢请求：
+`jarvis-brain` 的 mock LLM 用真实 TCP 服务器。并行跑时高并发下会偶发丢请求：
 
 ```bash
-cargo test -p nexus-brain -- --test-threads=1
+cargo test -p jarvis-brain -- --test-threads=1
 ```
 
 ## 分层约定
@@ -58,7 +58,7 @@ cargo test -p nexus-brain -- --test-threads=1
 | 内核 | `crates/*/src/kernel/` | 只依赖 `plugin/` 的 trait | ❌ 不认识任何具体实现 |
 | 抽象 | `crates/*/src/plugin/` | 不依赖 `builtin/`、不依赖 `kernel/` | ❌ 只定义契约 |
 | 适配 | `crates/*/src/builtin/` | 依赖 `plugin/` 和现有实现 | ✅ |
-| 现有实现 | `crates/nexus-brain/src/{llm,memory,persona,team}/` 等 | 不依赖 `plugin/` | ✅ |
+| 现有实现 | `crates/jarvis-brain/src/{llm,memory,persona,team}/` 等 | 不依赖 `plugin/` | ✅ |
 
 **依赖方向必须单向**：`kernel → plugin ← builtin → 现有实现`。
 
