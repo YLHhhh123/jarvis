@@ -19,6 +19,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub mod audio_b64;
 pub mod stage;
 pub mod transport;
 
@@ -67,6 +68,25 @@ pub enum Frame {
     /// 完成：执行部 → 决策部
     Done(DoneReport),
 
+    /// 一轮对话请求：调用方（适配器 / CLI）→ 决策部
+    ///
+    /// # 为什么与 `Task` 分开
+    ///
+    /// `Task` 的语义是「执行部去跑一个任务」：它有 `annotation`（决策部写的
+    /// 批注）、`constraints`（硬约束）、`deadline_seconds`，收帧的一方是
+    /// **执行部**。而「用户说了一句话」不是任务 —— 大脑可能直接回答、
+    /// 可能调工具、也可能转发成任务，这三种情况在收帧前根本不知道。
+    ///
+    /// 复用 `Task` 会带来两个具体后果：
+    /// 1. 执行部读到 `Task` 就会去沙箱里跑命令，而用户只是打了句「你好」；
+    /// 2. `annotation` 是「决策部给执行部的批注」，对话帧里没有这个角色 ——
+    ///    只能塞空串或伪造内容，两种都是在污染字段语义。
+    ///
+    /// 所以新增这一对帧，让「对话」和「派活」在类型上就分开。
+    Chat(ChatRequest),
+    /// 一轮对话的回复：决策部 → 调用方
+    ChatDone(ChatReply),
+
     /// 协议错误：双向
     Error(ProtoError),
 }
@@ -78,6 +98,13 @@ pub enum Direction {
     ToExec,
     /// 执行部 → 决策部
     ToBrain,
+    /// 调用方（适配器 / CLI）→ 决策部
+    ///
+    /// 与 [`Direction::ToExec`] 的区别：这条帧**不进执行部**。
+    /// `Chat` 就是这一档 —— 它描述的是「用户说了句话」，不是「去跑个任务」。
+    ToCallerBrain,
+    /// 决策部 → 调用方（适配器 / CLI）
+    BrainToCaller,
     /// 双向
     Both,
 }
@@ -98,11 +125,18 @@ impl Frame {
             | Frame::Cancelled(_)
             | Frame::Done(_) => Direction::ToBrain,
 
+            // 对话帧：调用方 ↔ 决策部。**不经过执行部**。
+            Frame::Chat(_) => Direction::ToCallerBrain,
+            Frame::ChatDone(_) => Direction::BrainToCaller,
+
             Frame::Log(_) | Frame::Error(_) => Direction::Both,
         }
     }
 
-    /// 关联的任务 id（握手帧没有）。
+    /// 关联的任务 id（握手帧与对话帧没有）。
+    ///
+    /// 对话帧用的是 `request_id`：它不是任务 id。硬把它当 `task_id` 会让
+    /// 「按 task_id 分发帧」的分发器把对话回复塞进某个任务的广播通道。
     pub fn task_id(&self) -> Option<&str> {
         match self {
             Frame::Task(t) => Some(&t.task_id),
@@ -114,6 +148,20 @@ impl Frame {
             Frame::Cancel(c) => Some(&c.task_id),
             Frame::Cancelled(c) => Some(&c.task_id),
             Frame::Done(d) => Some(&d.task_id),
+            _ => None,
+        }
+    }
+
+    /// 关联的对话请求 id（只有对话帧有）。
+    ///
+    /// 与 [`Frame::task_id`] 分开而不是合并成一个 `correlation_id`：
+    /// 两者的**分发目标不同** —— task_id 进执行部的广播通道，
+    /// request_id 进调用方的等待表。合并成一个字段就等于允许
+    /// 「对话回复被当成任务事件」，而那正是这次要避免的语义混淆。
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Frame::Chat(c) => Some(&c.request_id),
+            Frame::ChatDone(r) => Some(&r.request_id),
             _ => None,
         }
     }
@@ -308,6 +356,140 @@ pub struct ProtoError {
 }
 
 // ---------------------------------------------------------------------------
+// 对话（调用方 ↔ 决策部）
+// ---------------------------------------------------------------------------
+
+/// 一轮对话请求。与 [`TaskRequest`] 的区别：
+/// `Task` 是「执行部去跑一个任务」，`Chat` 是「大脑回答一句话」。
+/// 两者混用会让执行部收到不该它处理的帧（详见 [`Frame::Chat`] 的注释）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatRequest {
+    /// 本轮请求 id。调用方生成，用来把 `ChatDone` 认回来。
+    ///
+    /// 与 `task_id` 是两套编号：一个会话里可以有无数个 request_id，
+    /// 而只有真的派了活才会出现 task_id。
+    pub request_id: String,
+    /// 会话标识（适配器侧稳定 id，如 `qq:123456`）。同一个 id 共享历史。
+    #[serde(default)]
+    pub session_id: String,
+    /// 用户原话。纯语音输入时可以为空（此时 `audio` 必非空）。
+    #[serde(default)]
+    pub text: String,
+    /// base64 编码的音频（可选）。
+    ///
+    /// # 为什么线上是 base64 字符串而不是 JSON 数字数组
+    ///
+    /// `Vec<u8>` 直接序列化会变成 `[82,73,70,70,...]` —— 一段 3 秒的
+    /// 44.1kHz 单声道 WAV 就是 26 万个 token，帧会膨胀到几 MB 且完全
+    /// 不可读（`tail` 一眼调试就没戏了）。base64 把这个体积压到 4/3，
+    /// 且能原样塞进一行 JSON。
+    ///
+    /// 所以字段在 Rust 侧仍是 `Vec<u8>`（收帧方直接拿去造 `AudioInput`），
+    /// 编解码交给 `audio_b64` 模块。
+    #[serde(default, with = "audio_b64", skip_serializing_if = "Option::is_none")]
+    pub audio: Option<Vec<u8>>,
+    /// 发送方用户 id（只用于日志与将来的权限分级）。
+    #[serde(default)]
+    pub user_id: String,
+    /// 平台标识（`qq` / `telegram` / `cli` ...）。
+    #[serde(default)]
+    pub platform: String,
+}
+
+impl ChatRequest {
+    /// 构造一个纯文本请求。
+    pub fn new(
+        session_id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            session_id: session_id.into(),
+            text: text.into(),
+            audio: None,
+            user_id: String::new(),
+            platform: String::new(),
+        }
+    }
+
+    /// 有没有音频附件。
+    ///
+    /// 空 `Vec` 视为「没有」：适配器把 `b""` 传进来与不传是同一个意思，
+    /// 不在这里归一化的话大脑会去调一次必然失败的转写。
+    pub fn has_audio(&self) -> bool {
+        self.audio.as_ref().is_some_and(|a| !a.is_empty())
+    }
+
+    /// 音频字节（没有则为空切片）。
+    pub fn audio_bytes(&self) -> &[u8] {
+        self.audio.as_deref().unwrap_or(&[])
+    }
+}
+
+/// 一轮对话的回复。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatReply {
+    pub request_id: String,
+    #[serde(default)]
+    pub text: String,
+    /// 这一轮有没有真的动执行部。
+    ///
+    /// 与 `DoneReport::ok` 不是一回事：直接回答也是成功的（`ok` 语义），
+    /// 但 `executed = false`。适配器靠它决定要不要显示「已执行」标签。
+    #[serde(default)]
+    pub executed: bool,
+    /// 执行了的话，这次用的任务 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// 这次用了哪个工具 / 阶段摘要的 trace（可选，人读）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<String>,
+    /// 失败原因。`Some` 表示这一轮没成功，`text` 可能为空。
+    ///
+    /// 用字段而不是单独一帧 `Error`：一轮对话的失败是**这一轮**的属性，
+    /// 而 `Error` 帧是连接级/协议级的。混用会让调用方分不清
+    /// 「这句话没说成」与「这条连接坏了」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// 本轮耗时（毫秒）。
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+impl ChatReply {
+    /// 成功回复。
+    pub fn ok(request_id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            text: text.into(),
+            executed: false,
+            task_id: None,
+            trace: None,
+            error: None,
+            elapsed_ms: 0,
+        }
+    }
+
+    /// 失败回复。`text` 留空 —— 失败时不该伪造一句「回答」。
+    pub fn failed(request_id: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            text: String::new(),
+            executed: false,
+            task_id: None,
+            trace: None,
+            error: Some(error.into()),
+            elapsed_ms: 0,
+        }
+    }
+
+    /// 这一轮是否成功。
+    pub fn is_ok(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 编解码
 // ---------------------------------------------------------------------------
 
@@ -328,6 +510,9 @@ impl fmt::Display for Direction {
         match self {
             Direction::ToExec => write!(f, "执行部"),
             Direction::ToBrain => write!(f, "决策部"),
+            // 这两档都落在「调用方 ↔ 决策部」这条边上，只是箭头方向不同。
+            Direction::ToCallerBrain => write!(f, "决策部（来自调用方）"),
+            Direction::BrainToCaller => write!(f, "调用方"),
             Direction::Both => write!(f, "双向"),
         }
     }
@@ -445,5 +630,156 @@ mod tests {
         let f = Frame::Task(TaskRequest::new("a", "b"));
         let line = encode(&f).unwrap();
         assert!(line.contains("\"type\":\"task\""), "实际: {}", line);
+    }
+
+    // -----------------------------------------------------------------------
+    // 对话帧
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn roundtrip_chat() {
+        let req = ChatRequest::new("qq:123", "你好");
+        let frame = Frame::Chat(req.clone());
+        let line = encode(&frame).unwrap();
+        assert!(line.ends_with('\n'));
+        assert!(line.contains("\"type\":\"chat\""), "实际: {line}");
+
+        match decode(&line).unwrap() {
+            Frame::Chat(back) => {
+                assert_eq!(back.request_id, req.request_id);
+                assert_eq!(back.session_id, "qq:123");
+                assert_eq!(back.text, "你好");
+                assert!(!back.has_audio());
+            }
+            other => panic!("解出来是 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roundtrip_chat_done() {
+        let mut reply = ChatReply::ok("r-1", "好的");
+        reply.executed = true;
+        reply.task_id = Some("t-1".into());
+        reply.trace = Some("run: ok".into());
+        reply.elapsed_ms = 4321;
+
+        let line = encode(&Frame::ChatDone(reply.clone())).unwrap();
+        assert!(line.contains("\"type\":\"chat_done\""), "实际: {line}");
+
+        match decode(&line).unwrap() {
+            Frame::ChatDone(back) => {
+                assert_eq!(back.request_id, "r-1");
+                assert_eq!(back.text, "好的");
+                assert!(back.executed);
+                assert_eq!(back.task_id.as_deref(), Some("t-1"));
+                assert_eq!(back.trace.as_deref(), Some("run: ok"));
+                assert_eq!(back.elapsed_ms, 4321);
+                assert!(back.error.is_none());
+                assert!(back.is_ok());
+            }
+            other => panic!("解出来是 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_done_failure_carries_error() {
+        let reply = ChatReply::failed("r-2", "LLM 超时");
+        assert!(!reply.is_ok());
+        let line = encode(&Frame::ChatDone(reply)).unwrap();
+        match decode(&line).unwrap() {
+            Frame::ChatDone(back) => {
+                assert_eq!(back.error.as_deref(), Some("LLM 超时"));
+                assert_eq!(back.text, "");
+            }
+            other => panic!("解出来是 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_audio_uses_base64_not_number_array() {
+        // 契约：音频走 base64 字符串。数字数组会让一帧膨胀到几 MB。
+        let mut req = ChatRequest::new("s", "");
+        req.audio = Some(b"RIFF".to_vec());
+        let line = encode(&Frame::Chat(req)).unwrap();
+
+        assert!(line.contains("\"audio\":\"UklGRg==\""), "实际: {line}");
+        assert!(
+            !line.contains("[82,73,70,70]"),
+            "不能退化成数字数组: {line}"
+        );
+        // 与 Python 的 base64.b64encode(b"RIFF") 逐字一致。
+        use base64::Engine as _;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.encode(b"RIFF"),
+            "UklGRg=="
+        );
+    }
+
+    #[test]
+    fn chat_audio_absent_is_omitted() {
+        // 没有音频时整键不出现 —— 与 `DoneReport::artifacts` 同一条约定：
+        // 向后兼容靠「键不存在」，不是「键存在但为 null」。
+        let line = encode(&Frame::Chat(ChatRequest::new("s", "hi"))).unwrap();
+        assert!(!line.contains("audio"), "空音频不该占位: {line}");
+    }
+
+    #[test]
+    fn chat_request_id_is_not_task_id() {
+        // 两条编号必须分开：混用会让对话回复被塞进任务广播通道。
+        let req = ChatRequest::new("s", "hi");
+        let rid = req.request_id.clone();
+        let chat = Frame::Chat(req);
+        assert_eq!(chat.request_id(), Some(rid.as_str()));
+        assert_eq!(chat.task_id(), None);
+
+        let done = Frame::ChatDone(ChatReply::ok("x", "y"));
+        assert_eq!(done.request_id(), Some("x"));
+        assert_eq!(done.task_id(), None);
+        // 反过来：任务帧没有 request_id。
+        let task = Frame::Task(TaskRequest::new("a", "b"));
+        assert_eq!(task.request_id(), None);
+        assert!(task.task_id().is_some());
+    }
+
+    #[test]
+    fn chat_directions_are_separate_from_exec() {
+        // 关键断言：对话帧**不往执行部走**。这正是新增帧类型的理由。
+        assert_eq!(
+            Frame::Chat(ChatRequest::new("s", "t")).direction(),
+            Direction::ToCallerBrain
+        );
+        assert_eq!(
+            Frame::ChatDone(ChatReply::ok("r", "x")).direction(),
+            Direction::BrainToCaller
+        );
+        // 与 Task / Done 的区别必须显式成立。
+        assert_ne!(
+            Frame::Chat(ChatRequest::new("s", "t")).direction(),
+            Direction::ToExec
+        );
+    }
+
+    #[test]
+    fn chat_defaults_are_lenient() {
+        // 只有必填字段的最小帧必须能解 —— 适配器不该被迫填满所有键。
+        let line = r#"{"type":"chat","request_id":"r1"}"#;
+        match decode(line).unwrap() {
+            Frame::Chat(c) => {
+                assert_eq!(c.request_id, "r1");
+                assert_eq!(c.session_id, "");
+                assert_eq!(c.text, "");
+                assert!(c.audio.is_none());
+                assert!(!c.has_audio());
+            }
+            other => panic!("解出来是 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn protocol_version_stays_one() {
+        // 新增帧类型是向后兼容的：旧端收到不认识的 type 会报错拒绝那一帧，
+        // 但它本来也不会发/收这种帧。所以不需要升版本 —— 升版本会让所有
+        // 现存部署（含 Python 适配器）在握手时被拒，代价与收益不成比例。
+        assert_eq!(PROTOCOL_VERSION, 1);
     }
 }

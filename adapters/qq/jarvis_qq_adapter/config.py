@@ -149,7 +149,7 @@ class AppConfig:
     """整份配置。"""
 
     server: ServerConfig = ServerConfig()
-    Jarvis: JarvisConfig = JarvisConfig()
+    jarvis: JarvisConfig = JarvisConfig()
     behavior: BehaviorConfig = BehaviorConfig()
     logging: LoggingConfig = LoggingConfig()
 
@@ -158,7 +158,7 @@ class AppConfig:
         return (
             f"bind={self.server.bind}:{self.server.port}{self.server.path} "
             f"token={'set' if self.server.access_token else 'none'} "
-            f"Jarvis={self.Jarvis.base_url} "
+            f"jarvis={self.jarvis.base_url} "
             f"group_prefix={self.behavior.group_prefix!r} "
             f"respond_all={self.behavior.group_respond_all} "
             f"concurrency={self.behavior.max_concurrency}"
@@ -225,10 +225,10 @@ _ENV_MAP: dict[str, tuple[str, str]] = {
     "ADAPTER_PORT": ("server", "port"),
     "ADAPTER_PATH": ("server", "path"),
     "ADAPTER_ACCESS_TOKEN": ("server", "access_token"),
-    "JARVIS_BASE_URL": ("Jarvis", "base_url"),
-    "JARVIS_TIMEOUT_SECONDS": ("Jarvis", "timeout_seconds"),
-    "JARVIS_CONNECT_TIMEOUT_SECONDS": ("Jarvis", "connect_timeout_seconds"),
-    "JARVIS_MAX_RETRIES": ("Jarvis", "max_retries"),
+    "JARVIS_BASE_URL": ("jarvis", "base_url"),
+    "JARVIS_TIMEOUT_SECONDS": ("jarvis", "timeout_seconds"),
+    "JARVIS_CONNECT_TIMEOUT_SECONDS": ("jarvis", "connect_timeout_seconds"),
+    "JARVIS_MAX_RETRIES": ("jarvis", "max_retries"),
     "GROUP_PREFIX": ("behavior", "group_prefix"),
     "GROUP_RESPOND_ALL": ("behavior", "group_respond_all"),
     "MAX_REPLY_CHARS": ("behavior", "max_reply_chars"),
@@ -260,14 +260,14 @@ def load_config(
         # 文件不存在：静默走默认值，由 describe() 在日志里体现最终生效值
 
     server_raw = dict(_section(raw, "server"))
-    JARVIS_raw = dict(_section(raw, "Jarvis"))
+    jarvis_raw = dict(_section(raw, "jarvis"))
     behavior_raw = dict(_section(raw, "behavior"))
     logging_raw = dict(_section(raw, "logging"))
 
     # 环境变量覆盖
     buckets = {
         "server": server_raw,
-        "Jarvis": JARVIS_raw,
+        "jarvis": jarvis_raw,
         "behavior": behavior_raw,
         "logging": logging_raw,
     }
@@ -276,7 +276,7 @@ def load_config(
             buckets[section][field_name] = env[env_key]
 
     # retry_backoff 支持 TOML 数组
-    backoff_raw = JARVIS_raw.pop("retry_backoff", None)
+    backoff_raw = jarvis_raw.pop("retry_backoff", None)
     if backoff_raw is None:
         backoff = DEFAULT_RETRY_BACKOFF
     else:
@@ -293,15 +293,15 @@ def load_config(
         ),
     )
     Jarvis = JarvisConfig(
-        base_url=_as_str(JARVIS_raw.get("base_url"), DEFAULT_JARVIS_BASE_URL),
+        base_url=_as_str(jarvis_raw.get("base_url"), DEFAULT_JARVIS_BASE_URL),
         timeout_seconds=_as_float(
-            JARVIS_raw.get("timeout_seconds"), DEFAULT_TIMEOUT_SECONDS
+            jarvis_raw.get("timeout_seconds"), DEFAULT_TIMEOUT_SECONDS
         ),
         connect_timeout_seconds=_as_float(
-            JARVIS_raw.get("connect_timeout_seconds"),
+            jarvis_raw.get("connect_timeout_seconds"),
             DEFAULT_CONNECT_TIMEOUT_SECONDS,
         ),
-        max_retries=_as_int(JARVIS_raw.get("max_retries"), DEFAULT_MAX_RETRIES),
+        max_retries=_as_int(jarvis_raw.get("max_retries"), DEFAULT_MAX_RETRIES),
         retry_backoff=backoff,
     )
     behavior = BehaviorConfig(
@@ -331,5 +331,5 @@ def load_config(
     )
 
     return AppConfig(
-        server=server, Jarvis=Jarvis, behavior=behavior, logging=logging_cfg
+        server=server, jarvis=Jarvis, behavior=behavior, logging=logging_cfg
     )

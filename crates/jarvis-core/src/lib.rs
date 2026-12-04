@@ -19,7 +19,7 @@
 //! ## 模块
 //!
 //! - [`model`] — 纯数据结构，跨进程可序列化，无 I/O。
-//! - [`store`] — SQLite 实现，含不可变保护。
+//! - [`store`] — 可替换后端（trait）+ SQLite / 内存两个实现，含不可变保护。
 //! - [`vector`] — 向量索引 / 持久化 / 嵌入客户端（语义检索的地基）。
 //! - [`error`] — 统一错误类型。
 //! - [`config`] — 配置结构与校验。
@@ -57,9 +57,35 @@
 //! 3. 核心人格：无覆盖路径、无 UPDATE、无 DELETE、读取强制校验哈希。
 //! 4. 演化层：单条 ≤ 0.2、总量 ≤ 0.8、条数 ≤ 12、单条 ≥ 0.05。
 //! 5. `compose` 输出必须以核心原文逐字开头。
+//! 6. 任何 `MemoryBackend` / `PersonaBackend` 实现必须给出**相同**的
+//!    检索顺序、`created_at` 只读语义与衰减结果（`store::contract` 守着）。
 //!
-//! 这五条都有对应的 `#[cfg(test)]` 用例守着，改动请先跑
+//! 这些都有对应的 `#[cfg(test)]` 用例守着，改动请先跑
 //! `cargo test -p jarvis-core`。
+//!
+//! ## 换存储后端
+//!
+//! ```no_run
+//! use jarvis_core::store::{MemoryBackend, StoreConfig, StoreRegistry};
+//! use jarvis_core::model::{Memory, MemoryKind};
+//! use std::sync::Arc;
+//!
+//! # fn main() -> jarvis_core::error::Result<()> {
+//! let reg = StoreRegistry::with_builtins();
+//!
+//! // 缺省（等价于老代码 MemoryStore::open）
+//! let sqlite: Arc<dyn MemoryBackend> =
+//!     reg.build_memory("sqlite", &StoreConfig::sqlite("jarvis-data/memory.db"))?;
+//!
+//! // 测试/临时会话：纯内存，不碰磁盘
+//! let scratch: Arc<dyn MemoryBackend> =
+//!     reg.build_memory("memory", &StoreConfig::in_memory())?;
+//!
+//! sqlite.add(&Memory::new("用户用 X570", MemoryKind::Fact))?;
+//! # let _ = scratch;
+//! # Ok(())
+//! # }
+//! ```
 
 // 禁止 unsafe：本 crate 的收益不值得任何未定义行为的风险。
 // 如果将来向量运算需要 SIMD，那是 jarvis-cvec 的职责，不是这里。
@@ -76,7 +102,11 @@ pub mod vector;
 pub use config::Config;
 pub use error::{CoreError, Result};
 pub use model::{Memory, MemoryKind};
-pub use store::{MemoryStore, PersonaStore};
+pub use store::{
+    BackendCapabilities, InMemoryBackend, InMemoryPersonaBackend, MemoryBackend, MemoryStore,
+    PersonaBackend, PersonaStore, SearchQuery, SqliteMemoryBackend, SqlitePersonaBackend,
+    StoreConfig, StoreRegistry,
+};
 pub use vector::{EmbedConfig, Embedder, MemoryIndex, VectorIndex};
 
 /// crate 版本，供启动日志与握手自报使用。

@@ -31,6 +31,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::error::{CoreError, Result};
 use crate::model::persona::{compose as compose_model, per_trait_cap, rebalance};
 use crate::model::{CorePersona, EvolvedTrait, MAX_TRAITS};
+use crate::store::backend::{BackendCapabilities, PersonaBackend};
 use crate::store::{init_connection, sqlite_target};
 
 /// 表 + 触发器 + 索引。
@@ -109,12 +110,14 @@ END;
 const TRAIT_COLUMNS: &str =
     "key, value, evidence, confidence, created_at, violates_core, guard_reason";
 
-/// 人格存储句柄。
-pub struct PersonaStore {
+/// SQLite 人格后端。
+///
+/// 每个方法逐字沿用抽取 trait 之前的实现：SQL、事务边界、错误映射不动。
+pub struct SqlitePersonaBackend {
     conn: Mutex<Connection>,
 }
 
-impl PersonaStore {
+impl SqlitePersonaBackend {
     /// 打开（必要时创建）人格库并建表/建触发器。
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let target = sqlite_target(path.as_ref());
@@ -157,7 +160,7 @@ impl PersonaStore {
         self.import_core_with_source(id, content, "user:explicit")
     }
 
-    /// 同 [`PersonaStore::import_core`]，可指定来源标记。
+    /// 同 [`SqlitePersonaBackend::import_core`]，可指定来源标记。
     pub fn import_core_with_source(
         &self,
         id: &str,
@@ -208,7 +211,7 @@ impl PersonaStore {
     ///
     /// 返回的对象**可能**是已被篡改的（`verify()` 为 false）：
     /// 这里刻意不把它变成 `Err`，因为调用方有时需要「拿到脏数据去做取证/展示」。
-    /// 需要硬保证的路径请用 [`PersonaStore::load_verified_core`]。
+    /// 需要硬保证的路径请用 [`SqlitePersonaBackend::load_verified_core`]。
     pub fn get_core(&self, id: &str) -> Result<Option<CorePersona>> {
         let guard = self.lock()?;
         let row = guard
@@ -551,6 +554,98 @@ impl PersonaStore {
     }
 }
 
+/// 向后兼容别名。新代码用 `SqlitePersonaBackend` 或 `Arc<dyn PersonaBackend>`。
+///
+/// 与 `MemoryStore` 同样的理由：`jarvis` 的 `persona_cmd`、`main` 里
+/// 几十处 `PersonaStore::open(..)` 不必改一行，类型层面它就是 SQLite 实现本身。
+pub type PersonaStore = SqlitePersonaBackend;
+
+/// [`PersonaBackend`] 的 SQLite 实现。
+///
+/// 全部方法都是**薄委托**，指向上面那组固有方法：
+/// 抽取 trait 时一行逻辑都没改，连调用的 SQL、事务边界、错误映射都原样。
+/// `capabilities` 是本层唯一的新增判断（见方法上的注释）。
+impl PersonaBackend for SqlitePersonaBackend {
+    fn import_core(&self, id: &str, content: &str) -> Result<CorePersona> {
+        SqlitePersonaBackend::import_core(self, id, content)
+    }
+
+    fn import_core_with_source(
+        &self,
+        id: &str,
+        content: &str,
+        source: &str,
+    ) -> Result<CorePersona> {
+        SqlitePersonaBackend::import_core_with_source(self, id, content, source)
+    }
+
+    fn get_core(&self, id: &str) -> Result<Option<CorePersona>> {
+        SqlitePersonaBackend::get_core(self, id)
+    }
+
+    fn load_verified_core(&self, id: &str) -> Result<CorePersona> {
+        SqlitePersonaBackend::load_verified_core(self, id)
+    }
+
+    fn verify_integrity(&self, id: &str) -> Result<bool> {
+        SqlitePersonaBackend::verify_integrity(self, id)
+    }
+
+    fn has_core(&self, id: &str) -> Result<bool> {
+        SqlitePersonaBackend::has_core(self, id)
+    }
+
+    fn list_core_ids(&self) -> Result<Vec<String>> {
+        SqlitePersonaBackend::list_core_ids(self)
+    }
+
+    fn add_trait(
+        &self,
+        persona_id: &str,
+        key: &str,
+        value: &str,
+        evidence: Vec<String>,
+        confidence: f32,
+    ) -> Result<EvolvedTrait> {
+        SqlitePersonaBackend::add_trait(self, persona_id, key, value, evidence, confidence)
+    }
+
+    fn get_trait(&self, persona_id: &str, key: &str) -> Result<Option<EvolvedTrait>> {
+        SqlitePersonaBackend::get_trait(self, persona_id, key)
+    }
+
+    fn get_traits(&self, persona_id: &str) -> Result<Vec<EvolvedTrait>> {
+        SqlitePersonaBackend::get_traits(self, persona_id)
+    }
+
+    fn trait_count(&self, persona_id: &str) -> Result<usize> {
+        SqlitePersonaBackend::trait_count(self, persona_id)
+    }
+
+    fn remove_trait(&self, persona_id: &str, key: &str) -> Result<bool> {
+        SqlitePersonaBackend::remove_trait(self, persona_id, key)
+    }
+
+    fn clear_traits(&self, persona_id: &str) -> Result<usize> {
+        SqlitePersonaBackend::clear_traits(self, persona_id)
+    }
+
+    fn compose(&self, persona_id: &str) -> Result<String> {
+        SqlitePersonaBackend::compose(self, persona_id)
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            // 核心人格的不可变由**触发器**保证，那才是真正的写保护。
+            full_text_search: false,
+            // add_trait / remove_trait 都是「读-算-写」一个事务，
+            // 否则并发 add 会各自按旧条数算预算，把总量顶穿。
+            transactions: true,
+            // 单写者。
+            concurrent_writes: false,
+        }
+    }
+}
 /// 行 → 演化特质。
 ///
 /// 返回 `Result<Result<_>>` 的理由同记忆存储：外层 SQL 失败 vs 内层数据脏。

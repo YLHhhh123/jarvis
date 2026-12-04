@@ -14,8 +14,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from JARVIS_qq_adapter.config import JarvisConfig
-from JARVIS_qq_adapter.JARVIS_client import (
+from jarvis_qq_adapter.config import JarvisConfig
+from jarvis_qq_adapter.jarvis_client import (
     ChatResult,
     HealthResult,
     JarvisClient,

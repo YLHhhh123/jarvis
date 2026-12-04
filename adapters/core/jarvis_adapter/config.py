@@ -57,6 +57,7 @@ except ModuleNotFoundError:  # pragma: no cover - 仅 3.10 及以下
 
 import logging
 
+from .policies import DEFAULT_POLICY_CHAIN, normalize_policy_names
 from .router import DEFAULT_VOICE_REPLY, VOICE_REPLY_MODES, BehaviorConfig, GroupRule
 
 logger = logging.getLogger(__name__)
@@ -330,6 +331,7 @@ class AppConfig:
             f"deny_from={len(b.deny_from)} "
             f"loop_threshold={b.loop_guard_threshold} "
             f"group_rules={len(b.group_rules)} "
+            f"reply_policies={list(b.reply_policies)} "
             f"plugin_dirs={list(self.core.plugin_dirs)} "
             f"adapters={sorted(self.adapters)}"
         )
@@ -596,8 +598,27 @@ _BEHAVIOR_KEYS = frozenset(
         "group_rules",
         "default_group_enabled",
         "default_group_require_mention",
+        "reply_policies",
     }
 )
+
+
+def _as_policy_names(value: Any) -> tuple[str, ...]:
+    """解析 ``reply_policies``。
+
+    未写 = 缺省链（保持旧行为）。写了就按用户给的顺序跑，
+    校验交给 :func:`~jarvis_adapter.policies.normalize_policy_names`：
+    归一化（小写、去中划线）与「未知名字报错并列出可选项」都在那里。
+
+    报错文案里带上 ``core.behavior.reply_policies`` 全路径：
+    这条错误是用户唯一能看到的「该写什么」，路径能让他在几十行配置里定位。
+    """
+    if value is None:
+        return DEFAULT_POLICY_CHAIN
+    try:
+        return normalize_policy_names(value, field_name="core.behavior.reply_policies")
+    except ValueError as exc:
+        raise ValueError(f"{exc}（写在 [core.behavior] reply_policies）") from exc
 
 
 def _build_behavior(raw: Mapping[str, Any]) -> BehaviorConfig:
@@ -627,6 +648,7 @@ def _build_behavior(raw: Mapping[str, Any]) -> BehaviorConfig:
         loop_guard_threshold=_as_int(raw.get("loop_guard_threshold"), 3),
         group_rules=_as_group_rules(raw.get("group_rules")),
         default_group_rule=default_rule,
+        reply_policies=_as_policy_names(raw.get("reply_policies")),
     )
 
 

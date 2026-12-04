@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from JARVIS_qq_adapter.onebot import (
+from jarvis_qq_adapter.onebot import (
     describe_event,
     format_group_line,
     is_group_message,

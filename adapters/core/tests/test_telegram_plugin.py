@@ -1632,6 +1632,55 @@ async def test_webhook_mode_without_public_url_warns() -> None:
         await adapter.stop()
 
 
+async def test_webhook_port_zero_means_ephemeral_not_default() -> None:
+    """``webhook_port = 0`` 必须真的走内核分配，不能被改写成默认 8891。
+
+    这是回归测试：旧实现写的是 ``int(cfg.get("webhook_port", 8891) or 8891)``。
+    ``0`` 是假值，于是配置的 0 被 ``or`` 悄悄换成 8891 —— 结果「用 port=0
+    避开端口冲突」的调用方实际上仍然去抢固定端口，而且没有任何报错提示。
+    """
+    adapter = StubAdapter()
+    adapter.attach(
+        make_ctx(
+            {
+                **BASE_CONFIG,
+                "mode": MODE_WEBHOOK,
+                "webhook_bind": "127.0.0.1",
+                "webhook_port": 0,
+                "webhook_url": "",
+            },
+            [],
+        )
+    )
+    await adapter.start()
+    try:
+        assert adapter._webhook_port > 0, "应该报出内核分配的真实端口"
+        assert adapter._webhook_port != 8891, "0 被改写成默认端口了"
+    finally:
+        await adapter.stop()
+
+
+async def test_webhook_port_unset_falls_back_to_default() -> None:
+    """真的没配 ``webhook_port`` 时才用默认 8891。
+
+    只测解析函数，**不真的 bind 8891**：那会把这条用例变成「必须独占一个
+    固定端口才能过」，正是本次要消灭的「单独跑绿、一起跑红」。
+    """
+    from jarvis_adapter.builtin.telegram.adapter import (
+        DEFAULT_WEBHOOK_PORT,
+        _resolve_webhook_port,
+    )
+
+    assert _resolve_webhook_port(None) == DEFAULT_WEBHOOK_PORT
+    assert _resolve_webhook_port("") == DEFAULT_WEBHOOK_PORT
+    # 0 必须原样保留，不能被当成「假值」换成默认端口
+    assert _resolve_webhook_port(0) == 0
+    assert _resolve_webhook_port("0") == 0
+    # 正常值照旧
+    assert _resolve_webhook_port(9100) == 9100
+    assert _resolve_webhook_port("9100") == 9100
+
+
 async def test_webhook_port_conflict_raises() -> None:
     """端口被占：start() 里确定性失败，不留下半启动状态。"""
     import socket

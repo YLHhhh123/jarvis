@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from JARVIS_qq_adapter.session import (
+from jarvis_qq_adapter.session import (
     PLATFORM_QQ,
     SessionId,
     SessionIdCache,

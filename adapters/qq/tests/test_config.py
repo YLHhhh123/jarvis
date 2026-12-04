@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from JARVIS_qq_adapter.config import (
+from jarvis_qq_adapter.config import (
     DEFAULT_MAX_CONCURRENCY,
     DEFAULT_MAX_REPLY_CHARS,
     DEFAULT_JARVIS_BASE_URL,
@@ -38,7 +38,7 @@ def write_toml(tmp_path: Path, content: str) -> Path:
 def test_defaults_when_no_file_and_no_env() -> None:
     cfg = load_config(None, env={})
     assert cfg.server.port == DEFAULT_PORT
-    assert cfg.Jarvis.base_url == DEFAULT_JARVIS_BASE_URL
+    assert cfg.jarvis.base_url == DEFAULT_JARVIS_BASE_URL
     assert cfg.behavior.max_concurrency == DEFAULT_MAX_CONCURRENCY
     assert cfg.behavior.max_reply_chars == DEFAULT_MAX_REPLY_CHARS
     assert cfg.server.access_token == ""
@@ -54,7 +54,7 @@ def test_dataclass_defaults_are_not_descriptors() -> None:
     s = ServerConfig()
     assert s.port == 6221
     assert isinstance(s.port, int)
-    assert AppConfig().Jarvis.timeout_seconds == 180.0
+    assert AppConfig().jarvis.timeout_seconds == 180.0
 
 
 # --------------------------------------------------------------------------- #
@@ -72,7 +72,7 @@ def test_full_toml(tmp_path: Path) -> None:
         path = "/ws"
         access_token = "secret-token"
 
-        [Jarvis]
+        [jarvis]
         base_url = "http://10.0.0.5:8787"
         timeout_seconds = 90
         connect_timeout_seconds = 3
@@ -97,11 +97,11 @@ def test_full_toml(tmp_path: Path) -> None:
     assert cfg.server.bind == "127.0.0.1"
     assert cfg.server.port == 7000
     assert cfg.server.access_token == "secret-token"
-    assert cfg.Jarvis.base_url == "http://10.0.0.5:8787"
-    assert cfg.Jarvis.timeout_seconds == 90.0
-    assert cfg.Jarvis.connect_timeout_seconds == 3.0
-    assert cfg.Jarvis.max_retries == 4
-    assert cfg.Jarvis.retry_backoff == (0.1, 0.2, 0.4)
+    assert cfg.jarvis.base_url == "http://10.0.0.5:8787"
+    assert cfg.jarvis.timeout_seconds == 90.0
+    assert cfg.jarvis.connect_timeout_seconds == 3.0
+    assert cfg.jarvis.max_retries == 4
+    assert cfg.jarvis.retry_backoff == (0.1, 0.2, 0.4)
     assert cfg.behavior.group_prefix == "!"
     assert cfg.behavior.group_respond_all is True
     assert cfg.behavior.max_reply_chars == 800
@@ -117,7 +117,7 @@ def test_partial_toml_uses_defaults_for_missing_keys(tmp_path: Path) -> None:
     cfg = load_config(p, env={})
     assert cfg.server.port == 7001
     assert cfg.server.bind == "0.0.0.0"  # 默认
-    assert cfg.Jarvis.max_retries == 2
+    assert cfg.jarvis.max_retries == 2
 
 
 def test_empty_toml(tmp_path: Path) -> None:
@@ -127,8 +127,8 @@ def test_empty_toml(tmp_path: Path) -> None:
 
 
 def test_trailing_slash_in_base_url_stripped(tmp_path: Path) -> None:
-    p = write_toml(tmp_path, '[Jarvis]\nbase_url = "http://x:1/"\n')
-    assert load_config(p, env={}).Jarvis.base_url == "http://x:1"
+    p = write_toml(tmp_path, '[jarvis]\nbase_url = "http://x:1/"\n')
+    assert load_config(p, env={}).jarvis.base_url == "http://x:1"
 
 
 def test_bad_toml_section_raises(tmp_path: Path) -> None:
@@ -138,7 +138,7 @@ def test_bad_toml_section_raises(tmp_path: Path) -> None:
 
 
 def test_bad_retry_backoff_type_raises(tmp_path: Path) -> None:
-    p = write_toml(tmp_path, '[Jarvis]\nretry_backoff = "nope"\n')
+    p = write_toml(tmp_path, '[jarvis]\nretry_backoff = "nope"\n')
     with pytest.raises(ValueError):
         load_config(p, env={})
 
@@ -177,9 +177,9 @@ def test_env_only_no_file() -> None:
             "LOG_LEVEL": "warning",
         },
     )
-    assert cfg.Jarvis.base_url == "http://env-host:9999"
-    assert cfg.Jarvis.timeout_seconds == 45.0
-    assert cfg.Jarvis.max_retries == 0
+    assert cfg.jarvis.base_url == "http://env-host:9999"
+    assert cfg.jarvis.timeout_seconds == 45.0
+    assert cfg.jarvis.max_retries == 0
     assert cfg.behavior.group_prefix == "#"
     assert cfg.behavior.group_respond_all is True
     assert cfg.behavior.max_reply_chars == 500

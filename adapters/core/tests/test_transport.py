@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 
-from jarvis_adapter.brain import BrainClient
+from jarvis_adapter.brain import BrainClient, ChatResult
 from jarvis_adapter.config import JarvisConfig, load_config
 from jarvis_adapter.errors import (
     BrainBadRequest,
@@ -50,11 +50,16 @@ from .conftest import MockJarvis
 #: 一个最小的 ``jarvis brain`` 替身：按 ``jarvis-proto`` 的帧形状收发。
 #:
 #: 模式（``argv[1]``）：
-#: - ``normal``：正常握手 + 接单 + Done
-#: - ``reject``：握手正常，但所有任务都回 ``accepted: false``
-#: - ``fail``：握手正常，任务回 ``ok: false`` 的 Done
+#: - ``normal``：正常握手 + 接单 + ``chat_done``
+#: - ``reject``：握手正常，但所有对话都回 ``error`` 帧（code 4001）
+#: - ``fail``：握手正常，对话回带 ``error`` 的 ``chat_done``
 #: - ``exit_after_ready``：握手后立刻退出（模拟大脑崩了）
 #: - ``silent``：什么都不回（模拟握手卡死）
+#:
+#: 注意这里发的是 ``chat`` / ``chat_done``，不是 ``task`` / ``done`` ——
+#: 协议把「对话」和「派活」分成了两对帧（理由见 ``StdioTransport`` 的类文档）。
+#: 这个替身同时也是「适配器发出去的帧形状对不对」的活断言：
+#: 它只认 ``chat``，发 ``task`` 会落到 ``else`` 分支回 4002。
 _MOCK_BRAIN = '''
 import json
 import sys
@@ -93,25 +98,21 @@ for line in sys.stdin:
         })
         if MODE == "exit_after_ready":
             sys.exit(3)
-    elif kind == "task":
-        task_id = frame.get("task_id", "")
+    elif kind == "chat":
+        request_id = frame.get("request_id", "")
         if MODE == "reject":
-            send({"type": "ack", "task_id": task_id, "accepted": False,
-                  "reason": "执行部忙", "estimated_seconds": 0})
+            send({"type": "error", "request_id": request_id,
+                  "code": 4001, "message": "会话已满"})
             continue
-        send({"type": "ack", "task_id": task_id, "accepted": True,
-              "estimated_seconds": 0, "reason": ""})
-        send({"type": "stage", "task_id": task_id, "stage": "run",
-              "label": "执行", "status": "ok", "detail": "",
-              "elapsed_ms": 1, "metrics": {}})
         if MODE == "fail":
-            send({"type": "done", "task_id": task_id, "ok": False,
-                  "summary": "", "artifacts": [], "error": "工具炸了",
-                  "elapsed_ms": 9})
+            send({"type": "chat_done", "request_id": request_id, "text": "",
+                  "executed": False, "error": "工具炸了", "elapsed_ms": 9})
         else:
-            send({"type": "done", "task_id": task_id, "ok": True,
-                  "summary": "收到: " + str(frame.get("objective", "")),
-                  "artifacts": ["a.txt"], "error": "", "elapsed_ms": 7})
+            send({"type": "chat_done", "request_id": request_id,
+                  "text": "收到: " + str(frame.get("text", "")),
+                  "executed": True, "task_id": "t-1",
+                  "trace": "stages=1 elapsed_ms=7 cancelled=False",
+                  "elapsed_ms": 7})
     elif kind == "cancel":
         send({"type": "cancelled", "task_id": frame.get("task_id", ""),
               "completed_stages": ["run"]})
@@ -255,7 +256,7 @@ class TestStdioRoundTrip:
     async def test_handshake_and_chat(
         self, mock_brain_script: Path
     ) -> None:
-        """hello→ready 握手；task→ack/stage/done；回复文字来自 summary。"""
+        """hello→ready 握手；chat→chat_done；回复文字来自 ``text``。"""
         transport = stdio_for(mock_brain_script)
         async with transport as t:
             data = await t.request(
@@ -264,9 +265,120 @@ class TestStdioRoundTrip:
             )
 
         assert data["reply"] == "收到: 你好"
-        assert data["executed"] is True  # 有 artifacts
-        assert data["task_id"]
+        assert data["executed"] is True
+        assert data["task_id"] == "t-1"
         assert data["elapsed_ms"] == 7
+        assert "stages=1" in data["trace"]
+
+    async def test_sends_chat_frame_not_task_frame(
+        self, mock_brain_script: Path
+    ) -> None:
+        """帧形状契约：必须是 ``chat`` + ``request_id``，不能是 ``task``。
+
+        这条测试的存在意义：``task`` 的收帧方是执行部，它读到就会去沙箱里跑
+        命令 —— 而用户只是打了句话。发错帧类型不会报错（两边都「成功」），
+        所以只能靠断言帧本身来锁。
+        """
+        seen: list[dict[str, Any]] = []
+        # 用一个只记录帧、按 chat 协议回的最小服务端，直接看发出去的字节。
+        script = mock_brain_script.parent / "recording_brain.py"
+        script.write_text(
+            textwrap.dedent(
+                '''
+                import json, sys
+                OUT = sys.argv[1]
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    frame = json.loads(line)
+                    with open(OUT, "a", encoding="utf-8") as f:
+                        f.write(json.dumps(frame, ensure_ascii=False) + "\\n")
+                    if frame.get("type") == "hello":
+                        sys.stdout.write(json.dumps({
+                            "type": "ready", "protocol_version": 1,
+                            "exec_version": "rec", "capabilities": {},
+                        }) + "\\n")
+                    elif frame.get("type") == "chat":
+                        sys.stdout.write(json.dumps({
+                            "type": "chat_done",
+                            "request_id": frame.get("request_id", ""),
+                            "text": "ok", "executed": False,
+                        }) + "\\n")
+                    sys.stdout.flush()
+                '''
+            ),
+            encoding="utf-8",
+        )
+        frames_path = mock_brain_script.parent / "frames.jsonl"
+
+        transport = StdioTransport(
+            (sys.executable, str(script), str(frames_path)),
+            timeout_seconds=5.0,
+            handshake_timeout_seconds=5.0,
+        )
+        async with transport as t:
+            await t.request("/v1/chat", {"session_id": "s1", "text": "原话"})
+
+        for line in frames_path.read_text(encoding="utf-8").splitlines():
+            seen.append(json.loads(line))
+
+        chat = [f for f in seen if f.get("type") == "chat"]
+        assert len(chat) == 1, f"应恰好发一帧 chat，实际帧序列: {seen}"
+        frame = chat[0]
+        assert "request_id" in frame and frame["request_id"]
+        assert frame["session_id"] == "s1"
+        assert frame["text"] == "原话"
+        # 关键否定断言：不能出现 Task 帧的字段。
+        assert "objective" not in frame, "chat 帧不该有 objective（那是 task 的字段）"
+        assert "annotation" not in frame, "chat 帧不该有 annotation"
+        assert "constraints" not in frame
+        assert "deadline_seconds" not in frame
+        assert not any(f.get("type") == "task" for f in seen), "不能发 task 帧"
+
+    async def test_chat_done_error_raises_server_error(
+        self, mock_brain_script: Path
+    ) -> None:
+        """``chat_done.error`` 有值 = 这一轮失败，抛异常但连接仍可用。"""
+        transport = stdio_for(mock_brain_script, mode="fail")
+        async with transport as t:
+            with pytest.raises(BrainServerError) as exc:
+                await t.request("/v1/chat", {"session_id": "s", "text": "t"})
+            assert "工具炸了" in str(exc.value)
+
+            # 同一个连接上再问一次仍然能走通（替身按模式回同样内容，
+            # 所以还是失败 —— 关键是「没挂死」而不是「这次成功」）。
+            with pytest.raises(BrainServerError):
+                await t.request("/v1/chat", {"session_id": "s", "text": "t"})
+
+    async def test_chat_result_parses_extra_trace_key(self) -> None:
+        """``chat_done`` 多一个 ``trace`` 键时，``ChatResult`` 不能炸。
+
+        契约：``ChatResult`` 只取它认识的字段，多余键一律忽略。
+        这条防止「大脑加了个字段，适配器全挂」这类向后兼容事故。
+        """
+        payload = {
+            "reply": "干完了",
+            "executed": True,
+            "task_id": "t-9",
+            "elapsed_ms": 123,
+            "trace": "stages=2 elapsed_ms=100 cancelled=False",
+            "unknown_future_field": {"nested": 1},
+        }
+        r = ChatResult.from_payload(payload)
+        assert (r.reply, r.executed, r.task_id, r.elapsed_ms) == (
+            "干完了",
+            True,
+            "t-9",
+            123,
+        )
+        # trace 要能透出来（它是一行摘要，用于排查「到底跑没跑」）。
+        assert r.trace == "stages=2 elapsed_ms=100 cancelled=False"
+
+    async def test_chat_result_trace_absent_is_none(self) -> None:
+        """没执行的那一轮没有 trace 键 —— 不能变成空串（会误导成「有但丢了」）。"""
+        r = ChatResult.from_payload({"reply": "好的", "executed": False})
+        assert r.trace is None
 
     async def test_health_is_local_assertion(self, mock_brain_script: Path) -> None:
         """``/v1/health`` 不发帧就答 —— 探活不该变成一次可超时的网络操作。"""
@@ -297,14 +409,14 @@ class TestStdioRoundTrip:
     async def test_rejected_task_raises_bad_request(
         self, mock_brain_script: Path
     ) -> None:
-        """``ack.accepted = false`` 必须变成一个明确异常，而不是等超时。"""
+        """对端回 4xxx error 帧必须变成明确异常，而不是等超时。"""
         transport = stdio_for(mock_brain_script, mode="reject")
         async with transport as t:
             with pytest.raises(BrainBadRequest) as exc:
                 await t.request("/v1/chat", {"session_id": "s", "text": "t"})
-        assert "执行部忙" in str(exc.value)
+        assert "会话已满" in str(exc.value)
 
-    async def test_failed_done_raises_server_error(
+    async def test_failed_chat_done_raises_server_error(
         self, mock_brain_script: Path
     ) -> None:
         transport = stdio_for(mock_brain_script, mode="fail")

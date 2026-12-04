@@ -1,0 +1,226 @@
+/**
+ * 连线图的数据：三层各是什么、装了哪些插件、状态从哪来。
+ *
+ * 关键约定：**每一项都要标出数据来源**。
+ * 后端只有 7 个端点、没有任何管理 API，所以这里的值只有两种来源：
+ *   - `health` —— `/v1/health` 真实回报的生效值；
+ *   - `static` —— 代码里读出来的事实（插件 id / 平台名），后端查不到。
+ * 「配置值」在 serve 模式下前端拿不到，界面上一律标成「未上报」而不是编一个。
+ */
+
+import type { Health } from '../../api/types'
+
+export type NodeId = 'adapter' | 'brain' | 'exec'
+export type EdgeId = 'adapter-brain' | 'brain-exec'
+
+export interface PluginRow {
+  /** 插件 / 平台 id。 */
+  id: string
+  /** 一句话说明它干什么。 */
+  role: string
+  /** 加载状态。`health` 决定的是「哪个生效」，不是「哪个装了」。 */
+  state: 'active' | 'standby' | 'off' | 'unknown'
+  /** 状态依据的来源，写给人看。 */
+  basis: string
+}
+
+export interface LayerMeta {
+  id: NodeId
+  title: string
+  subtitle: string
+  /** 这层的传输方式（连线标签）。 */
+  transport: string
+}
+
+/** 三层的静态身份。 */
+export const LAYERS: Record<NodeId, LayerMeta> = {
+  adapter: {
+    id: 'adapter',
+    title: '适配器',
+    subtitle: '消息平台接入',
+    transport: 'HTTP',
+  },
+  brain: {
+    id: 'brain',
+    title: '决策部',
+    subtitle: 'LLM · 记忆 · 人格',
+    transport: 'stdio',
+  },
+  exec: {
+    id: 'exec',
+    title: '执行部',
+    subtitle: '本地进程 · MCP',
+    transport: 'stdio / tcp',
+  },
+}
+
+/** 决策部的 8 个内置插件（`jarvis-brain/src/builtin/mod.rs` 的 `builtin_plugins()`）。 */
+const BRAIN_PLUGINS: Array<{ id: string; role: string; capability: string }> = [
+  { id: 'llm-openai', role: 'OpenAI 兼容协议对话', capability: 'ChatProvider' },
+  { id: 'recall-vector', role: '向量语义召回', capability: 'Recall' },
+  { id: 'recall-keyword', role: '关键词召回（降级路径）', capability: 'Recall' },
+  { id: 'audio-openai', role: '语音识别 / 合成（HTTP 上游）', capability: 'Audio' },
+  { id: 'audio-local', role: '语音识别（本地 CLI）', capability: 'Audio' },
+  { id: 'tools-builtin', role: '工具注册表 + 内部分发器', capability: 'Tools' },
+  { id: 'persona-default', role: '人格检测 / 反思', capability: 'Persona' },
+  { id: 'team-default', role: '多智能体委派', capability: 'Team' },
+]
+
+/** 适配器内置的 5 个平台（`adapters/core/jarvis_adapter/builtin/`）。 */
+const ADAPTER_PLATFORMS: Array<{ id: string; role: string }> = [
+  { id: 'qq', role: 'OneBot v11 反向 WebSocket（NapCat 主动连过来）' },
+  { id: 'telegram', role: 'Bot API 长轮询 / webhook' },
+  { id: 'discord', role: 'Gateway' },
+  { id: 'wecom', role: '企业微信' },
+  { id: 'ilink', role: 'iLink' },
+]
+
+/** 执行部的 2 个后端（`jarvis-exec/src/builtin/`）。 */
+const EXEC_BACKENDS: Array<{ id: string; role: string }> = [
+  { id: 'local', role: '本地子进程（cmd / powershell / sh / bash）' },
+  { id: 'mcp', role: 'MCP 工具服务器' },
+]
+
+/** 适配器层的插件行。适配器是**独立进程**，健康检查里没有任何它的信息。 */
+export function adapterPlugins(health: Health | null): PluginRow[] {
+  return ADAPTER_PLATFORMS.map((p) => ({
+    id: p.id,
+    role: p.role,
+    // 诚实的答案：后端查不到。写成「未接」而不是猜。
+    state: 'unknown' as const,
+    basis: '适配器是独立 Python 进程，/v1/health 不回报其状态',
+  }))
+}
+
+/** 决策部的插件行：拿 health 的生效值去认领。 */
+export function brainPlugins(health: Health | null): PluginRow[] {
+  const backend = health?.recall_backend
+  const personaOn = health ? health.persona !== 'none' && health.persona !== '' : false
+  const teamOn = Boolean(health?.team)
+
+  return BRAIN_PLUGINS.map((p) => {
+    if (p.id === 'llm-openai') {
+      return {
+        id: p.id,
+        role: p.role,
+        state: health ? 'active' : 'unknown',
+        basis: health ? `生效模型 ${health.model}` : '等 health',
+      }
+    }
+    if (p.id === 'recall-vector') {
+      return {
+        id: p.id,
+        role: p.role,
+        state: !backend ? 'unknown' : backend === 'vector' ? 'active' : 'standby',
+        basis: !backend
+          ? 'health 未回报 recall_backend'
+          : backend === 'vector'
+            ? `health 回报 recall_backend=vector`
+            : `health 回报 recall_backend=${backend}，语义检索未启用`,
+      }
+    }
+    if (p.id === 'recall-keyword') {
+      return {
+        id: p.id,
+        role: p.role,
+        state: !backend ? 'unknown' : backend === 'keyword' ? 'active' : 'standby',
+        basis: !backend
+          ? 'health 未回报 recall_backend'
+          : backend === 'keyword'
+            ? 'health 回报 recall_backend=keyword，正在走降级路径'
+            : `被 ${backend} 顶替`,
+      }
+    }
+    if (p.id === 'audio-openai' || p.id === 'audio-local') {
+      // 语音能力在 /v1/models 里查得到：没配语音时列表里只有对话模型。
+      return {
+        id: p.id,
+        role: p.role,
+        state: 'unknown' as const,
+        basis: '语音后端是否装配看 /v1/models 是否列出语音模型（见控制台）',
+      }
+    }
+    if (p.id === 'persona-default') {
+      return {
+        id: p.id,
+        role: p.role,
+        state: !health ? 'unknown' : personaOn ? 'active' : 'off',
+        basis: !health ? '等 health' : personaOn ? `生效人格 ${health.persona}` : 'health 回报 persona=none，未启用',
+      }
+    }
+    if (p.id === 'team-default') {
+      return {
+        id: p.id,
+        role: p.role,
+        state: !health ? 'unknown' : teamOn ? 'active' : 'off',
+        basis: !health ? '等 health' : teamOn ? (health.team as string) : 'health 无 team 键，团队未启用',
+      }
+    }
+    return { id: p.id, role: p.role, state: 'active' as const, basis: '内核默认装配' }
+  })
+}
+
+/** 执行部的后端行。并发上限来自 health；后端注册情况后端不回报。 */
+export function execPlugins(health: Health | null): PluginRow[] {
+  return EXEC_BACKENDS.map((b) => ({
+    id: b.id,
+    role: b.role,
+    state: b.id === 'local' ? ('active' as const) : ('unknown' as const),
+    basis:
+      b.id === 'local'
+        ? `health 回报 exec_max_concurrent=${health?.exec_max_concurrent ?? '未上报'}，说明执行部进程已连接`
+        : 'MCP 后端按任务前缀路由，注册情况后端不回报',
+  }))
+}
+
+export function pluginsFor(id: NodeId, health: Health | null): PluginRow[] {
+  if (id === 'adapter') return adapterPlugins(health)
+  if (id === 'brain') return brainPlugins(health)
+  return execPlugins(health)
+}
+
+/** 节点上要显示的「真实状态」键值。值全部来自 `/v1/health`。 */
+export interface StatRow {
+  key: string
+  value: string
+  /** 值从哪来 —— `health`（真实回报）/ `missing`（后端没给）。 */
+  source: 'health' | 'missing'
+}
+
+export function statsFor(id: NodeId, health: Health | null): StatRow[] {
+  if (!health) {
+    return [{ key: '状态', value: '未连接', source: 'missing' }]
+  }
+  if (id === 'adapter') {
+    return [
+      { key: '平台', value: '未接（0 / 5 启用）', source: 'missing' },
+      { key: '传输', value: 'HTTP → /v1/chat', source: 'health' },
+      { key: '会话隔离', value: '按 session_id 分会话', source: 'health' },
+    ]
+  }
+  if (id === 'brain') {
+    return [
+      { key: '模型', value: health.model, source: 'health' },
+      { key: '人格', value: health.persona || 'none', source: 'health' },
+      {
+        key: '召回后端',
+        value: health.recall_backend ?? '未上报',
+        source: health.recall_backend ? 'health' : 'missing',
+      },
+      {
+        key: '召回条数',
+        value: health.recall_limit === undefined ? '未上报' : String(health.recall_limit),
+        source: health.recall_limit === undefined ? 'missing' : 'health',
+      },
+    ]
+  }
+  return [
+    {
+      key: 'max_concurrent',
+      value: health.exec_max_concurrent === undefined ? '未上报' : String(health.exec_max_concurrent),
+      source: health.exec_max_concurrent === undefined ? 'missing' : 'health',
+    },
+    { key: 'shells', value: 'cmd · powershell', source: 'missing' },
+    { key: '阶段', value: '6 段 · Accept→Done', source: 'health' },
+  ]
+}

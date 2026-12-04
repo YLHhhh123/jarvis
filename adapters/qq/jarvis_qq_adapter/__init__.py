@@ -5,7 +5,7 @@
 - :mod:`config`         配置加载（TOML + 环境变量）
 - :mod:`onebot`         OneBot v11 事件与消息段解析（纯函数）
 - :mod:`session`        会话 id 生成（群共享 / 私聊隔离）
-- :mod:`JARVIS_client`   Jarvis HTTP 客户端（超时、重试、退避）
+- :mod:`jarvis_client`   Jarvis HTTP 客户端（超时、重试、退避）
 - :mod:`dispatcher`     处理判定、并发控制、长回复分段
 - :mod:`server`         反向 WS 服务端（基于 aiocqhttp）
 - :mod:`main`           入口与生命周期

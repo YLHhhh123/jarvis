@@ -126,10 +126,20 @@ class ChatResult:
     executed: bool = False
     task_id: str | None = None
     elapsed_ms: int = 0
+    #: 这一轮用了哪个工具 / 阶段摘要。没执行时为 ``None``。
+    #:
+    #: 为什么带出来：出问题时要回答「它到底跑没跑、跑了几个阶段」。
+    #: 只靠 ``executed`` 这个布尔值，排查时得去翻大脑的日志 ——
+    #: 而适配器侧本来就拿到了这份摘要，丢掉它等于让运维多一次跨进程排查。
+    trace: str | None = None
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "ChatResult":
-        """从响应 dict 构造。缺 ``reply`` 视为协议错误。"""
+        """从响应 dict 构造。缺 ``reply`` 视为协议错误。
+
+        **多余的键一律忽略**：大脑加字段是向后兼容的（旧适配器照常工作），
+        适配器不该因为对面多了一个键就整体解析失败。
+        """
         if "reply" not in payload:
             raise BrainProtocolError(f"响应缺少 reply 字段: {sorted(payload)}")
         reply = payload["reply"]
@@ -137,11 +147,13 @@ class ChatResult:
             # 宽容处理：有的实现会把 reply 塞成数字/数组，转成字符串比抛错好。
             reply = str(reply)
         task_id = payload.get("task_id")
+        trace = payload.get("trace")
         return cls(
             reply=reply,
             executed=bool(payload.get("executed", False)),
             task_id=None if task_id is None else str(task_id),
             elapsed_ms=_as_int(payload.get("elapsed_ms"), 0),
+            trace=None if trace is None or trace == "" else str(trace),
         )
 
 
@@ -489,6 +501,9 @@ class HttpTransport(BrainTransport):
                 "executed": result.executed,
                 "task_id": result.task_id,
                 "elapsed_ms": result.elapsed_ms,
+                # 两条传输返回**同一形状**：上层（BrainClient → 插件）不该
+                # 因为换了连法就看不到 trace。HTTP 侧没有这个字段时是 None。
+                "trace": result.trace,
             }
         if path == "/v1/health":
             health = await self._health()
@@ -783,9 +798,21 @@ class StdioTransport(BrainTransport):
     每帧一行 JSON，``type`` 是判别键：
 
     - 连接 → ``hello``，对端回 ``ready``（带 ``exec_version``）
-    - ``/v1/chat`` → ``task``，等 ``done``
+    - ``/v1/chat`` → ``chat``，等 ``chat_done``
     - ``DELETE /v1/session/{id}`` → ``cancel``，等 ``cancelled``
     - ``/v1/health`` → **本地断言**，不起进程也能答
+
+    为什么是 ``chat`` 而不是 ``task``
+    ----------------------------------
+    ``task`` 的语义是「执行部去跑一个任务」：它有 ``annotation``（决策部写的
+    批注）、``constraints``（硬约束）、``deadline_seconds``，而收帧的一方是
+    **执行部** —— 它读到 ``task`` 就会去沙箱里跑命令。
+    用户只是打了句「你好」，这不是任务。
+
+    所以协议里有一对专门的对话帧：
+    ``chat { request_id, session_id, text, audio? }`` →
+    ``chat_done { request_id, text, executed, trace?, error? }``。
+    大脑收到 ``chat`` 自己去决定「直接回答 / 调工具 / 转成任务」。
 
     为什么 `/v1/health` 走本地断言：stdio 的健康与否就是「进程还活着没」。
     为此发一帧再等一帧，等于把探活变成一个可以超时的网络操作 —— 探活本该
@@ -795,15 +822,15 @@ class StdioTransport(BrainTransport):
     ----
     每个请求一个 ``timeout``（默认 ``timeout_seconds``）。超时后先给对端发
     ``cancel``（尽力而为），再抛 ``BrainUnavailable``。**等待中的 future
-    必须被清掉**：不清的话，下一次同 ``task_id`` 的请求会撞上一个永远不
+    必须被清掉**：不清的话，下一次同 ``request_id`` 的请求会撞上一个永远不
     resolve 的旧 future。
 
     已知限制
     --------
-    ``jarvis brain`` 现役实现（``crates/jarvis/src/main.rs::run_brain``）只做
-    数据层初始化然后等 Ctrl-C，**不读 stdin**。所以这条传输要配合一个实现了
-    「stdin 请求循环」的大脑构建（或在它前面套一层桥）。适配器侧的协议实现
-    按 ``jarvis-proto`` 写全了，桥接层不用改客户端。
+    对端必须是**实现了 stdin 请求循环**的大脑构建：``jarvis brain
+    --serve-stdin``（或配置里 ``[brain] serve_stdin = true``）。
+    不起那个开关的 ``jarvis brain`` 只做数据层初始化然后等 Ctrl-C，
+    会表现为「握手超时」。
     """
 
     name = "stdio"
@@ -987,38 +1014,32 @@ class StdioTransport(BrainTransport):
 
     async def _chat(self, payload: Mapping[str, Any]) -> dict:
         await self._ensure_alive()
-        task_id = uuid.uuid4().hex
+        # request_id 而不是 task_id：这不是任务，是「用户说了一句话」。
+        # 两套编号分开的理由见类文档「为什么是 chat 而不是 task」。
+        request_id = uuid.uuid4().hex
         text = str(payload.get("text", ""))
-        meta = {
+        frame = {
+            "type": "chat",
+            "request_id": request_id,
             "session_id": str(payload.get("session_id", "")),
+            "text": text,
+            # 平台/用户只用于日志与将来的权限分级，大脑不据此做决策。
+            # 缺省不带（帧按下述最小集发送）。
             "user_id": str(payload.get("user_id", "")),
             "platform": str(payload.get("platform", "")),
         }
-        frame = {
-            "type": "task",
-            "task_id": task_id,
-            # objective 是**用户原话**，执行部只读不改（逐字转交的保障）。
-            "objective": text,
-            # 会话元数据进 annotation / context：大脑侧要按会话存历史，
-            # 而 Task 帧本身没有这三个字段，硬塞进 objective 会污染原话。
-            "annotation": (
-                f"session={meta['session_id']} user={meta['user_id']} "
-                f"platform={meta['platform']}"
-            ),
-            "constraints": [],
-            "context": json.dumps(meta, ensure_ascii=False),
-            "deadline_seconds": int(self._timeout),
-            "report_level": "stages",
-        }
-        done = await self._round_trip(task_id, frame)
-        reply = done.get("reply", done.get("summary", ""))
+        done = await self._round_trip(request_id, frame)
+        reply = done.get("text", "")
         return {
             "reply": "" if reply is None else str(reply),
-            # 有 artifacts 说明执行部真的动了东西；这比「收到 Done 就算执行过」
-            # 更贴近 HTTP 侧 executed 的语义。
-            "executed": bool(done.get("artifacts")),
-            "task_id": task_id,
+            # `chat_done` 直接给 executed —— 以前要从「有没有 artifacts」反推，
+            # 那是 Task 帧的形状。现在大脑自己知道走没走执行部。
+            "executed": bool(done.get("executed", False)),
+            "task_id": done.get("task_id"),
             "elapsed_ms": _as_int(done.get("elapsed_ms"), 0),
+            # trace 是大脑侧的一行摘要（stages/elapsed/cancelled），
+            # 没执行时为 None。原样透出去给上层写日志。
+            "trace": done.get("trace"),
         }
 
     async def _cancel(self, session_id: str) -> dict:
@@ -1161,8 +1182,11 @@ class StdioTransport(BrainTransport):
             # 4xxx 是「你发的东西不对」（协议/版本），5xxx 是对面自己出问题。
             exc_type = BrainBadRequest if 4000 <= code < 5000 else BrainServerError
             exc = exc_type(f"stdio 协议错误 code={code}: {message}")
-            task_id = str(frame.get("task_id") or "")
-            fut = self._pending.get(task_id) if task_id else None
+            # 错误帧可能带 request_id（对话）或 task_id（任务）。
+            # 两个都试：协议演进中两种编号都存在，只认一个会让错误帧
+            # 变成「无主错误」被静默丢掉。
+            key = str(frame.get("request_id") or frame.get("task_id") or "")
+            fut = self._pending.get(key) if key else None
             if fut is not None and not fut.done():
                 fut.set_exception(exc)
             elif self._ready is not None and not self._ready.done():
@@ -1171,14 +1195,17 @@ class StdioTransport(BrainTransport):
                 logger.error("stdio: 收到无主 error 帧 code=%s %s", code, message)
             return
 
-        task_id = str(frame.get("task_id") or "")
-        fut = self._pending.get(task_id) if task_id else None
+        # 对话回复的关联键是 request_id；任务帧的关联键是 task_id。
+        # 先看 request_id：它与 task_id 是两套编号（见类文档），
+        # 混着查会让「某个 task_id 恰好等于另一个 request_id」时取错 future。
+        key = str(frame.get("request_id") or frame.get("task_id") or "")
+        fut = self._pending.get(key) if key else None
 
         if ftype == "ack":
             if not bool(frame.get("accepted", True)) and fut is not None and not fut.done():
                 fut.set_exception(
                     BrainBadRequest(
-                        f"stdio: 执行部拒单 task={task_id}: "
+                        f"stdio: 执行部拒单 task={key}: "
                         f"{frame.get('reason', '') or '未给原因'}"
                     )
                 )
@@ -1193,6 +1220,19 @@ class StdioTransport(BrainTransport):
                     }
                 )
             return
+        if ftype == "chat_done":
+            if fut is not None and not fut.done():
+                # 一轮失败是**这一轮**的属性，不是连接级事件：
+                # `error` 字段有值就抛异常，但连接继续可用（下一次请求会重连
+                # 或直接复用）。
+                err = frame.get("error")
+                if err:
+                    fut.set_exception(
+                        BrainServerError(f"stdio: 本轮对话失败: {err}")
+                    )
+                else:
+                    fut.set_result(dict(frame))
+            return
         if ftype == "done":
             if fut is not None and not fut.done():
                 if bool(frame.get("ok", False)):
@@ -1200,7 +1240,7 @@ class StdioTransport(BrainTransport):
                 else:
                     fut.set_exception(
                         BrainServerError(
-                            f"stdio: 任务失败 task={task_id}: "
+                            f"stdio: 任务失败 task={key}: "
                             f"{frame.get('error', '') or '执行部未给原因'}"
                         )
                     )

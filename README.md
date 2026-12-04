@@ -340,6 +340,8 @@ class MyAdapter(AdapterPlugin):
 | [docs/PLUGIN-BRAIN.md](docs/PLUGIN-BRAIN.md) | 写一个大脑插件：6 种能力 trait 与注册表 | 要换 LLM / 加语音后端的人 |
 | [docs/PLUGIN-EXEC.md](docs/PLUGIN-EXEC.md) | 写一个执行后端：路由、preflight、阶段契约 | 要加 HTTP / 容器 / 远端后端的人 |
 | [docs/PLUGIN-ADAPTER.md](docs/PLUGIN-ADAPTER.md) | 写一个平台适配器：契约、发现、会话 id | 要接新平台的人 |
+| [docs/PLUGIN-STORAGE.md](docs/PLUGIN-STORAGE.md) | 换存储后端：契约、两个实现、能力自报 | 要上 Postgres / 共享存储的人 |
+| [docs/WEB-UI.md](docs/WEB-UI.md) | 前端：三个部分、连线图实现、如何接后端 | 要看或改 UI 的人 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 开发环境、测试、提交约定 | 贡献者 |
 | [CHANGELOG.md](CHANGELOG.md) | 本轮插件化重构的完整变更 | 想知道改了什么的人 |
 
@@ -353,7 +355,7 @@ class MyAdapter(AdapterPlugin):
 # 全量构建
 cargo build --workspace
 
-# 全量测试：1,075 个 Rust 测试
+# 全量测试：1,221 个 Rust 测试
 cargo test --workspace
 
 # 只测决策部的纯逻辑（不拉 rusqlite，不起子进程）
@@ -362,7 +364,7 @@ cargo test -p jarvis-brain
 # 向量内核的 C 后端一致性（需要 cc 工具链；会跑 9 组逐位对照）
 cargo test -p jarvis-cvec --features c-native
 
-# 适配器：1,077 个测试
+# 适配器：1,239 个测试
 cd adapters/core && .venv/bin/pytest -q
 ```
 
@@ -370,8 +372,8 @@ cd adapters/core && .venv/bin/pytest -q
 
 | 层 | 测试数 | 结果 |
 |---|---:|---|
-| Rust（6 crate） | 1,075 | 全部通过 |
-| 适配器（Python） | 1,077 | 全部通过 |
+| Rust（6 crate） | 1,221 | 全部通过 |
+| 适配器（Python） | 1,239 | 全部通过 |
 
 Linux / WSL 上跑测试前必须清代理，否则会出现「每次失败用例都不一样」的假故障：
 

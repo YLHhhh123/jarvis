@@ -23,15 +23,15 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from JARVIS_qq_adapter.config import (
+from jarvis_qq_adapter.config import (
     AppConfig,
     BehaviorConfig,
     JarvisConfig,
     ServerConfig,
 )
-from JARVIS_qq_adapter.dispatcher import Dispatcher
-from JARVIS_qq_adapter.JARVIS_client import JarvisClient
-from JARVIS_qq_adapter.server import QQServer
+from jarvis_qq_adapter.dispatcher import Dispatcher
+from jarvis_qq_adapter.jarvis_client import JarvisClient
+from jarvis_qq_adapter.server import QQServer
 
 TOKEN = "YOUR_ONEBOT_ACCESS_TOKEN"
 
@@ -99,27 +99,27 @@ class EndToEnd:
         self.behavior = behavior or BehaviorConfig()
         self.port = self.ws_port
 
-        self._JARVIS_server: TestServer | None = None
+        self._jarvis_server: TestServer | None = None
         self._ws_task: asyncio.Task | None = None
         self._shutdown = asyncio.Event()
         self.server: QQServer | None = None
         self.dispatcher: Dispatcher | None = None
-        self.Jarvis: JarvisClient | None = None
+        self.jarvis: JarvisClient | None = None
         self.actions: list[dict] = []
 
     async def start(self) -> None:
         app = web.Application()
         app.router.add_post("/v1/chat", self.brain.chat)
         app.router.add_get("/v1/health", self.brain.health)
-        self._JARVIS_server = TestServer(app)
-        await self._JARVIS_server.start_server()
-        base = str(self._JARVIS_server.make_url("")).rstrip("/")
+        self._jarvis_server = TestServer(app)
+        await self._jarvis_server.start_server()
+        base = str(self._jarvis_server.make_url("")).rstrip("/")
 
         cfg = AppConfig(
             server=ServerConfig(
                 bind="127.0.0.1", port=self.ws_port, path="/ws", access_token=TOKEN
             ),
-            Jarvis=JarvisConfig(
+            jarvis=JarvisConfig(
                 base_url=base,
                 timeout_seconds=10.0,
                 connect_timeout_seconds=2.0,
@@ -129,11 +129,11 @@ class EndToEnd:
             behavior=self.behavior,
         )
 
-        self.Jarvis = JarvisClient(cfg.Jarvis)
+        self.jarvis = JarvisClient(cfg.jarvis)
         self.server = QQServer(cfg, on_event=self._route)
         self.dispatcher = Dispatcher(
             behavior=cfg.behavior,
-            backend=self.Jarvis,
+            backend=self.jarvis,
             sender=self.server,
         )
 
@@ -164,10 +164,10 @@ class EndToEnd:
                 await asyncio.wait_for(self._ws_task, timeout=10)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 self._ws_task.cancel()
-        if self.Jarvis is not None:
-            await self.Jarvis.close()
-        if self._JARVIS_server is not None:
-            await self._JARVIS_server.close()
+        if self.jarvis is not None:
+            await self.jarvis.close()
+        if self._jarvis_server is not None:
+            await self._jarvis_server.close()
 
 
 @pytest.fixture
@@ -508,7 +508,7 @@ async def test_invalid_json_does_not_break_stream(e2e: EndToEnd) -> None:
 
 async def test_health_probe_via_client(e2e: EndToEnd) -> None:
     """适配器启动时的探活逻辑。"""
-    assert e2e.Jarvis is not None
-    health = await e2e.Jarvis.health()
+    assert e2e.jarvis is not None
+    health = await e2e.jarvis.health()
     assert health.ok is True
     assert health.version == "0.1.0"

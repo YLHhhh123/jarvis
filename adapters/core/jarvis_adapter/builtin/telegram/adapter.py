@@ -77,6 +77,26 @@ MODE_WEBHOOK = "webhook"
 VALID_MODES = frozenset({MODE_POLLING, MODE_WEBHOOK})
 
 
+#: ``webhook_port`` 未配置时的默认端口。
+DEFAULT_WEBHOOK_PORT = 8891
+
+
+def _resolve_webhook_port(raw: Any) -> int:
+    """把配置里的 ``webhook_port`` 解析成 int。
+
+    **不能写成 ``int(raw or DEFAULT_WEBHOOK_PORT)``**：``0`` 是合法端口值
+    （交给内核分配空闲端口），而它在 Python 里是假值，``or`` 会把它悄悄
+    替换成默认的 8891。后果是「特意用 0 避开端口冲突」的调用方实际上仍然
+    去抢固定端口，而且没有任何报错——最难查的一类故障。
+
+    只有「真的没配」的三种情形（``None`` / 缺省 / 空串）才回落到默认值。
+    非法字符串照旧让 ``int()`` 抛错：配置写错了就该在启动时炸出来。
+    """
+    if raw is None or raw == "":
+        return DEFAULT_WEBHOOK_PORT
+    return int(raw)
+
+
 def _bound_port(site: Any, fallback: int) -> int:
     """读出 ``TCPSite`` **实际**绑定的端口。
 
@@ -263,11 +283,8 @@ class TelegramAdapter(AdapterPlugin):
         if not path.startswith("/"):
             path = "/" + path
         bind = str(cfg.get("webhook_bind", "0.0.0.0") or "0.0.0.0")
-        # 不能用 ``cfg.get(...) or 8891``：``0`` 是合法端口（让内核分配）。
-        # 用 ``or`` 会把 0 悄悄改写成 8891 —— 于是「配置 port=0 的测试」实际上
-        # 仍然去抢固定的 8891，并行跑就撞车。
-        raw_port = cfg.get("webhook_port", 8891)
-        port = 8891 if raw_port is None or raw_port == "" else int(raw_port)
+        # 端口解析统一走 _resolve_webhook_port：0 必须原样保留（内核分配）。
+        port = _resolve_webhook_port(cfg.get("webhook_port", DEFAULT_WEBHOOK_PORT))
         secret = str(cfg.get("webhook_secret", "") or "")
         public_url = str(cfg.get("webhook_url", "") or "")
 

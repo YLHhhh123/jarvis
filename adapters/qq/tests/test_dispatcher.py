@@ -9,8 +9,8 @@ import asyncio
 
 import pytest
 
-from JARVIS_qq_adapter.config import BehaviorConfig
-from JARVIS_qq_adapter.dispatcher import (
+from jarvis_qq_adapter.config import BehaviorConfig
+from jarvis_qq_adapter.dispatcher import (
     SKIP_EMPTY,
     SKIP_GROUP_NOT_ADDRESSED,
     SKIP_NOT_MESSAGE,
@@ -20,12 +20,12 @@ from JARVIS_qq_adapter.dispatcher import (
     decide,
     split_reply,
 )
-from JARVIS_qq_adapter.JARVIS_client import (
+from jarvis_qq_adapter.jarvis_client import (
     ChatResult,
     JarvisHTTPError,
     JarvisTimeoutError,
 )
-from JARVIS_qq_adapter.onebot import segments_to_text
+from jarvis_qq_adapter.onebot import segments_to_text
 
 
 # --------------------------------------------------------------------------- #

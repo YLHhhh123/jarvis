@@ -24,10 +24,10 @@ from typing import Any
 
 from .config import AppConfig, load_config
 from .dispatcher import Dispatcher
-from .JARVIS_client import JarvisClient, JarvisError
+from .jarvis_client import JarvisClient, JarvisError
 from .server import QQServer
 
-logger = logging.getLogger("JARVIS_qq_adapter")
+logger = logging.getLogger("jarvis_qq_adapter")
 
 
 # --------------------------------------------------------------------------- #
@@ -79,11 +79,11 @@ class AdapterApp:
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
-        self.Jarvis = JarvisClient(config.Jarvis)
+        self.jarvis = JarvisClient(config.jarvis)
         self.server = QQServer(config, on_event=self._on_event)
         self.dispatcher = Dispatcher(
             behavior=config.behavior,
-            backend=self.Jarvis,
+            backend=self.jarvis,
             sender=self.server,
         )
         self._shutdown = asyncio.Event()
@@ -127,9 +127,9 @@ class AdapterApp:
 
     async def probe_Jarvis(self) -> bool:
         """启动时探一次健康。失败只记日志，不阻断启动。"""
-        base = self.config.Jarvis.base_url
+        base = self.config.jarvis.base_url
         try:
-            health = await asyncio.wait_for(self.Jarvis.health(), timeout=10.0)
+            health = await asyncio.wait_for(self.jarvis.health(), timeout=10.0)
         except (JarvisError, asyncio.TimeoutError) as exc:
             logger.warning(
                 "Jarvis 健康检查失败（%s）：%s。适配器仍会启动，"
@@ -183,7 +183,7 @@ class AdapterApp:
     async def close(self) -> None:
         logger.info("正在关闭：%s", self.dispatcher.stats.snapshot())
         await self.server.shutdown()
-        await self.Jarvis.close()
+        await self.jarvis.close()
         logger.info("已关闭")
 
     def request_shutdown(self) -> None:
@@ -238,8 +238,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check:
         logger.info("配置检查通过：%s", config.describe())
-        logger.info("Jarvis.timeout=%ss retries=%d", config.Jarvis.timeout_seconds,
-                    config.Jarvis.max_retries)
+        logger.info("Jarvis.timeout=%ss retries=%d", config.jarvis.timeout_seconds,
+                    config.jarvis.max_retries)
         return 0
 
     app = AdapterApp(config)

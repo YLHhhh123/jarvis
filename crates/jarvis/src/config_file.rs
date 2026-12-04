@@ -306,12 +306,66 @@ impl Default for LoggingSection {
 pub struct ServerSection {
     /// OpenAI 兼容层的鉴权。
     pub api_keys: ApiKeysSection,
+    /// 启用的消息入口（`jarvis serve` 用）。
+    ///
+    /// # 为什么入口是配置而不是命令行开关
+    ///
+    /// 入口形态因部署而异：开发用 REPL，生产用 HTTP，内网可能用 Unix socket，
+    /// 异步场景用消息队列。这些只是「怎么把一句话交给大脑」，是**部署差异**。
+    /// 做成命令行开关意味着每加一种入口都要改 `main.rs` 的 match；
+    /// 做成配置列表则新增入口只需注册一个实现。
+    ///
+    /// # 默认值与向后兼容
+    ///
+    /// 缺省 `["http"]` —— 与改造前 `jarvis serve` 的行为逐字一致。
+    /// 不写这一项时行为不变，这是整次改造的兼容基石。
+    pub ingress: Vec<String>,
+    /// 监听地址。空串 = 用命令行 `--bind`（`serve` 子命令的默认值）。
+    ///
+    /// 为什么允许两处都能配：命令行是「这一次怎么跑」，配置是
+    /// 「这个部署常态怎么跑」。命令行优先，因为它更临时、更明确。
+    pub bind: String,
 }
 
 impl Default for ServerSection {
     fn default() -> Self {
         Self {
             api_keys: ApiKeysSection::default(),
+            // 缺省只开 http：与改造前一致。
+            ingress: vec!["http".to_string()],
+            bind: String::new(),
+        }
+    }
+}
+
+impl ServerSection {
+    /// 归一化后的入口名列表（小写、去空白、去重保序）。
+    ///
+    /// 空列表回落到 `["http"]` 而不是「什么都不起」：一个不监听任何入口的
+    /// `serve` 进程会立刻退出，而用户看到的只是「服务没起来」。
+    /// 宁可回到缺省行为，也不要一个静默的死进程。
+    pub fn ingress_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in &self.ingress {
+            let name = raw.trim().to_ascii_lowercase().replace('-', "_");
+            if name.is_empty() || out.contains(&name) {
+                continue;
+            }
+            out.push(name);
+        }
+        if out.is_empty() {
+            out.push("http".to_string());
+        }
+        out
+    }
+
+    /// 实际使用的监听地址：配置优先，否则用调用方给的默认值。
+    pub fn bind_or<'a>(&'a self, fallback: &'a str) -> &'a str {
+        let configured = self.bind.trim();
+        if configured.is_empty() {
+            fallback
+        } else {
+            configured
         }
     }
 }
@@ -2619,6 +2673,58 @@ keys = ["sk-a", "  sk-b  ", ""]
         // 全空白项也算没配 —— 否则一个手滑的空串会变成「只接受空串的鉴权」
         let c = from_toml_str("[server.api_keys]\nkeys = [\"\", \"   \"]\n").expect("应能解析");
         assert!(!c.server.api_keys.is_enabled());
+    }
+
+    // -----------------------------------------------------------------------
+    // [server] ingress：入口插件化
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn server_ingress_defaults_to_http_only() {
+        // 向后兼容的硬指标：不写 ingress 时只起 http，
+        // 与改造前 `jarvis serve` 的行为逐字一致。
+        let c = AppConfig::default();
+        assert_eq!(c.server.ingress, vec!["http".to_string()]);
+        assert_eq!(c.server.ingress_names(), vec!["http".to_string()]);
+        // bind 缺省是空串 = 「用命令行的 --bind」。
+        assert_eq!(c.server.bind, "");
+        assert_eq!(c.server.bind_or("127.0.0.1:8787"), "127.0.0.1:8787");
+    }
+
+    #[test]
+    fn server_ingress_parses_from_toml() {
+        let c = from_toml_str("[server]\ningress = [\"http\", \"repl\"]\nbind = \"0.0.0.0:9000\"\n")
+            .expect("应能解析");
+        assert_eq!(c.server.ingress_names(), vec!["http", "repl"]);
+        assert_eq!(c.server.bind_or("127.0.0.1:8787"), "0.0.0.0:9000");
+    }
+
+    #[test]
+    fn server_ingress_is_normalized_and_deduped() {
+        // 大小写 / 中划线 / 空白 / 重复都要归一：手写配置的常见形态。
+        let c = from_toml_str(
+            "[server]\ningress = [\"HTTP\", \" repl \", \"http\", \"\", \"UNIX-SOCKET\"]\n",
+        )
+        .expect("应能解析");
+        assert_eq!(
+            c.server.ingress_names(),
+            vec!["http", "repl", "unix_socket"],
+            "归一后仍保留未知名字（报错留给启动期，配置层不替用户裁）"
+        );
+    }
+
+    #[test]
+    fn server_ingress_empty_falls_back_to_http() {
+        // 空列表回落到 http 而不是「什么都不起」：
+        // 一个不监听任何入口的 serve 进程会立刻退出，用户只看到「服务没起来」。
+        let c = from_toml_str("[server]\ningress = []\n").expect("应能解析");
+        assert_eq!(c.server.ingress_names(), vec!["http".to_string()]);
+    }
+
+    #[test]
+    fn server_bind_blank_means_use_flag() {
+        let c = from_toml_str("[server]\nbind = \"   \"\n").expect("应能解析");
+        assert_eq!(c.server.bind_or("127.0.0.1:8787"), "127.0.0.1:8787");
     }
 
     #[test]

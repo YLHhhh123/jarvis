@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Protocol, Sequence
 
 from .config import BehaviorConfig
-from .JARVIS_client import ChatResult, JarvisError
+from .jarvis_client import ChatResult, JarvisError
 from .onebot import (
     ParsedMessage,
     format_group_line,

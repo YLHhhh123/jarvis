@@ -77,6 +77,15 @@ impl StorageConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemoryConfig {
+    /// 记忆后端名（`sqlite` | `memory`，或注册表里注册的自定义名字）。
+    ///
+    /// **缺省 `sqlite`**：不写这一项时行为与抽取 trait 之前逐字相同，
+    /// 老配置文件不需要改一个字。
+    ///
+    /// 这一项只决定「用哪个实现」；库文件放哪儿由 `storage.memory_db`
+    /// （核心配置）或上层配置（如 jarvis 的 `memory.db_path`）决定，
+    /// 两者通过 [`MemoryConfig::store_config`] 汇合。
+    pub backend: String,
     /// 单条记忆正文的软上限（字符数）。超长会被拒绝而不是静默截断 ——
     /// 截断后的记忆在向量空间里会指向错误语义，比没有更危险。
     pub max_content_chars: usize,
@@ -94,11 +103,24 @@ pub struct MemoryConfig {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
+            backend: crate::store::DEFAULT_BACKEND.to_string(),
             max_content_chars: 8_000,
             recall_limit: 8,
             decay_half_life_days: 30.0,
             forget_after_days: 0,
         }
+    }
+}
+
+impl MemoryConfig {
+    /// 把行为配置 + 一个库路径汇成构造配置。
+    ///
+    /// 为什么需要这一步：`MemoryConfig` 描述「记忆怎么工作」，
+    /// 而构造一个后端需要的是「用哪个实现 + 库放哪儿」。后者里的路径
+    /// 在核心配置里是 `StorageConfig.memory_db`，在上层配置里是
+    /// `memory.db_path` —— 两种来源都得能汇进来，所以路径作为参数传入。
+    pub fn store_config(&self, db_path: impl Into<std::path::PathBuf>) -> crate::store::StoreConfig {
+        crate::store::StoreConfig::new(self.backend.clone(), db_path)
     }
 }
 
@@ -191,6 +213,13 @@ impl Config {
         if self.storage.busy_timeout_ms == 0 {
             return Err(CoreError::Invalid(
                 "storage.busy_timeout_ms 必须 > 0（0 会立即 SQLITE_BUSY）".into(),
+            ));
+        }
+        if self.memory.backend.trim().is_empty() {
+            // 空串不是「用默认」，而是明确写坏了（`backend = ""`）。
+            // 静默回退成 sqlite 会让「我配了 memory 却没生效」这种故障查很久。
+            return Err(CoreError::Invalid(
+                "memory.backend 不能为空（留空请整项不写，缺省是 sqlite）".into(),
             ));
         }
         if self.memory.max_content_chars == 0 {
@@ -299,6 +328,43 @@ mod tests {
         assert_eq!(c.persona.active_id, "default");
     }
 
+    #[test]
+    fn memory_backend_defaults_to_sqlite() {
+        // 向后兼容的基石：不写 backend 时必须是 sqlite，
+        // 而不是「随便挑一个」或空串。
+        let c = Config::default();
+        assert_eq!(c.memory.backend, "sqlite");
+        assert_eq!(c.memory.backend, crate::store::DEFAULT_BACKEND);
+    }
+
+    #[test]
+    fn backend_survives_json_roundtrip_and_old_files_still_load() {
+        let mut c = Config::default();
+        c.memory.backend = "memory".into();
+        let s = c.to_json().unwrap();
+        assert_eq!(Config::from_json(&s).unwrap().memory.backend, "memory");
+
+        // 老配置文件（没有 backend 这一项）必须还能读，且退到 sqlite
+        let old = Config::from_json(r#"{"memory":{"recall_limit":5}}"#).unwrap();
+        assert_eq!(old.memory.backend, "sqlite", "老配置应自动落到 sqlite");
+        assert_eq!(old.memory.recall_limit, 5);
+    }
+
+    #[test]
+    fn empty_backend_is_rejected() {
+        // 空串是写坏了，不是「用默认」——静默回退会让配错的部署查很久。
+        let c = Config::from_json(r#"{"memory":{"backend":""}}"#);
+        assert!(c.is_err());
+    }
+
+    #[test]
+    fn store_config_carries_backend_and_path() {
+        let mut c = Config::default();
+        c.memory.backend = "memory".into();
+        let sc = c.memory.store_config("jarvis-data/x.db");
+        assert_eq!(sc.backend, "memory");
+        assert_eq!(sc.db_path.to_string_lossy(), "jarvis-data/x.db");
+    }
     #[test]
     fn rejects_zero_valued_division_risks() {
         let mut c = Config::default();

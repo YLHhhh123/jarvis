@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -76,7 +76,10 @@ pub const MAX_SESSIONS: usize = 1000;
 /// 一批新会话涌入而突破上限（那是必须即时生效的）；但一个彻底没人访问的
 /// 空闲会话只有定时器能收走 —— 少了它，服务在「夜里没人用」之后会一直
 /// 占着内存直到下一个请求进来。
-const SWEEP_INTERVAL_SECS: u64 = 300;
+///
+/// `pub(crate)`：`ingress::run_all` 的清理任务复用同一个间隔，
+/// 两处各写一个数字迟早会漂移。
+pub(crate) const SWEEP_INTERVAL_SECS: u64 = 300;
 
 // ---------------------------------------------------------------------------
 // 外壳类型
@@ -266,7 +269,11 @@ impl Sessions {
     /// 清掉所有空闲超过 TTL 的会话。
     ///
     /// 返回被清掉的 id 数量。这个函数是同步的（不 await），因为它只动表。
-    fn sweep_idle(&self, now_ms: i64) -> usize {
+    ///
+    /// `pub(crate)`：`ingress::run_all` 的后台清理任务要用它 ——
+    /// 两个入口跑在同一个进程里时，只清一次就够，不该由每个入口各起一个定时器
+    /// （那会让「空闲淘汰」的节奏取决于起了几个入口）。
+    pub(crate) fn sweep_idle(&self, now_ms: i64) -> usize {
         let mut w = self.map.write().expect("会话表写锁未中毒");
         let before = w.len();
         let ttl = self.idle_ttl_ms;
@@ -282,7 +289,10 @@ impl Sessions {
     ///
     /// 不存在时返回 0 —— 契约要求「不存在的会话回 cleared: 0」，而不是 404。
     /// 理由：清理是幂等操作，适配器重试 / 双端同时清理都不该报错。
-    async fn clear(&self, id: &str) -> usize {
+    ///
+    /// `pub(crate)`：`brain_stdin` 的 `cancel` 帧要用它（stdio 侧的
+    /// 「清会话」与 HTTP 侧是同一份语义，不能各写一遍）。
+    pub(crate) async fn clear(&self, id: &str) -> usize {
         let removed = self
             .map
             .write()
@@ -300,8 +310,10 @@ impl Sessions {
     }
 
     /// 只在测试里用：断言淘汰后表的大小。
+    ///
+    /// `pub(crate)`：`ingress` 的测试要断言「两个入口共享同一张会话表」。
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.map.read().expect("会话表读锁未中毒").len()
     }
 }
@@ -568,6 +580,22 @@ pub(crate) struct AppState {
     pub(crate) sessions: Arc<Sessions>,
 }
 
+impl AppState {
+    /// 把状态包成 [`crate::ingress::BrainHandle`]。
+    ///
+    /// 为什么要包一层而不是让 handler 直接用 `deps` / `sessions`：
+    /// 「处理一轮对话」「报健康」「清会话」三件事的语义只该写一遍 ——
+    /// HTTP 与 REPL 两个入口必须走**同一份**实现，否则某天修了
+    /// 锁粒度或超时，另一边会悄悄落后。
+    ///
+    /// 成本是两个 `Arc` 的 clone（非原子递增以外的开销都在 `Arc::clone`
+    /// 里，且 handler 每请求只调一次）。`BrainHandle` 不持有任何独有状态，
+    /// 所以这样包出来的句柄与入口层的那个是**同一份**依赖与会话表。
+    pub(crate) fn brain(&self) -> crate::ingress::BrainHandle {
+        crate::ingress::BrainHandle::new(self.deps.clone(), self.sessions.clone())
+    }
+}
+
 /// 组装路由。**不含监听** —— 监听在 [`serve`] 里，测试用 `oneshot` 直接打路由。
 ///
 /// OpenAI 兼容层用 [`crate::openai_compat::routes`] 以 `merge` 的方式挂进来：
@@ -599,15 +627,19 @@ pub(crate) fn router(state: AppState) -> Router {
 }
 
 async fn handle_health(State(st): State<AppState>) -> Json<HealthResponse> {
+    // 健康信息的**唯一口径**在 `BrainHandle::health()`：HTTP 与将来的
+    // 其它入口（stdio / gRPC 探针）必须报同一份事实，否则会出现
+    // 「HTTP 说 recall=12、脚本说默认值」这种对不上的情况。
+    let h = st.brain().health().await;
     Json(HealthResponse {
-        ok: true,
-        version: env!("CARGO_PKG_VERSION"),
-        model: st.deps.model.clone(),
-        persona: st.deps.persona_id.clone(),
-        recall_limit: st.deps.applied.recall_limit,
-        recall_backend: st.deps.applied.recall_backend.clone(),
-        exec_max_concurrent: st.deps.applied.exec_max_concurrent,
-        team: st.deps.team_summary.clone(),
+        ok: h.ok,
+        version: h.version,
+        model: h.model,
+        persona: h.persona,
+        recall_limit: h.recall_limit,
+        recall_backend: h.recall_backend,
+        exec_max_concurrent: h.exec_max_concurrent,
+        team: h.team,
     })
 }
 
@@ -615,7 +647,7 @@ async fn handle_clear(
     State(st): State<AppState>,
     Path(session_id): Path<String>,
 ) -> Json<ClearResponse> {
-    let cleared = st.sessions.clear(&session_id).await;
+    let cleared = st.brain().clear_session(&session_id).await.unwrap_or(0);
     info!(session = %session_id, cleared, "会话已清空");
     Json(ClearResponse { ok: true, cleared })
 }
@@ -665,12 +697,15 @@ async fn handle_chat(
         "收到对话请求"
     );
 
-    let entry = st.sessions.get_or_create(&req.session_id);
     let started = std::time::Instant::now();
 
     // 走共用的一轮执行（与 /v1/chat/completions 同一份逻辑）。
     // 本接口没有 system 消息的概念，所以传 None；也没有音频语法，传空。
-    let result = run_turn(&st.deps, &entry, None, &req.text, Vec::new()).await;
+    // 会话的懒创建与 touch 在 handle 内部完成（与 REPL 入口同一份实现）。
+    let result = st
+        .brain()
+        .chat_turn(&req.session_id, None, &req.text, Vec::new())
+        .await;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -699,110 +734,17 @@ async fn handle_chat(
 
 /// 启动 HTTP 服务。
 ///
+/// **实现已搬到 `ingress::http`**（入口插件化）。本函数保留为薄转发，
+/// 因为它是既有的公开入口（`main.rs` 与文档都指着它），
+/// 迁走它会让「找不到 `serve` 在哪」变成一次无谓的考古。
+///
 /// 参数：
 /// * `cfg`：配置（LLM / 记忆 / 人格 / 执行部超时都从这里来）；
 /// * `data_dir`：数据目录，只用于「确保存在」与日志；
-/// * `bind`：监听地址，如 `127.0.0.1:8787`；
+/// * `bind`：监听地址，如 `127.0.0.1:8787`（配置里写了 `[server] bind` 时以配置为准）；
 /// * `cwd`：执行部的工作目录（沙箱根）。
 pub async fn serve(cfg: &AppConfig, data_dir: PathBuf, bind: &str, cwd: PathBuf) -> Result<()> {
-    std::fs::create_dir_all(&data_dir)
-        .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
-
-    // 装配与 chat 完全同一份逻辑（见 assemble 模块文档）。
-    let assembled = assemble::assemble(cfg, &cwd, &assemble::session_tag("http")).await?;
-    let deps = Arc::new(Deps::from_assembled(assembled, cfg));
-    let sessions = Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS));
-
-    // 后台清理：只做「没人访问也会到期」的那一半职责。
-    // 容量上限那一半由 get_or_create 即时处理，不能等定时器。
-    let janitor = sessions.clone();
-    let reaper = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(SWEEP_INTERVAL_SECS));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            janitor.sweep_idle(now_ms());
-        }
-    });
-
-    let state = AppState {
-        deps: deps.clone(),
-        sessions: sessions.clone(),
-    };
-    let app = router(state);
-
-    let listener = tokio::net::TcpListener::bind(bind)
-        .await
-        .with_context(|| format!("监听 {bind} 失败"))?;
-    let addr = listener.local_addr().context("取监听地址失败")?;
-
-    println!("jarvis HTTP 服务");
-    println!("  监听: http://{addr}");
-    println!("  模型: {} @ {}", cfg.llm.model, cfg.llm.base_url);
-    println!("  人格: {}", deps.persona_id);
-    println!("  执行部: 已连接（并发 {}）", deps
-        .exec
-        .as_ref()
-        .map(|e| e.capabilities().max_concurrent)
-        .unwrap_or(0));
-    println!("  会话: 上限 {MAX_SESSIONS}，空闲 {} 分钟淘汰", IDLE_TTL_MS / 60000);
-    println!("  接口: POST /v1/chat · GET /v1/health · DELETE /v1/session/{{id}}");
-    println!("        GET /v1/models · POST /v1/chat/completions（OpenAI 兼容）");
-    if deps.openai.audio.has_stt() {
-        println!("        POST /v1/audio/transcriptions → {}", deps.openai.stt_model);
-    }
-    if deps.openai.audio.has_tts() {
-        println!("        POST /v1/audio/speech → {}", deps.openai.tts_model);
-    }
-
-    // 不鉴权是明确支持的部署形态，但必须显眼 —— 「以为反代挡着、其实没挡」
-    // 是这类服务最常见的一次性事故。
-    if deps.openai.auth_enabled() {
-        println!("  鉴权: 已开启（{} 个 key）", deps.openai.api_keys.len());
-    } else {
-        println!("  鉴权: 未开启（任意来源都可调用）");
-        warn!(
-            "OpenAI 兼容层未配置 api_keys：[server.api_keys] keys 为空，\
-             服务不校验任何 key。请确认监听在内网 / 反代之后，否则任何人都能用你的模型额度。"
-        );
-    }
-    info!(%addr, "HTTP 服务已就绪");
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP 服务异常退出")?;
-
-    info!("收到中断信号，收尾中");
-    reaper.abort();
-    if let Some(exec) = &deps.exec {
-        exec.shutdown().await.ok();
-    }
-    Ok(())
-}
-
-/// 等 Ctrl-C / SIGTERM。两种都当成「正常停机」，
-/// 因为部署时 systemd 停服务发的是 SIGTERM 而不是 Ctrl-C。
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut s) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            s.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
+    crate::ingress::http::serve_with(cfg, data_dir, bind, cwd).await
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -817,7 +759,7 @@ pub(crate) fn now_ms() -> i64 {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -878,14 +820,14 @@ mod tests {
     /// 为什么记录请求体：会话隔离无法从回复内容直接看出（回复是固定的），
     /// 但**历史会被渲染进提示词**，所以「B 的请求体里有没有 A 的话」
     /// 就是隔离是否生效的直接证据。这比去读会话内部结构更接近真实行为。
-    struct MockLlm {
+    pub(crate) struct MockLlm {
         base_url: String,
         bodies: Arc<StdMutex<Vec<String>>>,
         hits: Arc<AtomicUsize>,
     }
 
     impl MockLlm {
-        async fn start() -> Self {
+        pub(crate) async fn start() -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("绑定回环端口");
@@ -950,7 +892,7 @@ mod tests {
             }
         }
 
-        fn request_bodies(&self) -> Vec<String> {
+        pub(crate) fn request_bodies(&self) -> Vec<String> {
             self.bodies.lock().unwrap().clone()
         }
 
@@ -1029,7 +971,10 @@ mod tests {
     }
 
     /// 构造测试用 deps：mock LLM + mock 执行部，不碰数据库、不起子进程。
-    fn test_deps(llm: &MockLlm) -> Arc<Deps> {
+    ///
+    /// `pub(crate)`：`brain_stdin` 的测试复用它 —— 一旦各造一份，
+    /// 「HTTP 侧能跑、stdio 侧跑不了」这类分叉就会在测试里先出现而没人发现。
+    pub(crate) fn test_deps(llm: &MockLlm) -> Arc<Deps> {
         let executor: Arc<dyn TaskExecutor> = MockExec::new();
         let orch = Orchestrator::new(llm.client(), executor, OrchestratorConfig::default());
         Arc::new(Deps {

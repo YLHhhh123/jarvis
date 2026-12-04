@@ -1,0 +1,127 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 滚动条：细、淡、不抢视线。 */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.16);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   动画：只有三处允许动 —— 连线光点、节点呼吸、阶段推进。
+   其余地方一律静态。
+--------------------------------------------------------------------------- */
+
+/* 光点沿连线流动。用 stroke-dashoffset 做「一段亮斑走完整条线」，
+   比 animateMotion 更省：不需要为每个光点生成一条 path 引用。 */
+@keyframes flowDash {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -240;
+  }
+}
+
+.flow-run {
+  stroke-dasharray: 14 226;
+  animation: flowDash 1.15s linear infinite;
+}
+
+/* 节点呼吸光晕：只改 opacity，不改尺寸 —— 尺寸变化会触发重排。 */
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 0.18;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.node-glow {
+  animation: breathe 2.2s ease-in-out infinite;
+}
+
+/* 阶段时间线上「当前阶段」的呼吸指示。 */
+@keyframes pulseDot {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+.stage-dot {
+  animation: pulseDot 1.3s ease-in-out infinite;
+}
+
+/* 打字光标：光标闪烁不算「动效」，是文本输入的固有反馈。 */
+@keyframes caretBlink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.caret {
+  animation: caretBlink 1.05s steps(1) infinite;
+}
+
+/* 骨架屏占位。 */
+@keyframes shimmer {
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+.skeleton {
+  animation: shimmer 1.6s ease-in-out infinite;
+}
+
+/* 尊重系统「减少动态效果」设置：关掉所有循环动画。 */
+@media (prefers-reduced-motion: reduce) {
+  .flow-run,
+  .node-glow,
+  .stage-dot,
+  .caret,
+  .skeleton {
+    animation: none;
+  }
+}

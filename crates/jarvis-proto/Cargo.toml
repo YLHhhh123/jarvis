@@ -28,3 +28,7 @@ tokio.workspace = true
 
 # 传输层日志。warn 用于「坏帧被跳过」这类必须留痕但不该中断的事件。
 tracing.workspace = true
+
+# 对话帧里的音频字段走 base64（理由见 `lib.rs` 的 `ChatRequest::audio`）。
+# 版本与 `jarvis` crate 里已锁的那份一致（0.22.1），不额外拉一棵依赖树。
+base64 = "0.22"

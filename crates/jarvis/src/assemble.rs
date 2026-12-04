@@ -167,8 +167,40 @@ fn apply_fallback_config(cfg: &AppConfig, orch_cfg: &mut jarvis_brain::orchestra
     orch_cfg.on_summarize_failure = cfg.brain.fallback.on_summarize.to_policy();
 }
 
+/// 执行部从哪来。
+///
+/// # 为什么要有这个枚举
+///
+/// 三个入口对执行部的诉求不同：
+/// * `chat` / `serve`：起一个自己的子进程（零配置可用）；
+/// * `brain --exec-endpoint`：连一个**已经在跑**的执行部（可能是别的机器，
+///   也可能是 systemd 管着的常驻进程）。
+///
+/// 以前 `assemble` 只有「起子进程」一条路，于是 `run_brain` 自己写了一段
+/// 「连端点」的代码 —— 两份装配逻辑，一份有记忆召回、一份没有。
+/// 抽成参数后，两条路走的仍是同一个 `assemble`，装配步骤不可能分叉。
+#[derive(Debug, Clone)]
+pub enum ExecSource<'a> {
+    /// 起自己的 `jarvis exec` 子进程（`ExecPlan` 生成参数）。
+    Spawn,
+    /// 连这个端点（`stdio:` / `tcp:` / `unix:` / `http(s)://`）。
+    Endpoint(&'a str),
+}
+
 /// 装配决策部。`tag` 会写进记忆的 `source` 字段（见 [`session_tag`]）。
+///
+/// 执行部一律起子进程 —— 与改造前逐字相同，现有调用方零改动。
 pub async fn assemble(cfg: &AppConfig, cwd: &Path, tag: &str) -> Result<Assembled> {
+    assemble_with(cfg, cwd, tag, ExecSource::Spawn).await
+}
+
+/// 装配决策部，并显式指定执行部来源。
+pub async fn assemble_with(
+    cfg: &AppConfig,
+    cwd: &Path,
+    tag: &str,
+    exec_source: ExecSource<'_>,
+) -> Result<Assembled> {
     use jarvis_brain::orchestrator::{Orchestrator, OrchestratorConfig};
     use jarvis_brain::persona::Persona;
     use jarvis_brain::{LlmClient, StdioExecutor};
@@ -236,17 +268,34 @@ pub async fn assemble(cfg: &AppConfig, cwd: &Path, tag: &str) -> Result<Assemble
     }
 
     let exec_args = exec_plan.args_ref();
-    let exec = Arc::new(
-        StdioExecutor::spawn(
-            std::env::current_exe()
-                .context("取当前可执行文件路径失败")?
-                .to_str()
-                .context("可执行文件路径不是合法 UTF-8")?,
-            &exec_args,
-        )
-        .await
-        .context("连接执行部失败（jarvis exec 起不来）")?,
-    );
+    let exec = match exec_source {
+        ExecSource::Spawn => Arc::new(
+            StdioExecutor::spawn(
+                std::env::current_exe()
+                    .context("取当前可执行文件路径失败")?
+                    .to_str()
+                    .context("可执行文件路径不是合法 UTF-8")?,
+                &exec_args,
+            )
+            .await
+            .context("连接执行部失败（jarvis exec 起不来）")?,
+        ),
+        ExecSource::Endpoint(ep) => {
+            // 端点是「连一个已经在跑的执行部」，所以**不生成启动参数** ——
+            // 那边的白名单/并发是它自己启动时定下的，我们只能接受。
+            // 这里要如实说一句：`, exec_plan` 的值在这条路上不生效。
+            tracing::info!(
+                endpoint = %ep,
+                "按端点连接执行部（本进程不再生成 exec 启动参数）"
+            );
+            let registry = jarvis_proto::transport::TransportRegistry::with_builtins();
+            Arc::new(
+                StdioExecutor::from_endpoint(&registry, ep)
+                    .await
+                    .with_context(|| format!("连接执行部失败: {ep}"))?,
+            )
+        }
+    };
     tracing::info!(
         pid_api = "stdio",
         concurrent = exec.capabilities().max_concurrent,

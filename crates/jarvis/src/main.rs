@@ -25,7 +25,9 @@
 
 mod assemble;
 mod brain_plugins;
+mod brain_stdin;
 mod config_file;
+mod ingress;
 mod openai_compat;
 mod persona_cmd;
 mod server_mode;
@@ -128,6 +130,19 @@ enum Mode {
         /// 而 `--exec-cmd` 会被忽略并 warn。
         #[arg(long)]
         exec_endpoint: Option<String>,
+        /// 从 stdin 接受对话帧（`chat` / `chat_done`），供适配器的
+        /// stdio 传输（`adapters/core/jarvis_adapter/transport.py`）使用。
+        ///
+        /// 不配时行为与改造前**逐字相同**：只做数据层初始化然后等 Ctrl-C。
+        /// 配了之后进程会一直读到 stdin EOF 才退出 —— 从终端直接跑时
+        /// 记得用 `< /dev/null` 或走适配器，否则会立刻退出。
+        ///
+        /// 配置里也可写 `[brain] serve_stdin = true`，命令行优先。
+        #[arg(long)]
+        serve_stdin: bool,
+        /// 对话帧的执行部工作目录（沙箱根）。缺省当前目录。
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
     },
     /// 两者合一
     Run {
@@ -263,20 +278,85 @@ async fn main() -> Result<()> {
         Mode::Brain {
             exec_cmd,
             exec_endpoint,
-        } => run_brain(data_dir, exec_cmd, exec_endpoint).await,
+            serve_stdin,
+            cwd,
+        } => {
+            run_brain(
+                &cfg,
+                data_dir,
+                cwd,
+                exec_cmd,
+                exec_endpoint,
+                // 命令行与配置里任一为真即启用。命令行优先：
+                // 临时试一次不该要求改配置文件。
+                serve_stdin || cfg.brain.serve_stdin,
+            )
+            .await
+        }
         Mode::Run { cwd, timeout } => run_combined(data_dir, cwd, timeout).await,
         Mode::Wired => run_wired(data_dir).await,
         Mode::Doctor => run_doctor(&cfg, config_path.as_deref(), data_dir).await,
         Mode::Chat { cwd } => run_chat(&cfg, cwd).await,
         Mode::Persona { action } => run_persona(&cfg, action),
-        Mode::Serve { bind, cwd } => {
-            server_mode::serve(&cfg, data_dir, &bind, cwd).await
-        }
+        Mode::Serve { bind, cwd } => run_serve(&cfg, data_dir, bind, cwd).await,
         Mode::Index { action } => run_index(&cfg, data_dir, action).await,
         Mode::Team { action } => match action {
             TeamAction::List => run_team_list(&cfg),
         },
     }
+}
+
+/// `jarvis serve`：装配大脑 + 起配置里的所有入口。
+///
+/// # 为什么装配与起入口分开
+///
+/// 入口是**插件**：它们在 [`crate::ingress::run_all`] 之后才被构造，
+/// 而装配只该发生一次。如果每个入口自己装配，多入口部署下就会有两份
+/// 记忆库连接、两套执行部、两套人格 —— 那不是「同一个大脑的多个入口」，
+/// 而是两个大脑。
+///
+/// # 与改造前的兼容
+///
+/// 不写 `[server] ingress` 时入口列表是 `["http"]`，`run_all` 走
+/// 「单入口直接 await」的路径，行为与改造前的 `server_mode::serve`
+/// 逐字相同（包括 Ctrl-C 收尾与执行部 shutdown）。
+///
+/// # 为什么入口名校验放在装配之前
+///
+/// 装配要连 LLM / 打开记忆库 / 起执行部子进程。入口名写错（`grpc`）是
+/// **纯配置错误**，让它等十几秒再报——甚至在没配 api_key 时先报一个
+/// 不相干的错误——会把「改哪一行」这个信息埋掉。
+/// 配置错误必须第一个说话。
+async fn run_serve(
+    cfg: &AppConfig,
+    data_dir: PathBuf,
+    bind: String,
+    cwd: PathBuf,
+) -> Result<()> {
+    let names = cfg.server.ingress_names();
+    let bind = cfg.server.bind_or(&bind).to_string();
+    let env = ingress::IngressEnv {
+        bind,
+        cwd,
+        data_dir,
+    };
+
+    // 先把入口全部构造出来（纯校验，不联网）：未知名字在这里就炸。
+    let ingresses = ingress::build_ingresses(cfg, &env)?;
+    let is_default_http =
+        names == vec!["http".to_string()] && ingresses.len() == 1;
+
+    // 单入口 http 保留旧快路径：`server_mode::serve` → `ingress::http::serve_with`。
+    // 为什么要留：它是 40+ 个测试与「最小部署」文档共同指向的那条路，
+    // 任何在它上面多套的一层（JoinSet、select、额外的 spawn）都只会让
+    // 「Ctrl-C 之后进程多久退出」这类问题多一个变量。
+    if is_default_http {
+        return server_mode::serve(cfg, env.data_dir, &env.bind, env.cwd).await;
+    }
+
+    // 多入口：装配一次，起 N 个。
+    let assembled = assemble::assemble(cfg, &env.cwd, &assemble::session_tag("serve")).await?;
+    ingress::run_all_with(cfg, env, assembled, ingresses).await
 }
 
 /// `jarvis team list`：列出可用智能体。
@@ -686,14 +766,36 @@ async fn run_exec_listen(
 // brain 模式
 // ---------------------------------------------------------------------------
 
+/// `jarvis brain`：只起决策部。
+///
+/// # 两种形态
+///
+/// * **待命**（`serve_stdin = false`，缺省）：做数据层初始化 + 连一次执行部
+///   验证端点可用，然后等 Ctrl-C。行为与改造前逐字相同。
+/// * **stdin 服务**（`serve_stdin = true`）：走 [`brain_stdin::serve`]，
+///   从 stdin 读 `chat` 帧、回 `chat_done`，直到 stdin EOF。
+///
+/// # 为什么「待命」形态还留着
+///
+/// 它是「先确认部署连通性」的现成手段（`jarvis brain --exec-endpoint tcp:...`
+/// 跑一下，连得上就说明端点/白名单/协议都对）。删掉它等于把一次
+/// 廉价的冒烟测试换成「必须起适配器才能验」。
 async fn run_brain(
+    cfg: &AppConfig,
     data_dir: PathBuf,
+    cwd: PathBuf,
     exec_cmd: Option<String>,
     exec_endpoint: Option<String>,
+    serve_stdin: bool,
 ) -> Result<()> {
     ensure_data_dir(&data_dir)?;
 
-    // 决策部需要人格库和记忆库都可用 —— 起不来就是配置问题，直接报错
+    // 决策部需要人格库和记忆库都可用 —— 起不来就是配置问题，直接报错。
+    //
+    // 注意：这两个库只在这里**探一次**（早失败），真正用于对话的那份
+    // 由 `assemble` 自己打开。两处打开的是同一个文件，SQLite 允许多连接，
+    // 所以不是「两套数据」。保留这一步的理由是错误信息：数据目录权限不对时，
+    // 「人格库打开失败」比后面装配阶段的泛化错误好定位得多。
     let persona = PersonaStore::open(data_dir.join("persona.db"))
         .context("人格库打开失败")?;
     let memory = MemoryStore::open(data_dir.join("memory.db"))
@@ -704,6 +806,9 @@ async fn run_brain(
         memories = memory.count().unwrap_or(0),
         "决策部数据层就绪"
     );
+    // 探完就放：后面 `assemble` 会自己再开一次，这里的句柄没有别的用途。
+    drop(persona);
+    drop(memory);
 
     // 端点比命令更明确：端点可以指向一个**已经在跑**的执行部，
     // 而命令只能起新进程。两个都给时按端点走，并把命令忽略的事实说出来 ——
@@ -711,6 +816,20 @@ async fn run_brain(
     if exec_endpoint.is_some() && exec_cmd.is_some() {
         warn!("同时给了 --exec-endpoint 和 --exec-cmd，按端点连接，命令被忽略");
     }
+
+    if serve_stdin {
+        // stdin 服务形态：装配 + 请求循环全在 `brain_stdin` 里。
+        // 这里不再单独「连一次」执行部 —— 装配本身就会连，
+        // 连不上会带着 endpoint 报错。
+        info!(
+            endpoint = ?exec_endpoint,
+            cwd = %cwd.display(),
+            "决策部以 stdin 服务形态启动（对话帧：chat / chat_done）"
+        );
+        return brain_stdin::serve(cfg, cwd, exec_endpoint).await;
+    }
+
+    // ---- 以下为待命形态：与改造前逐字相同 ---- //
 
     match (&exec_endpoint, &exec_cmd) {
         (Some(ep), _) => {
@@ -721,8 +840,10 @@ async fn run_brain(
                 .await
                 .with_context(|| format!("连接执行部失败: {ep}"))?;
             info!(backend = %ep, "执行部连接成功");
-            // 决策部本身不消费用户消息（那是适配器的事），
+            // 待命形态不消费用户消息（那是适配器的事），
             // 这里连上只为验证端点可用，然后保持进程存活等上层接线。
+            // 与改造前一致：句柄到此为止（drop 会杀掉自己起的那个子进程，
+            // 端点连的则由对端自己活着）。
             let _ = exec;
         }
         (None, Some(cmd)) => info!(cmd = %cmd, "决策部将连接外部执行部"),
@@ -732,8 +853,7 @@ async fn run_brain(
     // 决策部本身不监听网络也不读 stdin：它的输入来自调用方（QQ 适配器 / CLI），
     // 输出也是回到调用方。这里保持进程存活，等待上层接线。
     //
-    // 为什么不做成「读 stdin 当用户输入」：那会把决策部绑死在命令行场景，
-    // 而真实部署里用户消息来自 QQ/Telegram 适配器，不是 stdin。
+    // 需要真正收发对话帧时用 `--serve-stdin`（见函数文档）。
     tokio::signal::ctrl_c()
         .await
         .context("等待 Ctrl-C 失败")?;
@@ -1460,6 +1580,70 @@ mod tests {
         assert_eq!(cli.config, Some(PathBuf::from("A:/etc/jarvis.toml")));
         assert_eq!(cli.data_dir, Some(PathBuf::from("A:/dd")));
         assert!(matches!(cli.mode, Mode::Serve { .. }));
+    }
+
+    /// `jarvis brain` 不带任何参数时必须能解析 —— 这是「不配 serve_stdin 时
+    /// 行为逐字不变」的第一道保障：默认值必须让裸调用成立。
+    #[test]
+    fn cli_parses_brain_defaults() {
+        let cli = Cli::try_parse_from(["jarvis", "brain"]).unwrap();
+        match cli.mode {
+            Mode::Brain {
+                exec_cmd,
+                exec_endpoint,
+                serve_stdin,
+                cwd,
+            } => {
+                assert!(exec_cmd.is_none());
+                assert!(exec_endpoint.is_none());
+                // 关键默认：不读 stdin。改了它，所有「起 brain 等 Ctrl-C」
+                // 的部署都会变成「起来就读到 EOF 直接退出」。
+                assert!(!serve_stdin);
+                assert_eq!(cwd, PathBuf::from("."));
+            }
+            other => panic!("解出错误模式: {other:?}"),
+        }
+    }
+
+    /// `--serve-stdin` 与 `--exec-endpoint` 要能一起给（这是适配器的典型姿势）。
+    #[test]
+    fn cli_parses_brain_serve_stdin() {
+        let cli = Cli::try_parse_from([
+            "jarvis",
+            "brain",
+            "--serve-stdin",
+            "--exec-endpoint",
+            "tcp:127.0.0.1:7788",
+            "--cwd",
+            "A:/work",
+        ])
+        .unwrap();
+        match cli.mode {
+            Mode::Brain {
+                exec_endpoint,
+                serve_stdin,
+                cwd,
+                ..
+            } => {
+                assert!(serve_stdin);
+                assert_eq!(exec_endpoint.as_deref(), Some("tcp:127.0.0.1:7788"));
+                assert_eq!(cwd, PathBuf::from("A:/work"));
+            }
+            other => panic!("解出错误模式: {other:?}"),
+        }
+    }
+
+    /// 配置里的 `[brain] serve_stdin = true` 也必须能打开它。
+    #[test]
+    fn brain_section_defaults_serve_stdin_off() {
+        let cfg = config_file::from_toml_str("").unwrap();
+        assert!(!cfg.brain.serve_stdin, "缺省必须关");
+    }
+
+    #[test]
+    fn brain_section_reads_serve_stdin() {
+        let cfg = config_file::from_toml_str("[brain]\nserve_stdin = true\n").unwrap();
+        assert!(cfg.brain.serve_stdin);
     }
 
     #[test]

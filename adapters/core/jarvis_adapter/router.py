@@ -70,9 +70,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping
 
 from .message import IncomingMessage
+from .policies import (
+    DEFAULT_POLICY_CHAIN,
+    KNOWN_POLICY_NAMES,
+    ChainPolicy,
+    DecisionContext,
+    LlmPolicy,
+    ReplyPolicy,
+    build_chain,
+    build_policy,
+    normalize_policy_names,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查，运行期不导入（避免循环导入）
     from .loop_guard import LoopGuard
@@ -185,6 +196,44 @@ class BehaviorConfig:
     default_group_rule: GroupRule = field(default_factory=GroupRule)
     """未列出的群用的默认规则。默认值 = 启用 + 必须 @（与旧行为一致）。"""
 
+    # --- 新增：判定策略链 ---
+
+    reply_policies: tuple[str, ...] = DEFAULT_POLICY_CHAIN
+    """判定策略链，按顺序执行，任一（硬）拒绝即拒绝。
+
+    缺省 = :data:`~jarvis_adapter.policies.DEFAULT_POLICY_CHAIN`，
+    **与改造前 ``decide()`` 的硬编码顺序逐字等价**。不写这一项时行为不变。
+
+    ``llm`` 不能只靠名字出现 —— 它需要注入 ``judge``。要用 LLM 判定，
+    显式构造 :class:`~jarvis_adapter.policies.LlmPolicy` 后用
+    :attr:`custom_policy` 挂上来，再在链里写 ``"llm"``：
+    ::
+
+        cfg = BehaviorConfig(
+            reply_policies=("empty", "bot_self", "llm", "group_fallback"),
+            custom_policy=LlmPolicy(judge=my_judge),
+        )
+    """
+
+    custom_policy: object | None = None
+    """显式注入的策略对象（给 ``llm`` 这类需要依赖的用）。
+
+    用 ``object | None`` 而不是 ``ReplyPolicy | None``：``BehaviorConfig`` 是
+    frozen dataclass，类型注解在运行期不校验，这里放宽是为了不让
+    ``router`` 与 ``policies`` 互相 import 成环。``__post_init__`` 里做真校验。
+    """
+
+    _chain: "ChainPolicy | None" = field(
+        default=None, repr=False, compare=False, hash=False
+    )
+    """编译好的策略链（构造期一次成型，``decide()`` 直接跑）。
+
+    为什么存在配置对象上而不是每次 ``decide()`` 现组：``decide()`` 每条消息
+    都调一次，现组一条 8 段链等于每条消息多分配 8 个对象。
+    ``compare=False`` 让它不影响 ``BehaviorConfig() == BehaviorConfig()`` ——
+    既有 1000+ 个测试里大量用相等断言比较配置。
+    """
+
     def __post_init__(self) -> None:
         if self.max_reply_chars < 1:
             raise ValueError(f"max_reply_chars 至少为 1，收到 {self.max_reply_chars}")
@@ -227,6 +276,57 @@ class BehaviorConfig:
                 "default_group_rule 必须是 GroupRule，"
                 f"收到 {type(self.default_group_rule).__name__}"
             )
+
+        # 判定策略链：归一 + 校验。
+        # 放在 ``__post_init__`` 里而不是到 ``decide()`` 里再查：配置写错
+        # 必须在构造期就炸，否则表现为「bot 不回消息」，而配置看起来完全正常。
+        names = normalize_policy_names(self.reply_policies)
+        if "llm" in names and self.custom_policy is None:
+            raise ValueError(
+                "reply_policies 含 'llm'，但没有给 custom_policy="
+                "（LlmPolicy 需要注入 judge，无法按名字白手起家）"
+            )
+        if self.custom_policy is not None:
+            from .policies import ReplyPolicy as _ReplyPolicy
+
+            if not isinstance(self.custom_policy, _ReplyPolicy):
+                raise TypeError(
+                    "custom_policy 必须是 ReplyPolicy 实例，"
+                    f"收到 {type(self.custom_policy).__name__}"
+                )
+            custom_name = self.custom_policy.name
+            if custom_name not in names:
+                raise ValueError(
+                    f"custom_policy 的名字 {custom_name!r} 不在 reply_policies "
+                    f"{list(names)} 里 —— 注入了却不启用，说明配置写漏了"
+                )
+            if custom_name in KNOWN_POLICY_NAMES and custom_name != "llm":
+                raise ValueError(
+                    f"custom_policy 不能用内置策略名 {custom_name!r}（会与内置实现撞名）"
+                )
+        # 链里每一项都必须能造出实例：``llm`` 靠 custom_policy，
+        # 其余靠 builtin。这里提前跑一遍，把「名字对但没有实现」挡在构造期。
+        for name in names:
+            if name == "llm":
+                continue
+            build_policy(name)
+        object.__setattr__(self, "reply_policies", names)
+
+        # 构造期把链编译好。``decide()`` 里只做一次 dict 查找。
+        # custom_policy 非空时由 build_chain 把它替换进对应位置。
+        chain = build_chain(names, custom=self.custom_policy)  # type: ignore[arg-type]
+        object.__setattr__(self, "_chain", chain)
+
+    def policy_chain(self) -> "ChainPolicy":
+        """取编译好的策略链。``decide()`` 的唯一入口。
+
+        ``_chain`` 为 ``None`` 只会发生在有人绕过 ``__post_init__`` 硬造对象时
+        （比如 ``object.__new__``）；这种情况现组一条，不崩。
+        """
+        chain = self._chain
+        if chain is None:  # pragma: no cover - 只在非常规构造下走到
+            chain = build_chain(self.reply_policies)
+        return chain
 
     # -- 语音策略 ---------------------------------------------------------- #
 
@@ -302,6 +402,22 @@ class SkipReason(str, Enum):
     GROUP_NOT_MENTIONED = "group_not_mentioned"
     """群聊里既没点名、也没指令前缀、也没开全量响应。"""
 
+    LLM_DECLINED = "llm_declined"
+    """LLM 判定策略认为「这条不是在跟我说话」。
+
+    与 :attr:`GROUP_NOT_MENTIONED` 分开：一个是模型的主观判断，一个是
+    规则的事实。混在一起后，指标里看不出「到底是群里没人叫我，
+    还是模型觉得没人叫我」——而这两件事的处置方式完全不同。
+    """
+
+    NOT_MATCHED = "not_matched"
+    """策略链走完，没有任何策略认领这条消息。
+
+    正常情况下不该出现（缺省链的 ``group_fallback`` 有兜底）。
+    出现即意味着**自定义链**少了一个兜底策略 —— 这是配置错误，
+    但比「静默不回」好：日志里至少能看见这句话。
+    """
+
 
 @dataclass(frozen=True, slots=True)
 class Decision:
@@ -314,6 +430,29 @@ class Decision:
     skip_reason: SkipReason | None = None
     """机器可读的跳过原因。``should_reply=True`` 时为 ``None``。"""
 
+    soft: bool = False
+    """这是不是**软拒绝**（兜底默认值，而不是禁令）。
+
+    只有 ``should_reply=False`` 时有意义。软拒绝在链里可以被前面的
+    「接受」让位（见 :class:`~jarvis_adapter.policies.ChainPolicy`）；
+    硬拒绝则无条件赢。
+
+    对单个策略的调用方（不组链）它没有额外含义，可以忽略 ——
+    所以加这个字段不改变任何既有行为。
+    """
+
+    def __post_init__(self) -> None:
+        # 空理由会让「为什么没回」的排查变成猜谜。构造期就挡住，
+        # 而不是等到日志里出现一条 `reason=` 才被发现。
+        if not str(self.reason or "").strip():
+            raise ValueError("Decision.reason 不能为空 —— 日志要能看出为什么")
+        if self.should_reply and self.skip_reason is not None:
+            raise ValueError("should_reply=True 时 skip_reason 必须为 None")
+        if not self.should_reply and self.skip_reason is None:
+            raise ValueError("should_reply=False 时 skip_reason 必须有值（机器可读原因）")
+        if self.should_reply and self.soft:
+            raise ValueError("soft 只对 skip 有意义；接受不能是软的")
+
     def __bool__(self) -> bool:
         return self.should_reply
 
@@ -322,8 +461,12 @@ class Decision:
         return cls(should_reply=True, reason=reason, skip_reason=None)
 
     @classmethod
-    def skip(cls, reason: str, skip_reason: SkipReason) -> "Decision":
-        return cls(should_reply=False, reason=reason, skip_reason=skip_reason)
+    def skip(
+        cls, reason: str, skip_reason: SkipReason, *, soft: bool = False
+    ) -> "Decision":
+        return cls(
+            should_reply=False, reason=reason, skip_reason=skip_reason, soft=soft
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -337,8 +480,15 @@ def decide(
     *,
     bot_self_id: str = "",
     loop_guard: "LoopGuard | None" = None,
+    member: object | None = None,
+    recent: tuple[IncomingMessage, ...] = (),
 ) -> Decision:
     """判断这条消息要不要交给 Jarvis。
+
+    实现已改为「跑一遍配置里的策略链」（见 :mod:`jarvis_adapter.policies`）。
+    不配 ``core.behavior.reply_policies`` 时用 :data:`DEFAULT_POLICY_CHAIN`，
+    **与改造前的硬编码 if 逐字等价**（``tests/test_reply_policies.py`` 的
+    ``TestEquivalence`` 用同一批消息跑两遍比对）。
 
     ``bot_self_id`` 是机器人自己的 id。传空串表示「本插件没有自报 id 的机制」，
     这时自消息判断被跳过——这是有意的降级：宁可漏挡一次，也不能因为
@@ -348,53 +498,24 @@ def decide(
     传实例时，**每次调用都会往它里面记一笔到达时间**，所以它是有状态的；
     线程安全由 ``LoopGuard`` 自己保证。
 
+    ``member`` / ``recent`` 只给自定义策略用（按角色定制、LLM 判定）。
+    规则类策略一律忽略它们，不传时行为与改造前完全一致。
+
     参数顺序与关键字化：``bot_self_id`` / ``loop_guard`` 都是 keyword-only，
     防止调用方写成 ``decide(msg, cfg, "123")`` 时把消息 id 当成了 bot id。
     """
-    # 1. 空正文。放第一，因为它是「消息本身没问题，只是没内容」。
-    if not msg.text.strip():
-        return Decision.skip("空消息", SkipReason.EMPTY)
-
-    # 2. 自己发的。放第二，因为它是所有适配器最致命的漏判。
-    if bot_self_id and msg.user_id == bot_self_id:
-        return Decision.skip("自己发的消息", SkipReason.BOT_SELF)
-
-    # 3. 显式拉黑。优先级高于一切「允许」，否则「拉黑了但群里开了全量」会漏。
-    if msg.user_id in cfg.deny_from:
-        return Decision.skip("在拒绝列表", SkipReason.DENIED)
-
-    # 4. 私聊：白名单（空 = 全部允许）+ 循环保护。
-    if not msg.is_group:
-        if cfg.allow_from and msg.user_id not in cfg.allow_from:
-            return Decision.skip("不在允许列表", SkipReason.NOT_ALLOWED)
-        if loop_guard is not None and loop_guard.is_looping(msg):
-            return Decision.skip("循环保护触发", SkipReason.LOOP)
-        return Decision.reply("私聊")
-
-    # 5. 群规则：未列出的群用默认规则（默认 = 启用 + 必须 @，与旧行为一致）。
-    rule = cfg.group_rules.get(msg.channel_id, cfg.default_group_rule)
-    if not rule.enabled:
-        return Decision.skip("该群已禁用", SkipReason.GROUP_DISABLED)
-
-    # 6. 循环保护。放在点名之前：循环里的消息几乎必然带 @，
-    #    先判 @ 就永远拦不住「互相 @」的两个 bot。
-    if loop_guard is not None and loop_guard.is_looping(msg):
-        return Decision.skip("循环保护触发", SkipReason.LOOP)
-
-    # 7. 群聊里被点名（@ / 回复 bot / 命中昵称，由插件算好）。
-    if msg.mentions_me:
-        return Decision.reply("被点名")
-
-    # 8. 群聊里带指令前缀（/help、!ping 之类）。
-    if msg.is_command:
-        return Decision.reply("指令前缀")
-
-    # 9. 该群配了「不要求 @」，或全局开了「群全量响应」。
-    if not rule.require_mention or cfg.group_respond_all:
-        return Decision.reply("群全量响应")
-
-    # 10. 都不满足：群里随便聊天，不插嘴。
-    return Decision.skip("群聊未点名", SkipReason.GROUP_NOT_MENTIONED)
+    chain = cfg.policy_chain()
+    ctx = DecisionContext(
+        msg=msg,
+        config=cfg,
+        loop_guard=loop_guard,
+        member=member,  # type: ignore[arg-type]
+        recent=recent,
+        bot_self_id=bot_self_id,
+    )
+    d = chain.decide(ctx)
+    assert d is not None, "ChainPolicy 永不弃权（至少有 NOT_MATCHED 兜底）"
+    return d
 
 
 # --------------------------------------------------------------------------- #
@@ -499,11 +620,14 @@ def _pack(atoms: list[str], limit: int) -> list[str]:
 
 
 __all__ = [
+    "DEFAULT_POLICY_CHAIN",
     "DEFAULT_VOICE_REPLY",
     "VOICE_REPLY_MODES",
     "BehaviorConfig",
     "Decision",
+    "DecisionContext",
     "GroupRule",
+    "ReplyPolicy",
     "SkipReason",
     "decide",
     "split_text",

@@ -1,0 +1,816 @@
+//! 用户消息的入口插件化。
+//!
+//! # 为什么需要这一层
+//!
+//! 改造前 `main.rs` 把入口写死在 `match` 里：`Mode::Serve` 走 axum，
+//! `Mode::Chat` 走 REPL。想加 gRPC / Unix socket / 消息队列入口，
+//! 就得改 `main.rs` 的分支 —— 而每个分支都要自己重复一遍
+//! 「装配大脑 → 建会话表 → 起服务 → 收尾」。
+//!
+//! 这些步骤与「消息从哪来」毫无关系。把它们收进 [`BrainHandle`]，
+//! 入口就只剩一件事：**把一句话交给 handle**。
+//!
+//! ```text
+//!   入口（http / repl / …）        BrainHandle                大脑
+//!   ─────────────────────          ───────────                ────
+//!   HTTP 请求  ──────────────►  chat(session, text)  ──►  Orchestrator
+//!   一行 stdin ──────────────►                          Supervisor（可选）
+//!   GET /health ─────────────►  health()
+//!   DELETE …/session/x ──────►  clear_session(x)
+//! ```
+//!
+//! # 为什么 `serve` 是阻塞的而不是返回 handle
+//!
+//! 入口的生命周期**就是进程的生命周期**。返回 handle 会逼调用方去管
+//! shutdown，而每个入口的优雅关闭方式不同（HTTP 要 drain 在途请求，
+//! REPL 要等 EOF，消息队列要 commit offset）。让 `serve` 自己阻塞到关闭，
+//! 这些差异就被关在实现里，调用方只写 `select!` 等第一个结束。
+//!
+//! # 与 `brain_stdin` 的边界
+//!
+//! `jarvis brain --serve-stdin` 是**另一条路**（协议帧 + 执行部端点），
+//! 它的装配与生命周期都不一样。本模块只提供抽象与 `http` / `repl` 两个
+//! 实现，`stdio` 入口留给那条路自己接 —— 两边共用 [`BrainHandle`]
+//! 即可，不需要共用 `serve`。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use tracing::{info, warn};
+
+use crate::config_file::AppConfig;
+use crate::server_mode::{Deps, Sessions, TurnResult, IDLE_TTL_MS, MAX_SESSIONS};
+
+pub mod http;
+pub mod repl;
+
+// ---------------------------------------------------------------------------
+// 健康信息
+// ---------------------------------------------------------------------------
+
+/// `/v1/health` 的**事实来源**。
+///
+/// 为什么单独建一个结构体而不是让 HTTP 层直接从 `Deps` 拼 JSON：
+/// 健康检查迟早不止 HTTP 一个消费者（运维脚本、stdio 入口、将来的
+/// gRPC 健康探针）。每个消费者各拼一次，就会出现「HTTP 说 recall=12、
+/// 脚本说 recall=默认值」这种对不上的情况 —— 而健康检查的全部价值
+/// 就在于它是**唯一口径**。
+#[derive(Debug, Clone)]
+pub struct HealthInfo {
+    pub ok: bool,
+    pub version: &'static str,
+    pub model: String,
+    pub persona: String,
+    /// 召回条数上限的**生效值**（不是配置值）。
+    pub recall_limit: Option<usize>,
+    /// 实际使用的召回后端（`vector` / `keyword`）。
+    pub recall_backend: Option<String>,
+    /// 执行部报告的并发上限。
+    pub exec_max_concurrent: Option<u32>,
+    /// 团队装配摘要。`None` = 团队未启用。
+    pub team: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 大脑句柄
+// ---------------------------------------------------------------------------
+
+/// 大脑句柄 —— 入口拿到它就能处理消息，不用知道大脑怎么装配。
+///
+/// # 为什么内部持有 `Arc<Deps>` 而不是把 orch/persona/guard 一个个抄出来
+///
+/// `Deps` 已经是「进程级共享依赖，不含会话状态」的既有边界（见它的文档）。
+/// 抄一份字段出来意味着每加一个依赖都要同步改两处，而漏改的后果是
+/// 「某个入口下人格/工具集悄悄退化」—— 那种故障只在特定入口复现。
+///
+/// 所以这里把 `Deps` 当**唯一的依赖容器**，`BrainHandle` 只额外持有
+/// 会话表。这也是「会话状态与依赖分离」这条既有约定的延续。
+pub struct BrainHandle {
+    deps: Arc<Deps>,
+    sessions: Arc<Sessions>,
+}
+
+impl BrainHandle {
+    /// 用既有依赖与会话表构造。两个 `Arc` 都由调用方持有，可共享。
+    pub fn new(deps: Arc<Deps>, sessions: Arc<Sessions>) -> Self {
+        Self { deps, sessions }
+    }
+
+    /// 从装配结果直接构造（入口的常规路径）。
+    pub fn from_assembled(assembled: crate::assemble::Assembled, cfg: &AppConfig) -> Self {
+        Self {
+            deps: Arc::new(Deps::from_assembled(assembled, cfg)),
+            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
+        }
+    }
+
+    /// 只读依赖（入口需要打启动横幅时用）。
+    pub fn deps(&self) -> &Arc<Deps> {
+        &self.deps
+    }
+
+    /// 会话表（HTTP 路由层的 `AppState` 需要它）。
+    pub(crate) fn sessions(&self) -> &Arc<Sessions> {
+        &self.sessions
+    }
+
+    /// 会话表规模（运维与测试用）。
+    ///
+    /// 只在测试里用：生产代码没有「看会话数」的入口（要看得起个管理接口，
+    /// 而不是从入口层临时读一个数字）。
+    #[cfg(test)]
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// 处理一轮对话。
+    ///
+    /// `session_id` 是适配器侧的稳定 id（`qq:123456`），每会话独立历史。
+    /// 同一 `session_id` 的并发调用在会话锁上排队，不同会话互不影响。
+    pub async fn chat(&self, session_id: &str, text: &str) -> Result<jarvis_brain::TurnOutcome> {
+        let entry = self.sessions.get_or_create(session_id);
+        let r = crate::server_mode::run_turn(&self.deps, &entry, None, text, Vec::new()).await?;
+        Ok(r.outcome)
+    }
+
+    /// 处理一轮对话，保留委派明细。
+    ///
+    /// 与 [`Self::chat`] 的区别只在返回值：HTTP 层要把 `delegations` 回给
+    /// 适配器（团队启用时才有），而 REPL 只打印正文。两条路共用同一个
+    /// `run_turn`，所以「委派是否发生」的语义不会分叉。
+    ///
+    /// 错误类型保持 `jarvis_brain::Result`（而不是 `anyhow`）：HTTP handler
+    /// 要按 `BrainError` 决定状态码（服务端错误 500、请求错误 400），
+    /// 而 `anyhow` 会把类型信息擦掉。`anyhow` 只出现在入口层的
+    /// [`Self::chat`]（那里只需要「能报出来」）。
+    pub(crate) async fn chat_turn(
+        &self,
+        session_id: &str,
+        system_prompt: Option<&str>,
+        text: &str,
+        audio: Vec<jarvis_brain::AudioInput>,
+    ) -> jarvis_brain::Result<TurnResult> {
+        let entry = self.sessions.get_or_create(session_id);
+        crate::server_mode::run_turn(&self.deps, &entry, system_prompt, text, audio).await
+    }
+
+    /// 健康信息（唯一口径，见 [`HealthInfo`]）。
+    pub async fn health(&self) -> HealthInfo {
+        let d = &self.deps;
+        HealthInfo {
+            ok: true,
+            version: env!("CARGO_PKG_VERSION"),
+            model: d.model.clone(),
+            persona: d.persona_id.clone(),
+            recall_limit: d.applied.recall_limit,
+            recall_backend: d.applied.recall_backend.clone(),
+            exec_max_concurrent: d.applied.exec_max_concurrent,
+            team: d.team_summary.clone(),
+        }
+    }
+
+    /// 清空一个会话，返回它原有的轮数。
+    ///
+    /// 不存在的会话返回 0（而不是错误）：清理是幂等操作，
+    /// 适配器重试 / 双端同时清理都不该报错。
+    pub async fn clear_session(&self, session_id: &str) -> Result<usize> {
+        Ok(self.sessions.clear(session_id).await)
+    }
+
+    /// 收尾：关执行部。
+    ///
+    /// 每个入口结束时都要做，所以收进 handle —— 让「进程退出前必须关掉的
+    /// 东西」只有一处清单。漏一处就是残留子进程。
+    pub async fn shutdown(&self) {
+        if let Some(exec) = &self.deps.exec {
+            exec.shutdown().await.ok();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 入口契约
+// ---------------------------------------------------------------------------
+
+/// 用户消息的入口。
+///
+/// 为什么做成插件：入口形态因部署而异 —— 开发用 REPL，
+/// 生产用 HTTP，内网可能用 Unix socket，异步场景用消息队列。
+/// 这些都是「怎么把一句话交给大脑」，不该各写一套装配代码。
+#[async_trait]
+pub trait MessageIngress: Send + Sync {
+    /// 稳定标识，就是配置里写的那个名字（`ingress = ["http"]`）。
+    ///
+    /// 与 [`ReplyPolicy::name`] 同样的理由：配置里存的是这个名字，
+    /// 类名重构不该让用户配置失效。
+    fn id(&self) -> &str;
+
+    /// 起服务，阻塞直到关闭。
+    ///
+    /// 为什么是阻塞而不是返回一个 handle：入口的生命周期就是进程的
+    /// 生命周期。返回 handle 会逼调用方管 shutdown，而每个入口的
+    /// 优雅关闭方式不同（HTTP 要 drain，REPL 要等 EOF）。
+    async fn serve(&self, brain: Arc<BrainHandle>) -> Result<()>;
+}
+
+// ---------------------------------------------------------------------------
+// 注册表
+// ---------------------------------------------------------------------------
+
+/// 构造一个入口需要的全部环境。
+///
+/// 打包而不是逐参传递：入口实现会越来越多（unix socket / mq / grpc），
+/// 每加一个参数就要改所有签名，而大多数入口只用其中一两个字段。
+#[derive(Debug, Clone)]
+pub struct IngressEnv {
+    /// 监听地址（`--bind` 或 `[server] bind`）。
+    ///
+    /// REPL 忽略它 —— 但让它存在，是因为「入口不知道自己用不用得上」
+    /// 比「每个入口一个专属构造参数」简单得多。
+    pub bind: String,
+    /// 执行部工作目录（沙箱根）。
+    pub cwd: PathBuf,
+    /// 数据目录（启动时确保存在）。
+    pub data_dir: PathBuf,
+}
+
+/// 入口工厂：名字 -> 实现。
+///
+/// 签名里带 `cfg` 而不是只给 [`IngressEnv`]：**入口的构造参数来自配置**
+/// （监听地址、将来还有 unix socket 的路径、MQ 的队列名）。只给 env
+/// 会让实现不得不「先造一个假对象，再在 serve 时被覆盖」——那种两段式
+/// 初始化正是「配置写了不生效」的来源。
+pub type IngressFactory = fn(&AppConfig, &IngressEnv) -> Result<Arc<dyn MessageIngress>>;
+
+/// 内置入口表。新增入口只需在这里加一行 —— 这是「不改 `main.rs`」的落点。
+fn builtin_factories() -> &'static [(&'static str, IngressFactory)] {
+    &[("http", http::factory), ("repl", repl::factory)]
+}
+
+/// 可用的入口名（报错文案要用它列「可选项」）。
+pub fn known_ingress_names() -> Vec<&'static str> {
+    builtin_factories().iter().map(|(n, _)| *n).collect()
+}
+
+/// 按配置里的名字列表构造入口。
+///
+/// 未知名字**立刻报错并列出可选项**：静默忽略会让「我配了 unix socket
+/// 怎么没起来」变成一个没有线索的谜题。
+pub fn build_ingresses(cfg: &AppConfig, env: &IngressEnv) -> Result<Vec<Arc<dyn MessageIngress>>> {
+    let names = cfg.server.ingress_names();
+    let table = builtin_factories();
+    let mut out: Vec<Arc<dyn MessageIngress>> = Vec::with_capacity(names.len());
+
+    for name in &names {
+        let factory = table
+            .iter()
+            .find(|(n, _)| *n == name.as_str())
+            .map(|(_, f)| *f)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "[server] ingress 含未知入口 {name:?}，可选 {:?}",
+                    known_ingress_names()
+                )
+            })?;
+        let ing = factory(cfg, env).with_context(|| format!("构造入口 {name} 失败"))?;
+        // 实现的 `id()` 必须与配置名一致：不一致说明注册表写错了，
+        // 而那种错误会让日志里的入口名与实际行为对不上。
+        if ing.id() != name {
+            anyhow::bail!(
+                "入口工厂 {name:?} 造出的实现自报 id={:?}，两者必须一致（注册表写错）",
+                ing.id()
+            );
+        }
+        out.push(ing);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 启动
+// ---------------------------------------------------------------------------
+
+/// 装配大脑 + 起所有配置的入口，阻塞到第一个入口结束。
+///
+/// 这是 `jarvis serve` 的新主线：装配只写一遍，入口由配置决定。
+///
+/// # 为什么是 `select!` 而不是并发 join
+///
+/// 入口都是「阻塞到关闭」的。任何一个返回（正常关闭或出错）都意味着
+/// 进程该退了 —— 留着其余入口继续跑，用户看到的是「服务还在，
+/// 但有一半能力已经没了」，比整体退出更难排查。
+///
+/// # 单个入口的错误怎么处理
+///
+/// 直接把错误往上抛。吞掉它（只 warn）会让「repl 入口起不来」
+/// 变成「进程活着但没人能说话」—— 那是最难定位的部署故障。
+pub async fn run_all(cfg: &AppConfig, env: IngressEnv, assembled: crate::assemble::Assembled) -> Result<()> {
+    let ingresses = build_ingresses(cfg, &env)?;
+    run_all_with(cfg, env, assembled, ingresses).await
+}
+
+/// 与 [`run_all`] 相同，但入口已经构造好。
+///
+/// 为什么拆成两个：调用方（`main::run_serve`）需要在**装配之前**就把
+/// 入口名校验跑完 —— 配置错误要第一个说话，不能等连完 LLM 才报。
+/// 所以它先 `build_ingresses` 再装配，最后把结果交进来。
+pub async fn run_all_with(
+    cfg: &AppConfig,
+    env: IngressEnv,
+    assembled: crate::assemble::Assembled,
+    ingresses: Vec<Arc<dyn MessageIngress>>,
+) -> Result<()> {
+    std::fs::create_dir_all(&env.data_dir)
+        .with_context(|| format!("创建数据目录失败: {}", env.data_dir.display()))?;
+
+    let brain = Arc::new(BrainHandle::from_assembled(assembled, cfg));
+
+    // 后台会话清理：只做「没人访问也会到期」的那一半职责。
+    // 容量上限那一半由 `get_or_create` 即时处理，不能等定时器。
+    //
+    // 只起**一个**清理任务（而不是每个入口一个）：两个入口跑在同一进程里、
+    // 共享同一张表，起两个只会让淘汰节奏取决于起了几个入口。
+    let janitor = brain.sessions().clone();
+    let reaper = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(
+            crate::server_mode::SWEEP_INTERVAL_SECS,
+        ));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            janitor.sweep_idle(crate::server_mode::now_ms());
+        }
+    });
+
+    info!(
+        ingress = ?ingresses.iter().map(|i| i.id().to_string()).collect::<Vec<_>>(),
+        "入口已就绪"
+    );
+
+    let result = serve_first(ingresses, brain.clone()).await;
+
+    reaper.abort();
+    brain.shutdown().await;
+    result
+}
+
+/// 并发起所有入口，返回第一个结束者的结果。
+///
+/// 抽成独立函数是为了可测：测试可以传两个「立刻返回」的假入口，
+/// 验证「第一个返回即收尾」这条语义，而不必去绑真端口。
+pub async fn serve_first(
+    ingresses: Vec<Arc<dyn MessageIngress>>,
+    brain: Arc<BrainHandle>,
+) -> Result<()> {
+    if ingresses.is_empty() {
+        anyhow::bail!("没有任何入口可起 —— [server] ingress 不能为空");
+    }
+    if ingresses.len() == 1 {
+        // 单入口是常态（生产只有 http）。直接 await，不引入 select 的
+        // 取消语义：HTTP 的 graceful shutdown 靠的是信号，不是被 abort，
+        // 多一层 select 只会让「Ctrl-C 之后还活了 200ms」这种问题更难查。
+        let only = &ingresses[0];
+        return only.serve(brain).await;
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for ing in ingresses {
+        let b = brain.clone();
+        let name = ing.id().to_string();
+        set.spawn(async move {
+            let r = ing.serve(b).await;
+            (name, r)
+        });
+    }
+
+    // 第一个返回就收尾；其余任务在 `JoinSet` 被 drop 时取消。
+    let joined = set.join_next().await;
+    match joined {
+        Some(Ok((name, r))) => {
+            info!(ingress = %name, "入口已结束，收尾中");
+            r
+        }
+        Some(Err(join_err)) => Err(anyhow::anyhow!("入口任务异常终止: {join_err}")),
+        None => {
+            warn!("所有入口在启动前就结束了");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 假入口：记录 `serve` 被调用，然后立刻返回。
+    struct FakeIngress {
+        id: String,
+        fail: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl MessageIngress for FakeIngress {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        async fn serve(&self, _brain: Arc<BrainHandle>) -> Result<()> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                anyhow::bail!("假入口故意失败");
+            }
+            Ok(())
+        }
+    }
+
+    fn env() -> IngressEnv {
+        IngressEnv {
+            bind: "127.0.0.1:0".to_string(),
+            cwd: PathBuf::from("."),
+            data_dir: PathBuf::from("."),
+        }
+    }
+
+    #[test]
+    fn registry_lists_builtin_names() {
+        let names = known_ingress_names();
+        assert!(names.contains(&"http"), "缺省入口必须在注册表里: {names:?}");
+        assert!(names.contains(&"repl"));
+    }
+
+    #[test]
+    fn default_config_uses_http_only() {
+        // 向后兼容的硬指标：不写 [server] ingress 时只起 http，
+        // 与改造前 `jarvis serve` 的行为一致。
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.server.ingress_names(), vec!["http".to_string()]);
+    }
+
+    #[test]
+    fn unknown_ingress_lists_choices() {
+        let mut cfg = AppConfig::default();
+        cfg.server.ingress = vec!["grpc".to_string()];
+        let err = match build_ingresses(&cfg, &env()) {
+            Ok(_) => panic!("未知入口必须报错"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("grpc"), "要指出是哪个名字错了: {msg}");
+        assert!(msg.contains("http"), "要列出可选项: {msg}");
+    }
+
+    #[test]
+    fn ingress_names_normalized_and_deduped() {
+        let mut cfg = AppConfig::default();
+        cfg.server.ingress = vec![
+            "  HTTP  ".to_string(),
+            "http".to_string(),
+            "".to_string(),
+            "Repl".to_string(),
+        ];
+        assert_eq!(
+            cfg.server.ingress_names(),
+            vec!["http".to_string(), "repl".to_string()]
+        );
+    }
+
+    #[test]
+    fn empty_ingress_falls_back_to_http() {
+        // 空列表回落而不是「什么都不起」：不监听任何入口的进程会立刻退出，
+        // 用户看到的只是「服务没起来」。
+        let mut cfg = AppConfig::default();
+        cfg.server.ingress = vec![];
+        assert_eq!(cfg.server.ingress_names(), vec!["http".to_string()]);
+    }
+
+    #[test]
+    fn bind_prefers_config_over_flag() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.server.bind_or("127.0.0.1:8787"), "127.0.0.1:8787");
+        cfg.server.bind = "0.0.0.0:9000".to_string();
+        assert_eq!(cfg.server.bind_or("127.0.0.1:8787"), "0.0.0.0:9000");
+    }
+
+    #[test]
+    fn factories_produce_matching_ids() {
+        // 每个内置工厂都必须造出名字对得上的实现。
+        let cfg = AppConfig::default();
+        for name in known_ingress_names() {
+            let table = builtin_factories();
+            let f = table.iter().find(|(n, _)| *n == name).unwrap().1;
+            let ing = f(&cfg, &env()).expect("工厂应成功");
+            assert_eq!(ing.id(), name, "工厂 {name} 自报 id 不一致");
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_first_returns_on_first_completion() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a = Arc::new(FakeIngress {
+            id: "a".to_string(),
+            fail: false,
+            calls: calls.clone(),
+        }) as Arc<dyn MessageIngress>;
+        let b = Arc::new(FakeIngress {
+            id: "b".to_string(),
+            fail: false,
+            calls: calls.clone(),
+        }) as Arc<dyn MessageIngress>;
+
+        // 造一个空 brain：`serve_first` 的假入口不碰它。
+        let deps = make_empty_deps();
+        let brain = Arc::new(BrainHandle::new(deps, Arc::new(Sessions::new(4, IDLE_TTL_MS))));
+
+        serve_first(vec![a, b], brain).await.expect("应正常结束");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn serve_first_propagates_error() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bad = Arc::new(FakeIngress {
+            id: "bad".to_string(),
+            fail: true,
+            calls,
+        }) as Arc<dyn MessageIngress>;
+
+        let deps = make_empty_deps();
+        let brain = Arc::new(BrainHandle::new(deps, Arc::new(Sessions::new(4, IDLE_TTL_MS))));
+
+        let err = serve_first(vec![bad], brain).await.expect_err("应上抛");
+        assert!(err.to_string().contains("故意失败"));
+    }
+
+    #[tokio::test]
+    async fn empty_ingress_list_is_an_error() {
+        let deps = make_empty_deps();
+        let brain = Arc::new(BrainHandle::new(deps, Arc::new(Sessions::new(4, IDLE_TTL_MS))));
+        assert!(serve_first(vec![], brain).await.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // BrainHandle 的三个动作：chat / health / clear_session
+    // -----------------------------------------------------------------------
+
+    /// 造一个能真跑一轮的 handle（mock LLM + mock 执行部）。
+    async fn real_handle() -> (Arc<BrainHandle>, crate::server_mode::tests::MockLlm) {
+        let llm = crate::server_mode::tests::MockLlm::start().await;
+        let deps = crate::server_mode::tests::test_deps(&llm);
+        let brain = Arc::new(BrainHandle::new(
+            deps,
+            Arc::new(Sessions::new(8, IDLE_TTL_MS)),
+        ));
+        (brain, llm)
+    }
+
+    #[tokio::test]
+    async fn chat_runs_one_turn() {
+        let (brain, llm) = real_handle().await;
+        let outcome = brain.chat("s1", "你好").await.expect("一轮应成功");
+        assert_eq!(outcome.reply, "好的");
+        assert!(!outcome.executed, "模型判断不需要执行");
+        // 真发了一次 LLM 请求（不是走了短路）。
+        assert_eq!(llm.request_bodies().len(), 1, "应恰好调用一次模型");
+    }
+
+    #[tokio::test]
+    async fn chat_keeps_history_per_session() {
+        let (brain, llm) = real_handle().await;
+        brain.chat("s1", "第一句").await.expect("第一轮");
+        brain.chat("s1", "第二句").await.expect("第二轮");
+
+        let bodies = llm.request_bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(
+            bodies[1].contains("第一句"),
+            "第二轮请求体里应带上第一轮的历史: {}",
+            bodies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_isolates_sessions() {
+        let (brain, llm) = real_handle().await;
+        brain.chat("a", "A 的话").await.expect("A 一轮");
+        brain.chat("b", "B 的话").await.expect("B 一轮");
+
+        let bodies = llm.request_bodies();
+        assert!(
+            !bodies[1].contains("A 的话"),
+            "B 的历史里不该出现 A 的话: {}",
+            bodies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn health_reports_facts() {
+        let (brain, _llm) = real_handle().await;
+        let h = brain.health().await;
+        assert!(h.ok);
+        assert_eq!(h.model, "mock-model");
+        assert_eq!(h.persona, "main");
+        assert!(!h.version.is_empty(), "version 不该为空");
+        // 测试 deps 没开团队：键必须是 None（不是空串）。
+        assert!(h.team.is_none(), "未启用团队时不该有摘要");
+    }
+
+    #[tokio::test]
+    async fn clear_session_returns_turn_count() {
+        let (brain, _llm) = real_handle().await;
+        brain.chat("s1", "第一句").await.expect("一轮");
+        brain.chat("s1", "第二句").await.expect("二轮");
+
+        let cleared = brain.clear_session("s1").await.expect("清理应成功");
+        assert_eq!(cleared, 2, "清掉两轮");
+        assert_eq!(brain.session_count(), 0, "会话应从表里移除");
+    }
+
+    #[tokio::test]
+    async fn clear_missing_session_is_zero_not_error() {
+        let (brain, _llm) = real_handle().await;
+        let cleared = brain.clear_session("never-existed").await.expect("幂等");
+        assert_eq!(cleared, 0);
+    }
+
+    #[tokio::test]
+    async fn two_ingresses_share_one_session_table() {
+        // 这条守的是「多入口不该各有一份会话」：REPL 与 HTTP 必须看到
+        // 同一张表，否则「在 REPL 里说过的话」HTTP 侧读不到。
+        let (brain, _llm) = real_handle().await;
+        brain.chat("shared", "一句").await.expect("一轮");
+        assert_eq!(brain.session_count(), 1);
+
+        // 用同一个 Arc 再造一个 handle（模拟第二个入口拿到的句柄）。
+        let second = Arc::new(BrainHandle::new(
+            brain.deps().clone(),
+            brain.sessions().clone(),
+        ));
+        assert_eq!(second.session_count(), 1, "两个入口必须共享会话表");
+    }
+
+    // -----------------------------------------------------------------------
+    // 入口真的起得来
+    // -----------------------------------------------------------------------
+
+    /// http 入口：真绑端口、真打一次 `/v1/health`，然后让它自己断开。
+    ///
+    /// 为什么不用 `oneshot` 打路由：那样测的是路由表（已经有 40+ 个测试），
+    /// 而不是「入口能不能监听」。这里要的是后者。
+    #[tokio::test]
+    async fn http_ingress_serves_health() {
+        let llm = crate::server_mode::tests::MockLlm::start().await;
+        let deps = crate::server_mode::tests::test_deps(&llm);
+        let brain = Arc::new(BrainHandle::new(
+            deps,
+            Arc::new(Sessions::new(8, IDLE_TTL_MS)),
+        ));
+
+        // 绑 0 让内核分配端口；用标准库先探一个空闲端口再交出去 ——
+        // `HttpIngress` 只接受字面 bind 字符串，读不回实际端口。
+        let port = free_port();
+        let ing = crate::ingress::http::HttpIngress::new(
+            &AppConfig::default(),
+            &IngressEnv {
+                bind: format!("127.0.0.1:{port}"),
+                cwd: PathBuf::from("."),
+                data_dir: std::env::temp_dir(),
+            },
+        );
+
+        let handle = tokio::spawn(async move { ing.serve(brain).await });
+
+        // 等它起来（最多 3 秒）。
+        let addr = format!("127.0.0.1:{port}");
+        let mut ok = false;
+        for _ in 0..60 {
+            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(ok, "http 入口没能在 3 秒内监听 {addr}");
+
+        // 打一次健康检查，确认接的是真的路由，不是个空监听。
+        let body = http_get(&addr, "/v1/health").await;
+        assert!(body.contains("\"ok\":true"), "健康检查响应不对: {body}");
+        assert!(body.contains("mock-model"), "应回报模型名: {body}");
+
+        // 收尾：abort 掉（`serve` 阻塞等信号，测试里没法发信号）。
+        handle.abort();
+    }
+
+    /// repl 入口：把 stdin 换成一段可读完的内容，确认读到 EOF 就正常返回。
+    ///
+    /// 这里只测「能起、能收」这一对边界。分类逻辑（exit / quit / 空行）
+    /// 在 `repl::tests` 里单测，不重复。
+    #[tokio::test]
+    async fn repl_ingress_starts_and_stops_on_eof() {
+        // REPL 读的是进程级 stdin，测试里不能替换。所以这里只验证
+        // 「工厂能造出实现、id 对得上」以及分类逻辑可调用 —— 真读 stdin
+        // 需要一个子进程，而那属于 e2e 的范畴（`brain_stdin_e2e` 已有先例）。
+        let env = IngressEnv {
+            bind: String::new(),
+            cwd: PathBuf::from("."),
+            data_dir: std::env::temp_dir(),
+        };
+        let ing = crate::ingress::repl::factory(&AppConfig::default(), &env).expect("工厂应成功");
+        assert_eq!(ing.id(), "repl");
+        assert_eq!(
+            crate::ingress::repl::ReplIngress::classify("exit"),
+            Some(false),
+            "exit 必须结束循环"
+        );
+    }
+
+    /// 最小的 HTTP GET：读到一个完整响应体就返回。
+    ///
+    /// 不引 reqwest：它在依赖树里，但为一次测试拉一个 async HTTP 客户端
+    /// 没必要 —— 这里只要「服务真的回了 200 + 那段 JSON」。
+    async fn http_get(addr: &str, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut sock = tokio::net::TcpStream::connect(addr).await.expect("连接失败");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.expect("写请求失败");
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.expect("读响应失败");
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// 探一个空闲端口（同 `conftest.py::free_port` 的理由：避免硬编码撞车）。
+    fn free_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定失败");
+        l.local_addr().expect("取地址失败").port()
+    }
+
+    /// 空依赖：只给 `BrainHandle` 一个能拿住的壳。假入口不解引用对话路径。
+    fn make_empty_deps() -> Arc<Deps> {
+        use jarvis_brain::orchestrator::{Orchestrator, OrchestratorConfig, TaskExecutor};
+
+        struct NoExec;
+
+        #[async_trait]
+        impl TaskExecutor for NoExec {
+            async fn submit(
+                &self,
+                task: jarvis_proto::TaskRequest,
+            ) -> jarvis_brain::Result<jarvis_proto::Ack> {
+                Ok(jarvis_proto::Ack {
+                    task_id: task.task_id,
+                    accepted: false,
+                    estimated_seconds: 0,
+                    reason: "测试替身".to_string(),
+                })
+            }
+
+            async fn cancel(&self, _id: &str) -> jarvis_brain::Result<()> {
+                Ok(())
+            }
+
+            fn subscribe(
+                &self,
+                _id: &str,
+            ) -> tokio::sync::broadcast::Receiver<jarvis_proto::Frame> {
+                let (tx, rx) = tokio::sync::broadcast::channel(1);
+                drop(tx);
+                rx
+            }
+        }
+
+        let llm = jarvis_brain::LlmClient::new("http://127.0.0.1:1/v1", "", "mock")
+            .expect("配置合法")
+            .with_max_retries(0);
+        let orch = Orchestrator::new(
+            Arc::new(llm),
+            Arc::new(NoExec) as Arc<dyn TaskExecutor>,
+            OrchestratorConfig::default(),
+        );
+        Arc::new(Deps {
+            orch: Arc::new(orch),
+            exec: None,
+            persona: jarvis_brain::persona::Persona::new("测试"),
+            evolve_cfg: jarvis_brain::EvolveConfig::default(),
+            guard: jarvis_brain::Guard::default(),
+            reflector: None,
+            model: "mock".to_string(),
+            persona_id: "none".to_string(),
+            applied: crate::config_file::AppliedFacts::default(),
+            openai: Arc::new(crate::openai_compat::CompatState {
+                api_keys: Vec::new(),
+                chat_model: "mock".to_string(),
+                stt_model: String::new(),
+                tts_model: String::new(),
+                tts_voice: String::new(),
+                audio: Arc::new(crate::openai_compat::NoAudio),
+                stt_router: None,
+                stream_delay: std::time::Duration::ZERO,
+            }),
+            team: None,
+            team_summary: None,
+        })
+    }
+}

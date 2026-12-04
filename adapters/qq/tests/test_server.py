@@ -23,8 +23,8 @@ import aiohttp
 import pytest
 from aiohttp import WSServerHandshakeError
 
-from JARVIS_qq_adapter.config import AppConfig, BehaviorConfig, JarvisConfig, ServerConfig
-from JARVIS_qq_adapter.server import QQServer
+from jarvis_qq_adapter.config import AppConfig, BehaviorConfig, JarvisConfig, ServerConfig
+from jarvis_qq_adapter.server import QQServer
 
 TOKEN = "YOUR_ONEBOT_ACCESS_TOKEN"
 
@@ -95,7 +95,7 @@ def make_config(port: int, token: str = TOKEN) -> AppConfig:
         server=ServerConfig(
             bind="127.0.0.1", port=port, path="/ws", access_token=token
         ),
-        Jarvis=JarvisConfig(base_url="http://127.0.0.1:1", max_retries=0),
+        jarvis=JarvisConfig(base_url="http://127.0.0.1:1", max_retries=0),
         behavior=BehaviorConfig(heartbeat_timeout_seconds=300),
     )
 
@@ -480,7 +480,7 @@ async def test_stale_connection_is_closed_by_watchdog() -> None:
         server=ServerConfig(
             bind="127.0.0.1", port=free_port(), path="/ws", access_token=TOKEN
         ),
-        Jarvis=JarvisConfig(base_url="http://127.0.0.1:1", max_retries=0),
+        jarvis=JarvisConfig(base_url="http://127.0.0.1:1", max_retries=0),
         behavior=BehaviorConfig(heartbeat_timeout_seconds=1.0),
     )
     h = Harness(cfg)
@@ -518,7 +518,7 @@ async def test_active_connection_is_not_closed() -> None:
         server=ServerConfig(
             bind="127.0.0.1", port=free_port(), path="/ws", access_token=TOKEN
         ),
-        Jarvis=JarvisConfig(base_url="http://127.0.0.1:1", max_retries=0),
+        jarvis=JarvisConfig(base_url="http://127.0.0.1:1", max_retries=0),
         behavior=BehaviorConfig(heartbeat_timeout_seconds=1.0),
     )
     h = Harness(cfg)

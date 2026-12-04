@@ -1,0 +1,472 @@
+/**
+ * 统一 fetch 封装。
+ *
+ * 两件事：
+ * 1. 所有请求走相对路径 `/v1/...`，由 Vite proxy 转发到后端 —— 浏览器侧零跨域。
+ * 2. 每次调用都往请求日志里记一条（时间 / 方法 / 路径 / 状态码 / 耗时），
+ *    后端没有日志 API，所以控制台的「实时日志」只能由前端自己产生。
+ */
+
+import type {
+  ApiErrorBody,
+  ApiLogEntry,
+  ChatCompletion,
+  ChatCompletionChunk,
+  ChatReply,
+  ClearResult,
+  Health,
+  ModelList,
+} from './types'
+
+export const BACKEND_URL = 'http://127.0.0.1:8787'
+
+/** 后端没起时的判定文案。 */
+export const OFFLINE_TEXT = `后端未连接（${BACKEND_URL}）`
+
+// ---------------------------------------------------------------------------
+// 日志订阅
+// ---------------------------------------------------------------------------
+
+type LogListener = (entries: ApiLogEntry[]) => void
+
+const MAX_LOG = 300
+let logSeq = 1
+let logs: ApiLogEntry[] = []
+const listeners = new Set<LogListener>()
+
+function pushLog(entry: Omit<ApiLogEntry, 'id' | 'at'>): void {
+  const row: ApiLogEntry = { ...entry, id: logSeq++, at: Date.now() }
+  logs = [row, ...logs].slice(0, MAX_LOG)
+  listeners.forEach((fn) => fn(logs))
+}
+
+/** 订阅请求日志（返回退订函数）。 */
+export function subscribeApiLog(fn: LogListener): () => void {
+  listeners.add(fn)
+  fn(logs)
+  return () => {
+    listeners.delete(fn)
+  }
+}
+
+/** 取当前日志快照。 */
+export function getApiLog(): ApiLogEntry[] {
+  return logs
+}
+
+export function clearApiLog(): void {
+  logs = []
+  listeners.forEach((fn) => fn(logs))
+}
+
+// ---------------------------------------------------------------------------
+// 错误
+// ---------------------------------------------------------------------------
+
+/** 网络层连不上（后端没起 / 端口错）。 */
+export class OfflineError extends Error {
+  override readonly name = 'OfflineError'
+  constructor(cause?: unknown) {
+    super(OFFLINE_TEXT)
+    this.cause = cause
+  }
+}
+
+/** 后端回了非 2xx。 */
+export class HttpError extends Error {
+  override readonly name = 'HttpError'
+  constructor(
+    readonly status: number,
+    readonly path: string,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+/** 从各种形状的错误体里抽出给人看的一句话。 */
+function errorText(status: number, body: unknown): string {
+  if (body && typeof body === 'object') {
+    const b = body as ApiErrorBody
+    if (typeof b.error === 'string') return b.error
+    if (b.error && typeof b.error === 'object' && b.error.message) return b.error.message
+    if (typeof b.message === 'string') return b.message
+  }
+  if (typeof body === 'string' && body.trim()) return body.trim().slice(0, 300)
+  return `HTTP ${status}`
+}
+
+/**
+ * 判断这次失败是不是「后端根本没起来」。
+ *
+ * 两种表现都要认：
+ * 1. `fetch` 直接抛 TypeError —— 浏览器直连后端时连不上端口；
+ * 2. Vite dev proxy 转发失败时**不会**让 fetch 抛错，而是回一个 500，
+ *    body 是 proxy 自己的报错（`http proxy error` / `ECONNREFUSED`）。
+ *    不认这一种，开发环境下后端没起会显示成「健康检查失败：500」，
+ *    而那句话对用户毫无用处 —— 他要的是「后端未连接 + 怎么起」。
+ */
+function isProxyRefused(status: number, body: unknown): boolean {
+  if (status !== 500 && status !== 502 && status !== 503 && status !== 504) return false
+  const text = typeof body === 'string' ? body : JSON.stringify(body ?? '')
+  return /ECONNREFUSED|ECONNRESET|proxy error|socket hang up|connect ETIMEDOUT|fetch failed/i.test(text)
+}
+
+// ---------------------------------------------------------------------------
+// 基础请求
+// ---------------------------------------------------------------------------
+
+interface RequestOptions {
+  method?: string
+  path: string
+  /** JSON 请求体。与 `form` / `rawBody` 三选一。 */
+  json?: unknown
+  /** multipart 请求体（语音转写）。 */
+  form?: FormData
+  /** 原始请求体（已序列化好的字符串）。 */
+  rawBody?: string
+  contentType?: string
+  signal?: AbortSignal
+  /** 这次调用不记日志（轮询健康检查用它，避免把日志刷爆）。 */
+  quiet?: boolean
+}
+
+/** 发一次非流式请求，返回解析后的 JSON。 */
+async function request<T>(opts: RequestOptions): Promise<T> {
+  const method = opts.method ?? 'GET'
+  const started = performance.now()
+
+  let res: Response
+  try {
+    res = await fetch(opts.path, {
+      method,
+      signal: opts.signal,
+      headers: opts.form
+        ? undefined
+        : { 'Content-Type': opts.contentType ?? 'application/json' },
+      body: opts.form ?? opts.rawBody ?? (opts.json === undefined ? undefined : JSON.stringify(opts.json)),
+    })
+  } catch (cause) {
+    // 主动取消不算后端挂了。
+    if (cause instanceof DOMException && cause.name === 'AbortError') {
+      if (!opts.quiet) {
+        pushLog({ method, path: opts.path, status: 0, elapsedMs: performance.now() - started, note: '已取消' })
+      }
+      throw cause
+    }
+    if (!opts.quiet) {
+      pushLog({ method, path: opts.path, status: 0, elapsedMs: performance.now() - started, note: '连接失败' })
+    }
+    throw new OfflineError(cause)
+  }
+
+  const elapsedMs = performance.now() - started
+  const text = await res.text()
+  let parsed: unknown = undefined
+  if (text) {
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      parsed = text
+    }
+  }
+
+  if (!opts.quiet) {
+    pushLog({
+      method,
+      path: opts.path,
+      status: res.status,
+      elapsedMs,
+      note: res.ok ? undefined : errorText(res.status, parsed).slice(0, 120),
+    })
+  }
+
+  if (!res.ok) {
+    // proxy 转发失败 = 后端没起。抛 OfflineError，界面才会显示
+    // 「后端未连接（http://127.0.0.1:8787）」而不是一句无用的 500。
+    if (isProxyRefused(res.status, parsed)) throw new OfflineError(parsed)
+    throw new HttpError(res.status, opts.path, errorText(res.status, parsed))
+  }
+  return parsed as T
+}
+
+// ---------------------------------------------------------------------------
+// 端点
+// ---------------------------------------------------------------------------
+
+export function getHealth(signal?: AbortSignal): Promise<Health> {
+  return request<Health>({ path: '/v1/health', signal, quiet: true })
+}
+
+export function getModels(signal?: AbortSignal): Promise<ModelList> {
+  return request<ModelList>({ path: '/v1/models', signal })
+}
+
+/** 自家私有契约：`{session_id, text}` → `{reply}`。 */
+export function postChat(sessionId: string, text: string, signal?: AbortSignal): Promise<ChatReply> {
+  return request<ChatReply>({
+    method: 'POST',
+    path: '/v1/chat',
+    json: { session_id: sessionId, text, platform: 'web' },
+    signal,
+  })
+}
+
+/** 非流式 OpenAI 兼容对话。 */
+export function postChatCompletion(
+  sessionId: string,
+  text: string,
+  signal?: AbortSignal,
+): Promise<ChatCompletion> {
+  return request<ChatCompletion>({
+    method: 'POST',
+    path: '/v1/chat/completions',
+    json: {
+      messages: [{ role: 'user', content: text }],
+      stream: false,
+      user: sessionId,
+      metadata: { session_id: sessionId },
+    },
+    signal,
+  })
+}
+
+export function deleteSession(sessionId: string): Promise<ClearResult> {
+  return request<ClearResult>({
+    method: 'DELETE',
+    path: `/v1/session/${encodeURIComponent(sessionId)}`,
+  })
+}
+
+/** 语音转文字。`file` 是录音 Blob。 */
+export function postTranscription(file: Blob, filename: string, signal?: AbortSignal): Promise<{ text: string }> {
+  const form = new FormData()
+  form.append('file', file, filename)
+  form.append('language', 'zh')
+  form.append('response_format', 'json')
+  return request<{ text: string }>({
+    method: 'POST',
+    path: '/v1/audio/transcriptions',
+    form,
+    signal,
+  })
+}
+
+/** 文字转语音。返回音频 Blob。 */
+export async function postSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
+  const method = 'POST'
+  const path = '/v1/audio/speech'
+  const started = performance.now()
+  let res: Response
+  try {
+    res = await fetch(path, {
+      method,
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: text }),
+    })
+  } catch (cause) {
+    pushLog({ method, path, status: 0, elapsedMs: performance.now() - started, note: '连接失败' })
+    throw new OfflineError(cause)
+  }
+  const elapsedMs = performance.now() - started
+  if (!res.ok) {
+    const text2 = await res.text().catch(() => '')
+    let parsed: unknown = text2
+    try {
+      parsed = JSON.parse(text2)
+    } catch {
+      /* 原样当字符串 */
+    }
+    pushLog({ method, path, status: res.status, elapsedMs, note: errorText(res.status, parsed).slice(0, 120) })
+    if (isProxyRefused(res.status, parsed)) throw new OfflineError(parsed)
+    throw new HttpError(res.status, path, errorText(res.status, parsed))
+  }
+  const blob = await res.blob()
+  pushLog({ method, path, status: res.status, elapsedMs, note: `${blob.size} 字节` })
+  return blob
+}
+
+/** 前端可观测的里程碑，映射到 `jarvis-proto` 的阶段名。 */
+export type StageEvent = 'accept' | 'plan' | 'queue' | 'run' | 'verify' | 'done'
+
+/** 一次非流式请求的阶段回调。 */
+export interface StageHooks {
+  onStage?: (stage: StageEvent) => void
+}
+
+/**
+ * 流式对话（SSE）。
+ *
+ * 后端的流是**伪流式**：它先拿到完整回复，再按字符切块逐帧发（每帧约 12ms）。
+ * 所以前端只要老老实实一帧一帧追加，就能得到打字效果。
+ *
+ * 阶段回调映射的是**前端能观测到的里程碑**，不是后端推送的阶段事件
+ * （后端没有阶段推送通道）：
+ * `plan` = 响应头到达 · `queue` = 首帧到达 · `run` = 持续接收增量 ·
+ * `verify` = 收到 `finish_reason=stop` · `done` = 收到 `[DONE]`。
+ *
+ * @returns 完整回复文本与帧数。通过 `onDelta` 增量回调。
+ */
+export async function streamChatCompletion(
+  sessionId: string,
+  text: string,
+  onDelta: (delta: string) => void,
+  signal?: AbortSignal,
+  hooks?: StageHooks,
+): Promise<{ reply: string; frames: number }> {
+  const method = 'POST'
+  const path = '/v1/chat/completions'
+  const started = performance.now()
+  const stage = (s: StageEvent) => hooks?.onStage?.(s)
+
+  stage('accept')
+
+  let res: Response
+  try {
+    res = await fetch(path, {
+      method,
+      signal,
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: text }],
+        stream: true,
+        user: sessionId,
+        metadata: { session_id: sessionId },
+      }),
+    })
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === 'AbortError') throw cause
+    pushLog({ method, path, status: 0, elapsedMs: performance.now() - started, note: '连接失败' })
+    throw new OfflineError(cause)
+  }
+
+  if (!res.ok || !res.body) {
+    const raw = await res.text().catch(() => '')
+    let parsed: unknown = raw
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      /* 原样 */
+    }
+    const msg = errorText(res.status, parsed)
+    pushLog({ method, path, status: res.status, elapsedMs: performance.now() - started, note: msg.slice(0, 120) })
+    if (isProxyRefused(res.status, parsed)) throw new OfflineError(parsed)
+    throw new HttpError(res.status, path, msg)
+  }
+
+  // 响应头到了：后端已经接下这一轮，正在等大脑出结果。
+  stage('plan')
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let reply = ''
+  let frames = 0
+  let sawStop = false
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+
+      // SSE 帧以空行分隔；保留最后一段不完整的，等下一次 read。
+      let sep = buffer.indexOf('\n\n')
+      while (sep !== -1) {
+        const rawFrame = buffer.slice(0, sep)
+        buffer = buffer.slice(sep + 2)
+        sep = buffer.indexOf('\n\n')
+
+        for (const line of rawFrame.split('\n')) {
+          if (!line.startsWith('data:')) continue
+          const payload = line.slice(5).trim()
+          if (!payload) continue
+          if (payload === '[DONE]') {
+            stage('done')
+            continue
+          }
+          try {
+            const chunk = JSON.parse(payload) as ChatCompletionChunk
+            const delta = chunk.choices?.[0]?.delta?.content
+            if (delta) {
+              frames += 1
+              // 首帧 = 后端开始往回吐内容；之后进入持续接收。
+              stage(frames === 1 ? 'queue' : 'run')
+              reply += delta
+              onDelta(delta)
+            }
+            if (chunk.choices?.[0]?.finish_reason === 'stop') {
+              sawStop = true
+              stage('verify')
+            }
+          } catch {
+            // 半帧不是错误：下一段到了再解析。
+          }
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  // 流意外断了但没见到收尾帧：如实补一个 verify，让时间线不卡在 run。
+  if (!sawStop) stage('verify')
+  stage('done')
+
+  pushLog({
+    method,
+    path,
+    status: res.status,
+    elapsedMs: performance.now() - started,
+    frames,
+    note: frames ? `${frames} 帧` : undefined,
+  })
+
+  return { reply, frames }
+}
+
+/** 探测后端是否在线（用于顶部连接指示，不进日志）。 */
+export async function probeBackend(signal?: AbortSignal): Promise<Health> {
+  return getHealth(signal)
+}
+
+/**
+ * `GET /v1/session/{id}`。
+ *
+ * 后端在这条路径上只挂了 DELETE，GET 会回 405 —— 这是一个**已知的、可预期的**
+ * 结果而不是异常，所以它不走 `request()`（那里会把非 2xx 变成 HttpError 抛出来），
+ * 而是原样把状态码与 body 交回给调用方，由界面决定怎么讲。
+ * 调用仍然进日志：它是一次真实的 API 调用。
+ */
+export async function getSessionRaw(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{ status: number; ok: boolean; body: unknown }> {
+  const method = 'GET'
+  const path = `/v1/session/${encodeURIComponent(sessionId)}`
+  const started = performance.now()
+  let res: Response
+  try {
+    res = await fetch(path, { method, signal, headers: { Accept: 'application/json' } })
+  } catch (cause) {
+    pushLog({ method, path, status: 0, elapsedMs: performance.now() - started, note: '连接失败' })
+    throw new OfflineError(cause)
+  }
+  const text = await res.text()
+  let parsed: unknown = text
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    /* 原样当字符串 */
+  }
+  pushLog({
+    method,
+    path,
+    status: res.status,
+    elapsedMs: performance.now() - started,
+    note: res.ok ? undefined : errorText(res.status, parsed).slice(0, 120),
+  })
+  if (!res.ok && isProxyRefused(res.status, parsed)) throw new OfflineError(parsed)
+  return { status: res.status, ok: res.ok, body: parsed }
+}

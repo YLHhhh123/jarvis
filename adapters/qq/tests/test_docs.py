@@ -19,14 +19,14 @@ REQUIRED_FILES = [
     "requirements.txt",
     "pyproject.toml",
     "config.toml.example",
-    "JARVIS_qq_adapter/__init__.py",
-    "JARVIS_qq_adapter/config.py",
-    "JARVIS_qq_adapter/onebot.py",
-    "JARVIS_qq_adapter/session.py",
-    "JARVIS_qq_adapter/JARVIS_client.py",
-    "JARVIS_qq_adapter/dispatcher.py",
-    "JARVIS_qq_adapter/server.py",
-    "JARVIS_qq_adapter/main.py",
+    "jarvis_qq_adapter/__init__.py",
+    "jarvis_qq_adapter/config.py",
+    "jarvis_qq_adapter/onebot.py",
+    "jarvis_qq_adapter/session.py",
+    "jarvis_qq_adapter/jarvis_client.py",
+    "jarvis_qq_adapter/dispatcher.py",
+    "jarvis_qq_adapter/server.py",
+    "jarvis_qq_adapter/main.py",
     "tests/test_onebot.py",
     "tests/test_session.py",
     "tests/test_dispatcher.py",
@@ -55,11 +55,11 @@ def test_config_example_is_valid_toml() -> None:
 
 def test_config_example_keys_load_cleanly(tmp_path: Path) -> None:
     """模板必须能被 load_config 直接吃下去（token 占位符不校验）。"""
-    from JARVIS_qq_adapter.config import load_config
+    from jarvis_qq_adapter.config import load_config
 
     cfg = load_config(ROOT / "config.toml.example", env={})
     assert cfg.server.port == 6221
-    assert cfg.Jarvis.timeout_seconds == 180.0
+    assert cfg.jarvis.timeout_seconds == 180.0
 
 
 def test_requirements_lists_runtime_and_test_deps() -> None:
@@ -96,7 +96,7 @@ def test_readme_documents_napcat_fields() -> None:
 
 def test_readme_env_table_matches_code() -> None:
     """README 列出的环境变量必须与 config.py 的 _ENV_MAP 一致。"""
-    from JARVIS_qq_adapter.config import _ENV_MAP
+    from jarvis_qq_adapter.config import _ENV_MAP
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for env_key in _ENV_MAP:
@@ -107,7 +107,7 @@ def test_no_todo_markers_in_source() -> None:
     """交付要求：不许有 TODO / pass  # 待实现。"""
     pattern = re.compile(r"\bTODO\b|\bFIXME\b|待实现|pass\s*#")
     offenders = []
-    for path in (ROOT / "JARVIS_qq_adapter").glob("*.py"):
+    for path in (ROOT / "jarvis_qq_adapter").glob("*.py"):
         text = path.read_text(encoding="utf-8")
         if pattern.search(text):
             offenders.append(path.name)
@@ -119,17 +119,17 @@ def test_all_modules_have_docstrings() -> None:
     import importlib
 
     for name in (
-        "config", "onebot", "session", "JARVIS_client", "dispatcher",
+        "config", "onebot", "session", "jarvis_client", "dispatcher",
         "server", "main",
     ):
-        mod = importlib.import_module(f"JARVIS_qq_adapter.{name}")
+        mod = importlib.import_module(f"jarvis_qq_adapter.{name}")
         assert mod.__doc__, f"{name}.py 缺少模块 docstring"
         assert len(mod.__doc__) > 100, f"{name}.py 的 docstring 太短"
 
 
 def test_version_matches_pyproject() -> None:
-    import JARVIS_qq_adapter
+    import jarvis_qq_adapter
 
     with (ROOT / "pyproject.toml").open("rb") as fh:
         data = tomllib.load(fh)
-    assert JARVIS_qq_adapter.__version__ == data["project"]["version"]
+    assert jarvis_qq_adapter.__version__ == data["project"]["version"]

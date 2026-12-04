@@ -62,6 +62,19 @@ pub struct BrainSection {
     /// 用 `BTreeMap` 而不是 `HashMap`：序列化回文件时顺序稳定，
     /// 导出/对比配置不会因为哈希顺序产生无意义 diff。
     pub plugins: BTreeMap<String, PluginEntry>,
+    /// `[brain] serve_stdin`：从 stdin 接受对话请求（供适配器的 stdio 传输用）。
+    ///
+    /// # 为什么默认 `false`
+    ///
+    /// `jarvis brain` 的原有语义是「起决策部 + 等 Ctrl-C」，不读 stdin。
+    /// 把它改成默认读 stdin 会带来两个后果：
+    /// 1. 从 systemd / 终端直接 `jarvis brain` 时，stdin 是终端或 `/dev/null`，
+    ///    进程会立刻读到 EOF 然后退出 —— 看起来像「启动就崩了」；
+    /// 2. 任何把 `jarvis brain` 当「常驻待命进程」用的部署都会行为突变。
+    ///
+    /// 所以它是一个**显式开关**：要么命令行 `--serve-stdin`，要么配置里写
+    /// `[brain] serve_stdin = true`。两者任一为真即启用（命令行优先）。
+    pub serve_stdin: bool,
 }
 
 /// `[brain.fallback]` 节：LLM 失效时的降级策略。

@@ -1,4 +1,4 @@
-//! 存储层：SQLite 落盘实现。
+//! 存储层：可替换后端 + SQLite 落盘实现。
 //!
 //! 两件事决定了这里的形状：
 //!
@@ -8,15 +8,55 @@
 //!    挡不住 `sqlite3` 命令行、备份脚本、将来的另一个服务。
 //!    所以核心人格的不可变由**触发器**保证。
 //!
-//! 每个 store 内部用 `Mutex<Connection>` 而不是连接池：
+//! 每个 SQLite store 内部用 `Mutex<Connection>` 而不是连接池：
 //! 单进程内核的写入频率是「每次对话几条」，没有并发压力，
 //! 而 SQLite 的写锁本来也是串行的 —— 加池只会引入连接间事务可见性问题。
+//!
+//! # 为什么有了 trait 还有 `MemoryStore` / `PersonaStore`
+//!
+//! 它们是 [`SqliteMemoryBackend`] / [`SqlitePersonaBackend`] 的**类型别名**，
+//! 不是包装。保留是为了让 `jarvis-brain` / `jarvis` 的几十处调用不必改一行，
+//! 同时行为逐字不变。新代码要可替换性时用 `Arc<dyn MemoryBackend>`。
+//!
+//! # 已知限制（换后端前必须知道）
+//!
+//! 1. **`decay` 不是幂等的**。公式只依赖 `created_at`，而状态里没有
+//!    「上次衰减到哪」的锚点，所以同一时刻调两次会连乘两次衰减因子。
+//!    正确用法是「按周期调用一次」。要做成幂等得加一列基准值 ——
+//!    那会改动现有 schema 与 upsert 的 SQL，与「逐字搬运」冲突，故不做。
+//! 2. **`search` 是 O(n) 的全表扫描**。两个实现都走共享的
+//!    [`rank_memories`]（Rust 侧子串匹配 + 排序），因为 SQL `LIKE` 的大小写
+//!    折叠只对 ASCII 生效，中文会分叉。万级库可接受；更大的库应当由
+//!    `capabilities().full_text_search == true` 的后端自己换成倒排索引。
+//! 3. **`InMemoryBackend` 给不了事务**（`capabilities().transactions == false`）。
+//!    它单条写入是原子的，但没有跨条目的 `with_tx` 入口，所以拿它跑
+//!    「批量要么全成要么全不成」的路径会静默降级成部分成功。
+//! 4. **`InMemoryBackend` 没有 SQLite 的触发器保护**。它靠「没有那条代码路径」
+//!    来保证核心人格不可覆盖（`import_core` 检查已存在即报错），但外部无法
+//!    像 SQLite 那样「先 DROP TRIGGER 再改」—— 反过来也意味着一旦有人给它
+//!    加了一个「改核心」的方法，就没有第二道防线了。
+//! 5. **人格的 `list_core_ids` 在内存实现里按 `imported_at` 排序**；
+//!    同一毫秒导入多个时用 id 兜底，顺序稳定但与 SQLite 的
+//!    「同毫秒按插入顺序」不完全等价（SQLite 那边也是未定义顺序）。
+//!
 
+pub mod backend;
+pub mod contract;
+pub mod in_memory;
 pub mod memory;
 pub mod persona;
 
-pub use memory::MemoryStore;
-pub use persona::PersonaStore;
+pub use backend::{
+    decayed_importance, BackendCapabilities, DecayPolicy, MemoryBackend, MemoryFactory,
+    PersonaBackend, PersonaFactory, SearchQuery, StoreConfig, StoreRegistry, DEFAULT_BACKEND,
+};
+pub use in_memory::{InMemoryBackend, InMemoryPersonaBackend};
+pub use memory::{MemoryStore, SqliteMemoryBackend};
+pub use persona::{PersonaStore, SqlitePersonaBackend};
+
+// 契约测试用的纯函数在两处被调用（两个后端 + 契约模块），
+// 这里做 crate 内可见的再导出，省得每处都写完整路径。
+pub(crate) use backend::{apply_decay, rank_memories};
 
 /// 打开连接后的统一初始化步骤。
 ///

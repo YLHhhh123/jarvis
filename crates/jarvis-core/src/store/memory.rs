@@ -23,6 +23,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use crate::error::{CoreError, Result};
 use crate::model::{Memory, MemoryKind};
 use crate::store::{init_connection, sqlite_target};
+use crate::store::backend::{BackendCapabilities, MemoryBackend, SearchQuery};
 
 /// 记忆表结构。
 ///
@@ -48,16 +49,21 @@ CREATE INDEX IF NOT EXISTS idx_mem_kind ON memories(kind);
 CREATE INDEX IF NOT EXISTS idx_mem_created ON memories(created_at);
 "#;
 
-/// 记忆存储句柄。
+/// SQLite 记忆后端。
 ///
 /// 内部 `Mutex<Connection>`：见 `store/mod.rs` 的说明。
 /// 所有公开方法都拿短锁，不做跨方法事务 —— 调用方要批量原子性时
-/// 请自己用 [`MemoryStore::with_tx`]。
-pub struct MemoryStore {
+/// 请自己用 [`SqliteMemoryBackend::with_tx`]。
+///
+/// 这里的每个方法都**逐字**沿用抽取 trait 之前的实现：SQL、事务边界、
+/// 错误处理一律不动。多出来的是 [`MemoryBackend`] 的那一组（`add` /
+/// `search` / `decay` / `capabilities`），它们要么是旧方法的薄包装，
+/// 要么走与内存后端共享的纯函数（[`crate::store::rank_memories`]）。
+pub struct SqliteMemoryBackend {
     conn: Mutex<Connection>,
 }
 
-impl MemoryStore {
+impl SqliteMemoryBackend {
     /// 打开（必要时创建）数据库文件并建表。
     ///
     /// 父目录不会自动创建：静默建目录会把「路径写错」变成
@@ -352,6 +358,103 @@ impl MemoryStore {
     }
 }
 
+/// 向后兼容别名。新代码用 `SqliteMemoryBackend` 或 `Arc<dyn MemoryBackend>`。
+///
+/// 保留它的理由很实际：`jarvis-brain` / `jarvis` 里几十处
+/// `MemoryStore::open(..)` / `Arc<MemoryStore>` 不必改一行，
+/// 而类型层面它**就是** `SqliteMemoryBackend` —— 不是包装、不是适配器，
+/// 所以行为逐字不变。等上层真需要可替换后端时，改的是构造那一处，
+/// 不是整个调用树。
+pub type MemoryStore = SqliteMemoryBackend;
+/// [`MemoryBackend`] 的 SQLite 实现。
+///
+/// 这里的四个方法刻意走**与内存后端完全相同的纯函数**：
+/// - `search` → [`crate::store::rank_memories`]（过滤/打分/排序/翻页都在那里）
+/// - `decay`  → [`crate::store::apply_decay`]
+///
+/// 为什么不在 SQL 里做过滤（`WHERE content LIKE ...`）：LIKE 的大小写折叠
+/// 只对 ASCII 生效，中文与带音标文本在两边会给出不同结果，
+/// 「换个后端答案就变」正是这层抽象要消灭的东西。
+/// 代价是全表进内存排序 —— 单机记忆库的量级（万级）下可以接受，
+/// 真正的大库该由 `capabilities().full_text_search = true` 的后端自己优化。
+impl MemoryBackend for SqliteMemoryBackend {
+    fn add(&self, memory: &Memory) -> Result<()> {
+        self.upsert(memory)?;
+        Ok(())
+    }
+
+    fn get(&self, id: &str) -> Result<Option<Memory>> {
+        SqliteMemoryBackend::get(self, id)
+    }
+
+    fn search(&self, query: &SearchQuery) -> Result<Vec<Memory>> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let all = self.list_all()?;
+        Ok(crate::store::rank_memories(all, query))
+    }
+
+    fn list_all(&self) -> Result<Vec<Memory>> {
+        SqliteMemoryBackend::list_all(self)
+    }
+
+    fn count(&self) -> Result<usize> {
+        SqliteMemoryBackend::count(self)
+    }
+
+    fn delete(&self, id: &str) -> Result<bool> {
+        SqliteMemoryBackend::delete(self, id)
+    }
+
+    fn decay(&self, now_ms: i64) -> Result<usize> {
+        let policy = crate::store::DecayPolicy::default();
+        // 读-算-写必须在同一个事务里：否则并发 decay 会各自读到旧值再写回，
+        // 后写的覆盖先写的（同一个公式下结果一样，但一旦策略变了就是丢更新）。
+        self.with_tx(|tx| {
+            let mut changed = 0usize;
+            let mut stmt = tx.prepare(&format!("SELECT {COLUMNS} FROM memories"))?;
+            let rows = stmt.query_map([], row_to_memory)?;
+            let mut pending: Vec<(String, f32)> = Vec::new();
+            for r in rows {
+                let mut m = match r? {
+                    Ok(m) => m,
+                    // 单条脏数据不该让整库衰减失败：跳过并记账。
+                    Err(e) => {
+                        tracing::warn!(error = %e, "衰减：跳过一条脏记录");
+                        continue;
+                    }
+                };
+                if crate::store::apply_decay(&mut m, now_ms, &policy) {
+                    pending.push((m.id, m.importance));
+                }
+            }
+            drop(stmt);
+            for (id, importance) in pending {
+                // 同样不碰 created_at / updated_at：衰减不是内容修改。
+                tx.execute(
+                    "UPDATE memories SET importance = ?1 WHERE id = ?2",
+                    params![importance, id],
+                )?;
+                changed += 1;
+            }
+            Ok(changed)
+        })
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            // 口径是「能命中正文任意位置的词」，子串匹配满足它；
+            // 但**没有**倒排索引加速 —— 上层若想按 FTS 的代价模型做规划，
+            // 应该自己去测，别把这条当性能承诺。
+            full_text_search: true,
+            // `with_tx` 提供了真事务。
+            transactions: true,
+            // SQLite 单写者：并发写会被库锁串行化。
+            concurrent_writes: false,
+        }
+    }
+}
 /// SELECT 列表。集中一处，避免 get/list 两支查询的列序漂移
 /// （列序漂移会让 `row_to_memory` 静默取错字段，且类型相同不会报错）。
 const COLUMNS: &str = "id, content, kind, title, tags, source, importance, \
