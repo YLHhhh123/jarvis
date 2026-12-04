@@ -317,7 +317,9 @@ def make_ctx(config: dict[str, Any] | None = None) -> PluginContext:
         return None
 
     return PluginContext(
-        config=config or {"port": 6221, "bind": "127.0.0.1", "access_token": "t"},
+        # port=0：让内核分配空闲端口。写死 6221 会与本机 NapCat 或另一份
+        # 测试进程抢端口，症状是「单独跑绿、一起跑红」。
+        config=config or {"port": 0, "bind": "127.0.0.1", "access_token": "t"},
         logger=make_plugin_logger("qq"),
         emit=_emit,
         plugin_name="qq",

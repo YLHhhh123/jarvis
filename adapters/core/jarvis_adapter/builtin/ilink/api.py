@@ -234,7 +234,10 @@ class ILinkAPI:
     def session(self) -> aiohttp.ClientSession:
         """懒建 session。测试可以提前塞一个 mock 进来。"""
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            # **必须带 trust_env** —— aiohttp 的 ClientSession 默认不读 HTTP_PROXY。
+            # 在必须走代理才能出网的环境里（WSL 走宿主代理、企业内网），
+            # 默认行为只会得到语焉不详的 TimeoutError。
+            self._session = aiohttp.ClientSession(trust_env=True)
             self._owns_session = True
         return self._session
 

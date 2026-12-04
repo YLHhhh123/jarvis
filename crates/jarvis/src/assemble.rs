@@ -144,6 +144,29 @@ impl ExecPlan {
     }
 }
 
+/// 把 `[brain.fallback]` 写进编排器配置。
+///
+/// # 为什么单独抽一个函数
+///
+/// 这两行以前是硬编码 `RuleBased`。对「本地单人用」那是合理的（LLM 挂了还能
+/// 按命令特征干活），但对别的部署未必：对外服务里「猜用户要执行什么」比
+/// 「请他重试」危险得多。硬编码等于把一种部署的偏好强加给所有人，而且
+/// 用户看不出有这回事。
+///
+/// 抽成函数而不是直接写在 `assemble()` 里，是为了让测试打的是**这份实现**：
+/// 在测试里内联重写同样两行，测的就是测试函数自己，装错了也照样绿。
+///
+/// 缺省仍是 `rule_based`（见 `FallbackSection::default`），所以不写这一节的
+/// 部署行为逐字不变。
+///
+/// 两个调用点分开的理由：判断失败时执行部还没动，猜错会执行错东西；
+/// 汇总失败时任务已执行完，此时抛错等于「活干了但用户不知道结果」，
+/// 反而诱导重试导致重复执行。
+fn apply_fallback_config(cfg: &AppConfig, orch_cfg: &mut jarvis_brain::orchestrator::OrchestratorConfig) {
+    orch_cfg.on_decide_failure = cfg.brain.fallback.on_decide.to_policy();
+    orch_cfg.on_summarize_failure = cfg.brain.fallback.on_summarize.to_policy();
+}
+
 /// 装配决策部。`tag` 会写进记忆的 `source` 字段（见 [`session_tag`]）。
 pub async fn assemble(cfg: &AppConfig, cwd: &Path, tag: &str) -> Result<Assembled> {
     use jarvis_brain::orchestrator::{Orchestrator, OrchestratorConfig};
@@ -332,11 +355,9 @@ pub async fn assemble(cfg: &AppConfig, cwd: &Path, tag: &str) -> Result<Assemble
     let dispatcher_for_team = dispatcher.clone();
 
     let mut orch_cfg = OrchestratorConfig::default();
-    // LLM 挂了也要能干活：命令特征明确时直接执行。
-    orch_cfg.on_decide_failure = jarvis_brain::orchestrator::FallbackPolicy::RuleBased;
-    // 汇总失败时把 trace 原文给用户：至少让人知道「跑了什么、成没成」，
-    // 而不是「服务不可用」诱导用户重试（那会导致重复执行）。
-    orch_cfg.on_summarize_failure = jarvis_brain::orchestrator::FallbackPolicy::RuleBased;
+    // 两个 LLM 调用点失败时的行为，**值来自配置** `[brain.fallback]`。
+    // 具体映射见 [`apply_fallback_config`]，装配与测试共用同一份实现。
+    apply_fallback_config(cfg, &mut orch_cfg);
     orch_cfg.wait_timeout = std::time::Duration::from_secs(cfg.exec.timeout_seconds + 30);
 
     // 团队路径要复用同一份召回后端与召回配置（见 5.5 节），
@@ -454,6 +475,13 @@ pub async fn assemble(cfg: &AppConfig, cwd: &Path, tag: &str) -> Result<Assemble
     // 读一次能力值再构造 `Assembled`：`exec` 会在下面被 move 进去，
     // 先借用后移动，否则 E0382。
     let reported_concurrent = exec.capabilities().max_concurrent;
+    // 降级策略同理：从**真的装进 Orchestrator 的那份 config** 回读，
+    // 而不是把 `cfg.brain.fallback` 再抄一遍。抄一遍就等于又造了一个
+    // 「配置值冒充生效值」的口子 —— 那正是这次要修的缺陷形状。
+    let effective_fallback = (
+        crate::brain_plugins::FallbackMode::from_policy(orch.config().on_decide_failure),
+        crate::brain_plugins::FallbackMode::from_policy(orch.config().on_summarize_failure),
+    );
 
     Ok(Assembled {
         orch,
@@ -477,6 +505,8 @@ pub async fn assemble(cfg: &AppConfig, cwd: &Path, tag: &str) -> Result<Assemble
             exec_max_concurrent: Some(reported_concurrent),
             exec_allow_rules: Some(exec_plan.allowed.len()),
             exec_args: exec_plan.args.clone(),
+            fallback_on_decide: Some(effective_fallback.0),
+            fallback_on_summarize: Some(effective_fallback.1),
         },
         team,
         team_summary,
@@ -842,6 +872,87 @@ mod tests {
             "原因必须具体到「文件不存在」: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // [brain.fallback]：降级策略必须真的装进 Orchestrator
+    //
+    // 这一组守的是「配置解析了但没生效」这个具体缺陷形状：
+    // 前半段在 `brain_plugins` 里测「能解析」，这里测「解析出的东西
+    // 真的进了运行时对象」。
+    // -----------------------------------------------------------------------
+
+    /// 造一个最小 Orchestrator，只为了读它的 `config()`。
+    ///
+    /// 与 [`orch_with_recall`] 同形：不联网（`LlmClient::new` 不请求），
+    /// 执行部用替身，避免起子进程。
+    fn orch_with_fallback(cfg: &AppConfig) -> jarvis_brain::Orchestrator {
+        use jarvis_brain::orchestrator::{Orchestrator, OrchestratorConfig};
+
+        struct NoopExecutor;
+        #[async_trait::async_trait]
+        impl jarvis_brain::TaskExecutor for NoopExecutor {
+            async fn submit(
+                &self,
+                _task: jarvis_proto::TaskRequest,
+            ) -> jarvis_brain::Result<jarvis_proto::Ack> {
+                Err(jarvis_brain::BrainError::Config("测试替身".into()))
+            }
+            async fn cancel(&self, _task_id: &str) -> jarvis_brain::Result<()> {
+                Ok(())
+            }
+            fn subscribe(&self, _task_id: &str) -> tokio::sync::broadcast::Receiver<jarvis_proto::Frame> {
+                tokio::sync::broadcast::channel(1).1
+            }
+        }
+
+        let llm = Arc::new(
+            jarvis_brain::LlmClient::new(&cfg.llm.base_url, "sk-test", &cfg.llm.model)
+                .expect("构造 LLM 客户端"),
+        );
+
+        // 走**装配用的那份实现**，不在测试里重写两行 ——
+        // 重写等于测测试函数自己，装配装错了这里照样绿。
+        let mut orch_cfg = OrchestratorConfig::default();
+        apply_fallback_config(cfg, &mut orch_cfg);
+
+        Orchestrator::new(llm, Arc::new(NoopExecutor), orch_cfg)
+    }
+
+    #[test]
+    fn assemble_uses_configured_fallback() {
+        // 配 `on_decide = "fail"` → 编排器里的值必须是 Fail（不是缺省的 RuleBased）。
+        // 这是「配置真的生效」的最小证据。
+        use crate::config_file::from_toml_str;
+        use jarvis_brain::orchestrator::FallbackPolicy;
+
+        let cfg = from_toml_str(
+            "[brain.fallback]\non_decide = \"fail\"\non_summarize = \"degrade\"\n",
+        )
+        .expect("应合法");
+        let orch = orch_with_fallback(&cfg);
+
+        assert_eq!(
+            orch.config().on_decide_failure,
+            FallbackPolicy::Fail,
+            "on_decide = fail 没进到编排器"
+        );
+        assert_eq!(
+            orch.config().on_summarize_failure,
+            FallbackPolicy::Degrade,
+            "on_summarize = degrade 没进到编排器"
+        );
+    }
+
+    #[test]
+    fn assemble_keeps_legacy_fallback_when_section_absent() {
+        // 不配这一节时必须仍是 RuleBased —— 与改造前硬编码的值逐字相同。
+        use jarvis_brain::orchestrator::FallbackPolicy;
+
+        let cfg = AppConfig::default();
+        let orch = orch_with_fallback(&cfg);
+        assert_eq!(orch.config().on_decide_failure, FallbackPolicy::RuleBased);
+        assert_eq!(orch.config().on_summarize_failure, FallbackPolicy::RuleBased);
     }
 
     #[tokio::test]

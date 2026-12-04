@@ -48,15 +48,157 @@ use crate::config_file::AppConfig;
 // 配置结构
 // ---------------------------------------------------------------------------
 
-/// `[brain]` 节。目前只装插件配置，将来可扩。
+/// `[brain]` 节。插件配置 + 失败降级策略。
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct BrainSection {
+    /// `[brain.fallback]`：LLM 判断/汇总失败时的行为。
+    ///
+    /// 为什么放在 `[brain]` 而不是新开一个顶级节：它描述的是「大脑在
+    /// 主模型失效时退化成什么」，属于大脑自身行为，不是外部依赖配置。
+    pub fallback: FallbackSection,
     /// `[brain.plugins.<id>]`：按插件 id 组织的覆盖配置。
     ///
     /// 用 `BTreeMap` 而不是 `HashMap`：序列化回文件时顺序稳定，
     /// 导出/对比配置不会因为哈希顺序产生无意义 diff。
     pub plugins: BTreeMap<String, PluginEntry>,
+}
+
+/// `[brain.fallback]` 节：LLM 失效时的降级策略。
+///
+/// # 为什么需要把它做成配置
+///
+/// 这两个值原先在 `assemble.rs` 里硬编码成 `RuleBased`。那对「本地单人用」
+/// 是合理的（LLM 挂了还能按命令特征干活），但对别的部署未必：
+///
+/// - 对外开放的客服场景里，「猜用户想执行命令」比「请他重试」危险得多
+/// - 接了稳定上游的场景里，任何降级路径都是多余复杂度，宁可显式报错
+///
+/// 硬编码等于把一种部署的偏好强加给所有人，而且**用户看不出有这回事** ——
+/// 文档里写「可配置」、实际改不了，比不提供这个能力更糟。
+///
+/// # 三档语义
+///
+/// - `fail`：整轮失败，把错误如实返回。最保守，不会有意外副作用。
+/// - `rule_based`：按命令特征猜。命中关键词就执行，否则降级回复。
+///   **这是原硬编码行为**，保持为缺省值以免升级后行为变化。
+/// - `degrade`：直接回一句「服务暂时不可用」，不执行任何东西。
+///
+/// 缺省 `rule_based`：与改名前的硬编码一致。用户不配这一节时，
+/// 行为逐字不变。
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct FallbackSection {
+    /// LLM **判断**阶段失败时的行为（该不该执行、执行什么）。
+    ///
+    /// 判断失败意味着「不知道用户要什么」，此时猜错会执行错东西，
+    /// 所以对外服务建议设 `fail` 或 `degrade`。
+    pub on_decide: FallbackMode,
+    /// LLM **汇总**阶段失败时的行为（任务已执行完，怎么写回复）。
+    ///
+    /// 这里风险比判断低：任务已经跑完了，降级只是「怎么描述结果」。
+    /// `rule_based` 会把 trace 原文给用户，至少让人知道跑了什么、成没成 ——
+    /// 比回「服务不可用」诱导重试（导致重复执行）安全。
+    pub on_summarize: FallbackMode,
+    /// `on_decide` 这个键是否在配置文件里**显式写过**。
+    ///
+    /// 为什么要记它：`doctor` 要区分「你设的值」与「缺省值恰好也是它」。
+    /// 只比较值不够 —— 用户写 `on_decide = "rule_based"` 时值与缺省相同，
+    /// 但意图是「我确认过了」。把这种情况报成 `[默认]`，用户会以为自己的
+    /// 配置被忽略了（而这正是本次要修的那类「配了看不见」的问题）。
+    ///
+    /// `serde(skip)`：它是**来源元信息**，不是配置值，不该被序列化回文件，
+    /// 也不该出现在 `AppConfig::default()` 展开出的 TOML 里。
+    #[serde(skip)]
+    pub on_decide_explicit: bool,
+    /// `on_summarize` 是否显式写过。同 [`Self::on_decide_explicit`]。
+    #[serde(skip)]
+    pub on_summarize_explicit: bool,
+}
+
+impl Default for FallbackSection {
+    /// 缺省等于改名前的硬编码：两处都是 `rule_based`。
+    ///
+    /// 用**硬编码时的值**而不是 `FallbackMode::default()`：
+    /// 后者是 `Fail`，直接 derive 会让所有现有部署升级后行为突变。
+    fn default() -> Self {
+        Self {
+            on_decide: FallbackMode::RuleBased,
+            on_summarize: FallbackMode::RuleBased,
+            // 缺省配置里这两项不算「显式写过」—— 它们不是用户写的。
+            on_decide_explicit: false,
+            on_summarize_explicit: false,
+        }
+    }
+}
+
+/// 降级策略的三档。对应 `jarvis_brain::orchestrator::FallbackPolicy`。
+///
+/// 为什么这里另定义一个枚举而不是直接复用心智层的类型：
+/// 配置层不该依赖 `jarvis-brain` 的具体类型 —— 那样配置格式会跟着
+/// 内核重构一起变。中间这一层很薄（一个 `to_policy` 转换），
+/// 换来的是「改内核不影响配置文件格式」。
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackMode {
+    /// 整轮失败，如实报错。
+    #[default]
+    Fail,
+    /// 按命令特征猜（缺省行为）。
+    RuleBased,
+    /// 回一句「暂时不可用」。
+    Degrade,
+}
+
+impl FallbackMode {
+    /// 转成大脑层的策略枚举。
+    pub fn to_policy(self) -> jarvis_brain::orchestrator::FallbackPolicy {
+        use jarvis_brain::orchestrator::FallbackPolicy as P;
+        match self {
+            FallbackMode::Fail => P::Fail,
+            FallbackMode::RuleBased => P::RuleBased,
+            FallbackMode::Degrade => P::Degrade,
+        }
+    }
+
+    /// 供 `doctor` 显示的人话。
+    pub fn label(self) -> &'static str {
+        match self {
+            FallbackMode::Fail => "整轮失败（如实报错）",
+            FallbackMode::RuleBased => "按命令特征猜（命中关键词才执行）",
+            FallbackMode::Degrade => "回复服务不可用（不执行任何东西）",
+        }
+    }
+}
+
+/// 三个合法取值的清单（`fail` / `rule_based` / `degrade`）。
+///
+/// 为什么要单独导出而不是在错误信息里手打字符串：这串字必须与
+/// `serde(rename_all = "snake_case")` 的实际接受值保持一致。
+/// 靠一处常量 + 一条测试（`fallback_parses_all_three_modes`）守住，
+/// 比在两处各写一遍字符串、然后慢慢漂移要好。
+pub const FALLBACK_MODE_VALUES: [&str; 3] = ["fail", "rule_based", "degrade"];
+
+impl FallbackMode {
+    /// 从大脑层的策略反查回配置层的值。
+    ///
+    /// # 为什么需要「反查」这条看似多余的路径
+    ///
+    /// `doctor` 要报的是**生效值**，而唯一算数的生效值是装进
+    /// `Orchestrator` 的那一份（`orch.config().on_decide_failure`）。
+    /// 有了这个转换，展示路径就是「读编排器 → 反查成配置层枚举 → 打印」，
+    /// 而不是「把 `cfg` 抄一遍再打印」。
+    ///
+    /// 后者正是这个仓库历史上反复出现的缺陷形状：配置读进来了、展示也在报，
+    /// 但实际用的不是它，而展示替缺陷背书。
+    pub fn from_policy(policy: jarvis_brain::orchestrator::FallbackPolicy) -> Self {
+        use jarvis_brain::orchestrator::FallbackPolicy as P;
+        match policy {
+            P::Fail => FallbackMode::Fail,
+            P::RuleBased => FallbackMode::RuleBased,
+            P::Degrade => FallbackMode::Degrade,
+        }
+    }
 }
 
 /// 单个插件的配置节（`[brain.plugins.<id>]`）。
@@ -600,6 +742,116 @@ dim = 4096
 
         let rv = merged.get("recall-vector").unwrap();
         assert_eq!(rv.optional_u64("dim").unwrap(), Some(4096));
+    }
+
+    // -----------------------------------------------------------------------
+    // [brain.fallback]：降级策略从硬编码改成可配置
+    //
+    // 这一组守的是**向后兼容**这条硬约束：不写这一节时，两个值必须与
+    // 改造前 `assemble.rs` 里硬编码的 `RuleBased` 逐字相同。
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn fallback_default_is_rule_based() {
+        // 缺省值 = 改造前硬编码的值，不是 `FallbackMode` 的 derive 缺省（那是 Fail）。
+        // 这条一旦变红，所有没写 `[brain.fallback]` 的部署升级后行为就突变了。
+        let d = FallbackSection::default();
+        assert_eq!(d.on_decide, FallbackMode::RuleBased);
+        assert_eq!(d.on_summarize, FallbackMode::RuleBased);
+    }
+
+    #[test]
+    fn fallback_absent_section_keeps_legacy_behavior() {
+        // 整节不写 → 解析结果必须等于硬编码时的值（两个 RuleBased）。
+        use crate::config_file::from_toml_str;
+        use jarvis_brain::orchestrator::FallbackPolicy;
+
+        let cfg = from_toml_str("[memory]\ntop_k = 5\n").expect("应能解析");
+        assert_eq!(cfg.brain.fallback.on_decide, FallbackMode::RuleBased);
+        assert_eq!(cfg.brain.fallback.on_summarize, FallbackMode::RuleBased);
+        assert_eq!(
+            cfg.brain.fallback.on_decide.to_policy(),
+            FallbackPolicy::RuleBased,
+            "没配这一节时，判断失败必须是按命令特征猜（旧行为）"
+        );
+        assert_eq!(
+            cfg.brain.fallback.on_summarize.to_policy(),
+            FallbackPolicy::RuleBased,
+            "没配这一节时，汇总失败必须是按命令特征猜（旧行为）"
+        );
+    }
+
+    #[test]
+    fn fallback_parses_all_three_modes() {
+        // 三个合法字面量都要能解析，且大小写之外的拼写不变体必须被拒（下一条测）。
+        use crate::config_file::from_toml_str;
+
+        for (raw, want) in [
+            ("fail", FallbackMode::Fail),
+            ("rule_based", FallbackMode::RuleBased),
+            ("degrade", FallbackMode::Degrade),
+        ] {
+            let src = format!("[brain.fallback]\non_decide = \"{raw}\"\non_summarize = \"{raw}\"\n");
+            let cfg = from_toml_str(&src).unwrap_or_else(|e| panic!("{raw} 应能解析: {e}"));
+            assert_eq!(cfg.brain.fallback.on_decide, want, "on_decide={raw}");
+            assert_eq!(cfg.brain.fallback.on_summarize, want, "on_summarize={raw}");
+        }
+    }
+
+    #[test]
+    fn fallback_unknown_value_errors() {
+        // 写错必须**解析失败**，且错误信息里要列出三个合法值 ——
+        // 「配置被静默忽略」是这一层最不能出现的行为：用户以为改成 fail 了，
+        // 实际还在按命令特征猜，而没有任何提示。
+        use crate::config_file::from_toml_str;
+
+        let err = from_toml_str("[brain.fallback]\non_decide = \"xxx\"\n")
+            .expect_err("未知取值必须报错");
+        let msg = format!("{err:#}");
+        for legal in ["fail", "rule_based", "degrade"] {
+            assert!(
+                msg.contains(legal),
+                "错误信息必须指出合法值 {legal}；实际: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_to_policy_maps_correctly() {
+        // 配置层枚举 → 大脑层枚举的映射必须一一对应（且不能把 Fail/Degrade 弄反）。
+        use jarvis_brain::orchestrator::FallbackPolicy;
+
+        assert_eq!(FallbackMode::Fail.to_policy(), FallbackPolicy::Fail);
+        assert_eq!(FallbackMode::RuleBased.to_policy(), FallbackPolicy::RuleBased);
+        assert_eq!(FallbackMode::Degrade.to_policy(), FallbackPolicy::Degrade);
+    }
+
+    #[test]
+    fn fallback_label_is_human_readable() {
+        // doctor 直接打这个字符串。要求：非空、不是 snake_case 标识符、
+        // 不含下划线（否则就是把配置字面量当人话打了）。
+        for mode in [FallbackMode::Fail, FallbackMode::RuleBased, FallbackMode::Degrade] {
+            let label = mode.label();
+            assert!(!label.trim().is_empty(), "{mode:?} 的 label 不能为空");
+            assert!(
+                !label.contains('_'),
+                "{mode:?} 的 label 不能含 snake_case 下划线: {label}"
+            );
+            assert!(
+                label.chars().any(|c| !c.is_ascii()),
+                "{mode:?} 的 label 应当是中文人话，而不是标识符: {label}"
+            );
+        }
+        // 三档必须互相可区分，否则 doctor 里看不出选的是哪一档
+        let labels: Vec<&str> = [FallbackMode::Fail, FallbackMode::RuleBased, FallbackMode::Degrade]
+            .iter()
+            .map(|m| m.label())
+            .collect();
+        assert_eq!(
+            labels.len(),
+            labels.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            "三档 label 不能重复: {labels:?}"
+        );
     }
 
     #[test]

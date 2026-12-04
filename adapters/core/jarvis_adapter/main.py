@@ -39,7 +39,7 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-from .brain import BrainClient
+from .brain import BrainClient, client_from_connection
 from .config import AppConfig, load_config, resolve_plugin_dirs
 from .errors import AdapterError, BrainError, ConfigError
 from .manager import PluginInfo, PluginManager
@@ -314,12 +314,13 @@ async def async_main(args: argparse.Namespace) -> int:
         )
         return 2
 
-    brain = BrainClient(
-        base_url=cfg.core.jarvis.base_url,
+    brain = client_from_connection(
+        cfg.core.jarvis.connection(),
         timeout_seconds=cfg.core.jarvis.timeout_seconds,
         max_retries=cfg.core.jarvis.max_retries,
         connect_timeout_seconds=cfg.core.jarvis.connect_timeout_seconds,
     )
+    logger.info("大脑连法: %s", cfg.core.jarvis.describe_connection())
     stop_event = asyncio.Event()
     _install_signal_handlers(stop_event)
 

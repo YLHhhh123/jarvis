@@ -1559,20 +1559,17 @@ async def test_409_triggers_delete_webhook() -> None:
 
 async def test_webhook_mode_starts_server_and_sets_webhook() -> None:
     """webhook 模式：真的起 aiohttp 服务，真的 POST 一条 update 进来。"""
-    import socket
-
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-
     adapter = StubAdapter()
     emitted: list[IncomingMessage] = []
     cfg = {
         **BASE_CONFIG,
         "mode": MODE_WEBHOOK,
         "webhook_bind": "127.0.0.1",
-        "webhook_port": port,
+        # webhook_port=0：交给内核分配。
+        # 不要「先探一个空闲端口、关掉、再让 adapter 去绑」——中间那段窗口里
+        # 端口可能被别的进程（并行跑的另一个 pytest、本机 NapCat）抢走，
+        # 症状是「单独跑绿、一起跑红」。真实端口从绑好的 site 里读回来。
+        "webhook_port": 0,
         "webhook_path": "/tg/hook",
         "webhook_secret": "s3cret",
         "webhook_url": "https://example.test/tg/hook",
@@ -1580,6 +1577,10 @@ async def test_webhook_mode_starts_server_and_sets_webhook() -> None:
     adapter.attach(make_ctx(cfg, emitted))
     await adapter.start()
     try:
+        # 用实际绑定的端口，而不是假设等于配置值。
+        port = adapter._webhook_port
+        assert port > 0
+
         assert adapter.api.webhook_set == [("https://example.test/tg/hook", "s3cret")]
         assert adapter._poll_task is None
 
@@ -1608,13 +1609,6 @@ async def test_webhook_mode_starts_server_and_sets_webhook() -> None:
 
 
 async def test_webhook_mode_without_public_url_warns() -> None:
-    import socket
-
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-
     adapter = StubAdapter()
     adapter.attach(
         make_ctx(
@@ -1622,7 +1616,9 @@ async def test_webhook_mode_without_public_url_warns() -> None:
                 **BASE_CONFIG,
                 "mode": MODE_WEBHOOK,
                 "webhook_bind": "127.0.0.1",
-                "webhook_port": port,
+                # port=0：内核分配。这条用例只关心「没配 webhook_url 就不
+                # setWebhook」，不需要一个可预测的端口，更不该为此占固定端口。
+                "webhook_port": 0,
                 "webhook_url": "",
             },
             [],

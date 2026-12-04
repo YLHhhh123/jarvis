@@ -91,6 +91,16 @@ enum Mode {
         /// 允许的命令白名单（逗号分隔）。缺省不限制。
         #[arg(long)]
         allow: Option<String>,
+        /// 监听端点：执行部在这里等别人连进来，而不是只服务 stdin/stdout。
+        ///
+        /// 为什么需要它：默认的 exec 只服务父进程（stdio）。想让它常驻、
+        /// 让决策部随时上下线，就得有个监听点。配上这个参数后，执行部
+        /// **只**服务网络连接，不再读 stdin —— 两者混在一起会让
+        /// 「谁在跟谁说话」变成谜。
+        ///
+        /// 写法：tcp:127.0.0.1:7788 / unix:/run/jarvis-exec.sock
+        #[arg(long)]
+        listen: Option<String>,
         /// 并发任务上限。缺省 4。
         ///
         /// 为什么加这个参数：以前 `ProcessTable::new(4)` 是写死的，
@@ -104,6 +114,20 @@ enum Mode {
         /// 执行部启动命令（缺省用本程序自己的 exec 模式）
         #[arg(long)]
         exec_cmd: Option<String>,
+        /// 执行部端点（支持 stdio / tcp / unix / http）。
+        ///
+        /// 与 `--exec-cmd` 的区别：`--exec-cmd` 只会起子进程；
+        /// 端点可以让决策部连一个**已经在跑**的执行部，或跨机器连。
+        ///
+        /// 写法：
+        ///   tcp:127.0.0.1:7788
+        ///   unix:/run/jarvis-exec.sock
+        ///   stdio:jarvis exec --cwd .
+        ///
+        /// 两个参数都给时 `--exec-endpoint` 优先 —— 它更明确，
+        /// 而 `--exec-cmd` 会被忽略并 warn。
+        #[arg(long)]
+        exec_endpoint: Option<String>,
     },
     /// 两者合一
     Run {
@@ -223,9 +247,23 @@ async fn main() -> Result<()> {
             cwd,
             timeout,
             allow,
+            listen,
             max_concurrent,
-        } => run_exec(data_dir, cwd, timeout, allow, max_concurrent).await,
-        Mode::Brain { exec_cmd } => run_brain(data_dir, exec_cmd).await,
+        } => {
+            run_exec(
+                data_dir,
+                cwd,
+                timeout,
+                allow,
+                listen,
+                max_concurrent,
+            )
+            .await
+        }
+        Mode::Brain {
+            exec_cmd,
+            exec_endpoint,
+        } => run_brain(data_dir, exec_cmd, exec_endpoint).await,
         Mode::Run { cwd, timeout } => run_combined(data_dir, cwd, timeout).await,
         Mode::Wired => run_wired(data_dir).await,
         Mode::Doctor => run_doctor(&cfg, config_path.as_deref(), data_dir).await,
@@ -544,6 +582,7 @@ async fn run_exec(
     cwd: PathBuf,
     timeout: u64,
     allow: Option<String>,
+    listen: Option<String>,
     max_concurrent: Option<usize>,
 ) -> Result<()> {
     let sandbox = build_sandbox(cwd, timeout, allow)?;
@@ -556,13 +595,23 @@ async fn run_exec(
     // 但为将来接入 MCP / HTTP / 容器后端留好了口子。
     let registry = Arc::new(jarvis_exec::plugin::BackendRegistry::new());
     registry.register(Arc::new(jarvis_exec::LocalBackend::new(Arc::new(runner))));
-    let mut server = ExecServer::from_registry(registry, table);
+    let mut server = ExecServer::from_registry(registry, Arc::clone(&table));
 
     info!(
         version = jarvis_exec::EXEC_VERSION,
-        "执行部已就绪，等待 stdin 上的任务帧"
+        "执行部已就绪"
     );
 
+    // 配了 --listen 就只服务网络连接，不再读 stdin。
+    //
+    // 为什么两者不并存：stdin 和网络同时来任务时，日志里分不清「谁在跟谁
+    // 说话」，而且两个来源都会往同一个 ProcessTable 里塞任务，并发上限的
+    // 含义会变得含糊。要混合场景请起两个执行部进程，各自配置。
+    if let Some(endpoint) = listen {
+        return run_exec_listen(server, table, &endpoint).await;
+    }
+
+    info!("等待 stdin 上的任务帧");
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
     server
@@ -571,11 +620,77 @@ async fn run_exec(
         .context("执行部 stdio 循环异常退出")
 }
 
+/// 让执行部常驻在一个端点上，等决策部连进来。
+///
+/// 目前只支持 `tcp:` —— unix socket 的 `TransportPlugin` 还没实现
+/// （见 `jarvis_proto::transport` 的已知限制），报错会明确说出来，
+/// 而不是「监听失败」这种看不出所以然的话。
+async fn run_exec_listen(
+    mut server: ExecServer,
+    table: Arc<ProcessTable>,
+    endpoint: &str,
+) -> Result<()> {
+    use jarvis_proto::transport::{TransportEndpoint, TcpListener2};
+
+    let parsed = TransportEndpoint::parse(endpoint)
+        .map_err(|e| anyhow::anyhow!("--listen 端点不合法: {e}"))?;
+
+    let addr = match parsed {
+        TransportEndpoint::Tcp { addr } => addr,
+        other => {
+            return Err(anyhow::anyhow!(
+                "--listen 目前只支持 tcp:，收到 {}（unix 传输尚未实现）",
+                other.kind()
+            ));
+        }
+    };
+
+    let listener = TcpListener2::bind(addr)
+        .await
+        .with_context(|| format!("监听 {addr} 失败"))?;
+    info!(%addr, "执行部已开始监听，等待决策部连接");
+
+    // 一次只服务一个连接：决策部与执行部是一对一关系，
+    // 允许多连会让「任务归属哪个决策部」变成需要额外协议解决的问题。
+    loop {
+        let (peer, stream) = match listener.accept_raw().await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "接受连接失败，继续监听");
+                continue;
+            }
+        };
+        info!(%peer, "决策部已连接");
+
+        // 裸 TCP 流拆成读写两半交给现有 `ExecServer::serve` ——
+        // 阶段汇报、EOF 收尾、并发上限全都照旧，一行协议代码都不用改。
+        let (read_half, write_half) = stream.into_split();
+        let reader = tokio::io::BufReader::new(read_half);
+
+        // 注意：`serve` 内部把「对端关闭」记成「stdin 已关闭」——
+        // 那是 stdio 场景的措辞，在 TCP 下读起来会让人以为管道出问题了。
+        // 这里额外打一行说明真实原因，避免日志误导排查方向。
+        match server.serve(reader, write_half).await {
+            Ok(()) => info!(%peer, "决策部已断开，本次会话结束"),
+            Err(e) => warn!(%peer, error = %e, "该连接异常结束，继续监听"),
+        }
+
+        // 连接结束后重建 server：旧 server 的出站通道绑定在上一个会话上，
+        // 复用会让新连接的帧发进已经没人读的队列。
+        server = ExecServer::from_registry(server.registry().clone(), Arc::clone(&table));
+        info!("已重置会话状态，继续监听");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // brain 模式
 // ---------------------------------------------------------------------------
 
-async fn run_brain(data_dir: PathBuf, exec_cmd: Option<String>) -> Result<()> {
+async fn run_brain(
+    data_dir: PathBuf,
+    exec_cmd: Option<String>,
+    exec_endpoint: Option<String>,
+) -> Result<()> {
     ensure_data_dir(&data_dir)?;
 
     // 决策部需要人格库和记忆库都可用 —— 起不来就是配置问题，直接报错
@@ -590,9 +705,28 @@ async fn run_brain(data_dir: PathBuf, exec_cmd: Option<String>) -> Result<()> {
         "决策部数据层就绪"
     );
 
-    match exec_cmd {
-        Some(cmd) => info!(cmd = %cmd, "决策部将连接外部执行部"),
-        None => info!("未指定执行部，决策部进入待命（等待上层注入 TaskExecutor）"),
+    // 端点比命令更明确：端点可以指向一个**已经在跑**的执行部，
+    // 而命令只能起新进程。两个都给时按端点走，并把命令忽略的事实说出来 ——
+    // 静默忽略会让人以为 `--exec-cmd` 也生效了。
+    if exec_endpoint.is_some() && exec_cmd.is_some() {
+        warn!("同时给了 --exec-endpoint 和 --exec-cmd，按端点连接，命令被忽略");
+    }
+
+    match (&exec_endpoint, &exec_cmd) {
+        (Some(ep), _) => {
+            info!(endpoint = %ep, "决策部将按端点连接执行部");
+            // 真连一次：连不上就是配置问题，现在报错比等第一条消息时炸好。
+            let registry = jarvis_proto::transport::TransportRegistry::with_builtins();
+            let exec = jarvis_brain::StdioExecutor::from_endpoint(&registry, ep)
+                .await
+                .with_context(|| format!("连接执行部失败: {ep}"))?;
+            info!(backend = %ep, "执行部连接成功");
+            // 决策部本身不消费用户消息（那是适配器的事），
+            // 这里连上只为验证端点可用，然后保持进程存活等上层接线。
+            let _ = exec;
+        }
+        (None, Some(cmd)) => info!(cmd = %cmd, "决策部将连接外部执行部"),
+        (None, None) => info!("未指定执行部，决策部进入待命（等待上层注入 TaskExecutor）"),
     }
 
     // 决策部本身不监听网络也不读 stdin：它的输入来自调用方（QQ 适配器 / CLI），
@@ -1006,6 +1140,20 @@ fn planned_facts(cfg: &AppConfig, _data_dir: &std::path::Path) -> Result<config_
         exec_max_concurrent: Some(reported_concurrent),
         exec_allow_rules: Some(plan.allowed.len()),
         exec_args: plan.args,
+        // 推演值：走 `to_policy` → `from_policy` 这条与装配路径**同一份**映射。
+        //
+        // 为什么绕一圈而不直接写 `Some(cfg.brain.fallback.on_decide)`：
+        // 直接写等于 doctor 自己看一眼配置就报「生效了」，映射若写错
+        // （比如 Fail/Degrade 弄反）这里照样绿。绕这一圈至少让错映射
+        // 在 doctor 上表现为「配置 X、生效 Y」的 WARN。
+        //
+        // 不构造 `Orchestrator`：那会 spawn 执行部子进程，doctor 不做。
+        fallback_on_decide: Some(crate::brain_plugins::FallbackMode::from_policy(
+            cfg.brain.fallback.on_decide.to_policy(),
+        )),
+        fallback_on_summarize: Some(crate::brain_plugins::FallbackMode::from_policy(
+            cfg.brain.fallback.on_summarize.to_policy(),
+        )),
     })
 }
 
@@ -1613,7 +1761,7 @@ mod tests {
 
     #[test]
     fn doctor_section_covers_every_configured_item() {
-        // 需求 7（结构面）：7 项一个都不能少 —— 少一项就是又留一个盲区。
+        // 需求 7（结构面）：9 项一个都不能少 —— 少一项就是又留一个盲区。
         let (cfg, dir) = planned_cfg("all", "[exec]\nallowed_commands = [\"ls\"]\n");
         let facts = planned_facts(&cfg, &dir).expect("推演应成功");
         let checks = facts.checks(&cfg);
@@ -1625,10 +1773,84 @@ mod tests {
             "[memory] 召回后端",
             "[memory] index_path",
             "[embedding]",
+            "[brain.fallback] on_decide",
+            "[brain.fallback] on_summarize",
         ] {
             line_for(&checks, needle);
         }
-        assert_eq!(checks.len(), 7);
+        assert_eq!(checks.len(), 9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // [brain.fallback]：doctor 必须报**生效值**并区分 [默认] / [自定义]
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn doctor_reports_fallback_default() {
+        // 不写 `[brain.fallback]` → 两行都出现、值是按命令特征猜、标 [默认]。
+        // 这一条同时守住「不配这一节时行为逐字不变」在 doctor 上的可见性。
+        let (cfg, dir) = planned_cfg("fbdef", "");
+        let facts = planned_facts(&cfg, &dir).expect("推演应成功");
+        let checks = facts.checks(&cfg);
+
+        let decide = line_for(&checks, "[brain.fallback] on_decide");
+        assert_eq!(decide.level, config_file::CheckLevel::Ok, "{}", decide.message);
+        assert!(
+            decide.message.contains("按命令特征猜"),
+            "必须打人话而不是标识符: {}",
+            decide.message
+        );
+        assert!(
+            decide.message.contains("[默认]"),
+            "没写过就必须标 [默认]: {}",
+            decide.message
+        );
+
+        let summ = line_for(&checks, "[brain.fallback] on_summarize");
+        assert_eq!(summ.level, config_file::CheckLevel::Ok, "{}", summ.message);
+        assert!(summ.message.contains("按命令特征猜"), "{}", summ.message);
+        assert!(summ.message.contains("[默认]"), "{}", summ.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_reports_fallback_custom() {
+        // 写了 `on_decide = "fail"` → 显示「整轮失败」并标 [自定义]；
+        // 没写的 `on_summarize` 仍标 [默认]（两项独立判定，不能一荣俱荣）。
+        let (cfg0, dir) = planned_cfg("fbcus", "");
+        let _ = cfg0;
+        let cfg = toml_cfg_with(&dir, "[brain.fallback]\non_decide = \"fail\"\n");
+        assert_eq!(cfg.brain.fallback.on_decide_explicit, true);
+        assert_eq!(cfg.brain.fallback.on_summarize_explicit, false);
+
+        let facts = planned_facts(&cfg, &dir).expect("推演应成功");
+        let checks = facts.checks(&cfg);
+
+        let decide = line_for(&checks, "[brain.fallback] on_decide");
+        assert_eq!(decide.level, config_file::CheckLevel::Ok, "{}", decide.message);
+        assert!(
+            decide.message.contains("整轮失败"),
+            "必须报 fail 的人话: {}",
+            decide.message
+        );
+        assert!(
+            decide.message.contains("[自定义]"),
+            "写过就必须标 [自定义]: {}",
+            decide.message
+        );
+
+        let summ = line_for(&checks, "[brain.fallback] on_summarize");
+        assert!(
+            summ.message.contains("按命令特征猜"),
+            "没写的另一项要保持缺省值: {}",
+            summ.message
+        );
+        assert!(
+            summ.message.contains("[默认]"),
+            "没写的另一项仍标 [默认]: {}",
+            summ.message
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

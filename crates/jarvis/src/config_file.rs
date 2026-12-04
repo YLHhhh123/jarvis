@@ -1123,6 +1123,15 @@ pub struct AppliedFacts {
     pub exec_allow_rules: Option<usize>,
     /// 下发的完整参数（供 doctor 原文展示，避免「说生效了其实没传」）。
     pub exec_args: Vec<String>,
+    /// LLM 判断失败时**实际生效**的降级策略。
+    ///
+    /// `None` = 没测（doctor 推演层在极端情况下也可能给不出）。
+    /// 这个值要么从真的装进 `Orchestrator` 的 `config()` 回读，
+    /// 要么按同一份转换函数推演 —— 绝不能再从 `cfg` 抄一遍，
+    /// 那正好是「配置值冒充生效值」的老毛病。
+    pub fallback_on_decide: Option<crate::brain_plugins::FallbackMode>,
+    /// LLM 汇总失败时**实际生效**的降级策略。
+    pub fallback_on_summarize: Option<crate::brain_plugins::FallbackMode>,
 }
 
 impl AppliedFacts {
@@ -1311,6 +1320,47 @@ impl AppliedFacts {
             out.push(ConfigCheck::warn(format!(
                 "[embedding]: 配了 {emb}，但凭据为空且未启用语义检索"
             )));
+        }
+
+        // ---- [brain.fallback] on_decide / on_summarize ----
+        //
+        // 这两行守的是「降级策略可配置」这条需求的**可见性**：
+        // 用户改了 `[brain.fallback]` 之后，唯一能确认「真的生效了」的地方
+        // 就是这里。所以口径与上面几项一致：报生效值，并标 [默认]/[自定义]。
+        // `[默认]` 的判据是「用户有没有显式写」，不是「值等不等于缺省值」——
+        // 显式写 `rule_based` 与缺省值相同，但意图是「我确认过」。
+        for (which, got, explicit, want) in [
+            (
+                "on_decide",
+                self.fallback_on_decide,
+                cfg.brain.fallback.on_decide_explicit,
+                cfg.brain.fallback.on_decide,
+            ),
+            (
+                "on_summarize",
+                self.fallback_on_summarize,
+                cfg.brain.fallback.on_summarize_explicit,
+                cfg.brain.fallback.on_summarize,
+            ),
+        ] {
+            match got {
+                Some(mode) => {
+                    let origin = if explicit { "[自定义]" } else { "[默认]" };
+                    if mode == want {
+                        out.push(ConfigCheck::ok(format!(
+                            "[brain.fallback] {which}: {}{origin}",
+                            mode.label()
+                        )));
+                    } else {
+                        out.push(ConfigCheck::warn(format!(
+                            "[brain.fallback] {which}: 配置 {want:?}，但生效的是 {mode:?}（配置未生效！）"
+                        )));
+                    }
+                }
+                None => out.push(ConfigCheck::warn(format!(
+                    "[brain.fallback] {which}: 未实测（编排器未构造）"
+                ))),
+            }
         }
 
         out
@@ -1575,15 +1625,40 @@ fn build(text: &str, use_env: bool) -> Result<AppConfig> {
     let defaults = defaults_value()?;
     let mut merged = defaults.clone();
 
+    // `[brain.fallback]` 的两个键有没有被**用户**写过。
+    //
+    // 为什么不能靠「值等于缺省值」推断：用户显式写 `on_decide = "rule_based"`
+    // 时值与缺省相同，但意图是「我确认过这一档」。doctor 要报 `[自定义]`，
+    // 否则用户会以为自己写的配置没被读进来。
+    //
+    // 判定放在这里而不是反序列化里：serde 只看「合成后的值」，
+    // 分不清它来自默认值还是文件。只有这一层同时看得见两份输入。
+    let mut fallback_explicit = (false, false);
+
     if !text.trim().is_empty() {
         let file: toml::Value = toml::from_str(text).context("配置文件不是合法的 TOML")?;
         if !file.is_table() {
             bail!("配置文件顶层必须是表，例如 [llm] / [embedding] / [memory]");
         }
+        fallback_explicit = fallback_keys_in_file(&file);
         // 拼错的键在 serde 里会被静默丢弃 —— 那是排查起来最费劲的一类问题，
         // 所以这里主动比对默认结构并告警。
         warn_unknown_keys(&file, &defaults, "");
         merge_into(&mut merged, &file);
+    }
+
+    // 环境变量覆盖也算「用户显式设过」：容器里给
+    // `JARVIS__BRAIN__FALLBACK__ON_DECIDE=fail` 与写进文件是同一个意图。
+    // 但 `apply_value_env_overrides` 只遍历**已存在**的键，而
+    // `brain.fallback.on_decide` 在默认结构里必然存在，所以这里只需探一次
+    // 环境变量是否非空 —— 它已经进 `merged` 了。
+    if use_env {
+        if read_env_non_empty(&fallback_env_var("ON_DECIDE")).is_some() {
+            fallback_explicit.0 = true;
+        }
+        if read_env_non_empty(&fallback_env_var("ON_SUMMARIZE")).is_some() {
+            fallback_explicit.1 = true;
+        }
     }
 
     if use_env {
@@ -1591,6 +1666,9 @@ fn build(text: &str, use_env: bool) -> Result<AppConfig> {
         // 语音是嵌套节（`[audio.stt]` / `[audio.tts]`），通用覆盖处理不了表套表，
         // 这里单独走一遍专用前缀。
         apply_audio_env_overrides(&mut merged)?;
+        // `[brain.fallback]` 同样是表套表（brain → fallback → 字段），
+        // 通用覆盖只走两层，够不到。单独处理一遍，让容器部署也能改降级策略。
+        apply_brain_fallback_env_overrides(&mut merged)?;
     }
 
     // 走一趟文本而不是 `Value::try_into`：这一步的行为在两版 toml 之间最稳，
@@ -1598,12 +1676,39 @@ fn build(text: &str, use_env: bool) -> Result<AppConfig> {
     let rendered = toml::to_string(&merged).context("合并后的配置重新序列化失败")?;
     let mut cfg: AppConfig = toml::from_str(&rendered).context("配置项类型不匹配")?;
 
+    // 把「来源」补回去（这两个字段是 `serde(skip)` 的，解析时必然为 false）。
+    cfg.brain.fallback.on_decide_explicit = fallback_explicit.0;
+    cfg.brain.fallback.on_summarize_explicit = fallback_explicit.1;
+
     if use_env {
         apply_credential_env(&mut cfg);
     }
 
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// `[brain.fallback]` 两个键对应的环境变量名。
+fn fallback_env_var(field_upper: &str) -> String {
+    format!("{ENV_PREFIX}BRAIN__FALLBACK__{field_upper}")
+}
+
+/// 看用户给的 TOML 里有没有真的写 `[brain.fallback] on_decide / on_summarize`。
+///
+/// 返回值是 `(on_decide 写了?, on_summarize 写了?)`。
+/// 只认这两条具体路径：整节存在但只写了一项时，另一项仍算默认。
+fn fallback_keys_in_file(file: &toml::Value) -> (bool, bool) {
+    let table = file
+        .get("brain")
+        .and_then(|b| b.get("fallback"))
+        .and_then(|f| f.as_table());
+    match table {
+        Some(t) => (
+            t.contains_key("on_decide"),
+            t.contains_key("on_summarize"),
+        ),
+        None => (false, false),
+    }
 }
 
 /// 把 `AppConfig::default()` 变成一张 TOML 表，作为合并底座。
@@ -1748,6 +1853,56 @@ fn apply_value_env_overrides(root: &mut toml::Value) -> Result<()> {
                 .with_context(|| format!("环境变量 {var} 覆盖 {section}.{key} 失败"))?;
             *slot = new;
         }
+    }
+    Ok(())
+}
+
+/// `[brain.fallback]` 的环境变量覆盖。
+///
+/// 通用覆盖（[`apply_value_env_overrides`]）只走「节 → 字段」两层，
+/// 而这一节是三层（`brain` → `fallback` → 字段），够不到。
+///
+/// 变量名沿用同一套约定：`JARVIS__BRAIN__FALLBACK__ON_DECIDE=fail`。
+///
+/// # 为什么这里要做完整校验而不只是塞值
+///
+/// 用户写 `ON_DECIDE=rulebased`（少下划线）时如果原样塞进去，
+/// 最终会在 serde 反序列化那一步报一个只说「unknown variant」的错，
+/// 看不出是哪个配置项。这里就地报错并列出三个合法值。
+fn apply_brain_fallback_env_overrides(root: &mut toml::Value) -> Result<()> {
+    let Some(table) = root.as_table_mut() else {
+        return Ok(());
+    };
+    // 默认结构里 `[brain.fallback]` 一定存在（`BrainSection::default()` 会展开），
+    // 但为了不依赖这个隐含约定，缺的时候补出来。
+    let brain = table
+        .entry("brain".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let Some(brain_tbl) = brain.as_table_mut() else {
+        bail!("配置项 brain 必须是表（[brain]）");
+    };
+    let fallback = brain_tbl
+        .entry("fallback".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let Some(fb_tbl) = fallback.as_table_mut() else {
+        bail!("配置项 brain.fallback 必须是表（[brain.fallback]）");
+    };
+
+    for (field, upper) in [("on_decide", "ON_DECIDE"), ("on_summarize", "ON_SUMMARIZE")] {
+        let var = fallback_env_var(upper);
+        let Some(raw) = read_env_non_empty(&var) else {
+            continue;
+        };
+        let value = raw.trim().to_ascii_lowercase();
+        // 只接受三个字面量。写 `RuleBased` / `RULE_BASED` 也认（统一转小写），
+        // 但 `rulebased` 这种不在清单里的一律报错。
+        if !crate::brain_plugins::FALLBACK_MODE_VALUES.contains(&value.as_str()) {
+            bail!(
+                "{var} 的取值 {raw:?} 不合法；合法值：{}",
+                crate::brain_plugins::FALLBACK_MODE_VALUES.join(" / ")
+            );
+        }
+        fb_tbl.insert(field.to_string(), toml::Value::String(value));
     }
     Ok(())
 }
@@ -3434,6 +3589,8 @@ command = "/bin/whisper-cli"
             exec_max_concurrent: Some(cfg.exec.max_concurrent as u32),
             exec_allow_rules: Some(cfg.exec.allowed_commands.len()),
             exec_args: Vec::new(),
+            fallback_on_decide: Some(cfg.brain.fallback.on_decide),
+            fallback_on_summarize: Some(cfg.brain.fallback.on_summarize),
         }
     }
 
@@ -3662,7 +3819,7 @@ command = "/bin/whisper-cli"
 
     #[test]
     fn every_applied_check_has_a_line() {
-        // 需求 7（结构面）：7 类配置项每一项都必须出现在自检里。
+        // 需求 7（结构面）：9 类配置项每一项都必须出现在自检里。
         // 少一项 = 用户看不到那一项的生效状态，等于又留了一个盲区。
         let cfg =
             from_toml_str("[exec]\nallowed_commands = [\"ls\"]\nmax_concurrent = 2\n").expect("应合法");
@@ -3675,10 +3832,12 @@ command = "/bin/whisper-cli"
             "[memory] 召回后端",
             "[memory] index_path",
             "[embedding]",
+            "[brain.fallback] on_decide",
+            "[brain.fallback] on_summarize",
         ] {
             find(&checks, needle);
         }
-        assert_eq!(checks.len(), 7, "自检项数应与清单一致");
+        assert_eq!(checks.len(), 9, "自检项数应与清单一致");
     }
 
     #[test]

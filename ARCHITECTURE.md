@@ -219,8 +219,26 @@ MIN_CONFIDENCE = 0.05`，保证满员时每条仍高于噪声线，改任何一�
 
 降级文案固定为 `（服务暂时不可用，请稍后重试）`。为什么不是「AI 挂了」：前者是用户能据
 以行动的信息，后者只是暴露内部拓扑；而且这句话会在多种故障下复用（LLM 超时、返回垃圾
-JSON、上游 5xx），一句具体原因必然有一半场合是错的。**当前实现里两个调用点都硬编码为
-`RuleBased`**（见 `assemble.rs`），没有对应配置节。
+JSON、上游 5xx），一句具体原因必然有一半场合是错的。
+
+**两个调用点各自可配置**，节是 `[brain.fallback]`，缺省 `rule_based`：
+
+```toml
+[brain.fallback]
+on_decide    = "rule_based"   # fail | rule_based | degrade
+on_summarize = "rule_based"
+```
+
+不写这一节时行为与旧版本逐字相同（两项都是 `rule_based`）。配置层枚举
+`FallbackMode`（`jarvis/src/brain_plugins.rs`）经 `to_policy()` 映射到
+`jarvis_brain::orchestrator::FallbackPolicy`，装配点唯一
+（`assemble.rs` 的 `on_decide_failure` / `on_summarize_failure`）。
+这样做的理由很直白：硬编码等于把「本地单人用」这一种部署的偏好强加给所有人，
+而对外服务里「猜用户要执行什么」比「请他重试」危险得多 —— 且用户看不出有这回事。
+
+`doctor` 的「配置生效性」一节会各打一行生效值，并标 `[默认]` / `[自定义]`；
+判据是**配置里有没有显式写**（不是值等不等于缺省值），因为显式写
+`rule_based` 与缺省值相同但意图是「我确认过这一档」。
 
 #### 四：召回失败收敛成「本轮无记忆」，不是「对话失败」
 

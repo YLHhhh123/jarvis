@@ -337,8 +337,12 @@ class MediaProcessor:
             return None
 
         try:
+            # **必须带 trust_env** —— aiohttp 的 ClientSession 默认不读 HTTP_PROXY。
+            # 在必须走代理才能出网的环境里（WSL 走宿主代理、企业内网），
+            # 默认行为只会得到语焉不详的 TimeoutError：语音/图片附件永远下不下来。
             async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=self._download_timeout)
+                timeout=aiohttp.ClientTimeout(total=self._download_timeout),
+                trust_env=True,
             ) as session:
                 async with session.get(att.url) as resp:
                     if resp.status >= 400:

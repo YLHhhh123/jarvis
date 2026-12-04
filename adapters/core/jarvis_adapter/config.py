@@ -5,7 +5,7 @@
     AppConfig
     ├─ core: CoreConfig
     │   ├─ behavior: BehaviorConfig   (group_respond_all / max_reply_chars / ...)
-    │   ├─ Jarvis:    JarvisConfig      (base_url / timeout_seconds / ...)
+    │   ├─ Jarvis:    JarvisConfig      (transport / base_url / command / timeout ...)
     │   ├─ logging:  LoggingConfig    (level / file)
     │   └─ plugin_dirs: list[str]     (目录插件的扫描路径)
     └─ adapters: dict[str, dict]      (键 = 插件名)
@@ -72,6 +72,14 @@ DEFAULT_MAX_RETRIES = 2
 DEFAULT_LOG_LEVEL = "INFO"
 DEFAULT_LOG_FILE = ""
 
+#: 传输方式。``http`` 是历史形态（也是缺省），``stdio`` 是单机部署不开端口。
+DEFAULT_TRANSPORT = "http"
+
+#: 已知的传输名。与 ``transport.DEFAULT_TRANSPORT_FACTORIES`` 保持同步 ——
+#: 这里手写一份的理由是配置校验不该 import 传输实现（那会把 aiohttp
+#: 拖进「只读配置」的路径），代价是新增传输要改两处，注释已标注。
+KNOWN_TRANSPORTS = ("http", "stdio")
+
 #: 语音相关的默认值。
 #:
 #: ``stt_enabled`` 默认 **true**：语音附件本身就意味着「用户想让你听懂」。
@@ -105,27 +113,98 @@ ENV_SEP = "__"
 
 
 @dataclass(frozen=True, slots=True)
+class BrainConnection:
+    """层间传输的连接参数（``[core.jarvis]`` 的 ``transport`` / ``base_url`` / ``command``）。
+
+    为什么单独一个类型而不是把三个字段散在 ``JarvisConfig`` 里：
+    ``transport.build_transport`` 只需要这三样。用一个只有三个字段的小对象
+    传过去，比把整个 ``JarvisConfig`` 塞进传输层干净 —— 传输层不该知道
+    ``max_retries`` 这种东西（那是 ``BrainClient`` 的策略）。
+
+    ``base_url`` 为空是合法状态：``transport = "stdio"`` 时压根没有 HTTP 地址。
+    校验放在 ``JarvisConfig.__post_init__``（按传输名分别要求），不在这里 ——
+    否则单独 new 一个 ``BrainConnection()`` 就得先编一个 base_url。
+    """
+
+    transport: str = DEFAULT_TRANSPORT
+    base_url: str = ""
+    command: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class JarvisConfig:
-    """Jarvis HTTP 客户端配置。"""
+    """Jarvis 客户端配置。
+
+    向后兼容：``JarvisConfig(base_url="http://x:1")`` 照旧可用，
+    ``transport`` 缺省是 ``http``。
+    """
 
     base_url: str = DEFAULT_BASE_URL
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS
     max_retries: int = DEFAULT_MAX_RETRIES
+    transport: str = DEFAULT_TRANSPORT
+    """连法：``http``（历史形态）或 ``stdio``（起子进程，不占端口）。"""
+
+    command: tuple[str, ...] = ()
+    """``stdio`` 用的命令，如 ``("jarvis", "brain", "--exec-cmd", "jarvis exec")``。
+
+    ``--exec-cmd`` 是 ``jarvis brain`` 的必需参数：它告诉决策部去哪找执行部。
+    """
 
     def __post_init__(self) -> None:
-        if not self.base_url.strip():
-            raise ValueError("core.jarvis.base_url 不能为空")
-        # 统一去尾斜杠：手写 ``JarvisConfig(base_url="http://x/")`` 同样要能拼出
-        # 合法 URL，否则会得到 ``http://x//v1/chat``。
-        if self.base_url.endswith("/"):
-            object.__setattr__(self, "base_url", self.base_url.rstrip("/"))
+        name = str(self.transport or DEFAULT_TRANSPORT).strip().lower()
+        # 统一小写：TOML 里写 ``HTTP``、环境变量里写 ``STDIO`` 都该认。
+        if name != self.transport:
+            object.__setattr__(self, "transport", name)
+        if name not in KNOWN_TRANSPORTS:
+            raise ValueError(
+                f"core.jarvis.transport = {self.transport!r} 非法，"
+                f"可选 {list(KNOWN_TRANSPORTS)}"
+            )
+
+        if name == "stdio":
+            if not self.command:
+                raise ValueError(
+                    "core.jarvis.transport = \"stdio\" 时必须给 command，例如 "
+                    'command = ["jarvis", "brain", "--exec-cmd", "jarvis exec --cwd ."]'
+                )
+            # stdio 不需要 base_url；给了也不报错（方便同一份配置切换传输），
+            # 但去掉尾斜杠，避免日志里出现 ``http://x/`` 这种半成品。
+            if self.base_url.endswith("/"):
+                object.__setattr__(self, "base_url", self.base_url.rstrip("/"))
+        else:
+            if not self.base_url.strip():
+                raise ValueError("core.jarvis.base_url 不能为空")
+            # 统一去尾斜杠：手写 ``JarvisConfig(base_url="http://x/")`` 同样要能拼出
+            # 合法 URL，否则会得到 ``http://x//v1/chat``。
+            if self.base_url.endswith("/"):
+                object.__setattr__(self, "base_url", self.base_url.rstrip("/"))
+
         if self.timeout_seconds <= 0:
             raise ValueError("core.jarvis.timeout_seconds 必须为正数")
         if self.connect_timeout_seconds <= 0:
             raise ValueError("core.jarvis.connect_timeout_seconds 必须为正数")
         if self.max_retries < 0:
             raise ValueError("core.jarvis.max_retries 不能为负")
+
+    def connection(self) -> BrainConnection:
+        """给 ``transport.build_transport`` 的三个字段。"""
+        return BrainConnection(
+            transport=self.transport,
+            base_url=self.base_url,
+            command=self.command,
+        )
+
+    def describe_connection(self) -> str:
+        """一行摘要：连法 + 目标。启动日志用。
+
+        ``http`` 只打地址不带前缀 —— 日志里已经写着 ``Jarvis=``，
+        再叠一个 ``http=`` 只会得到 ``Jarvis=http=http://...`` 这种噪音。
+        """
+        if self.transport == "stdio":
+            return f"stdio={' '.join(self.command) or '?'}"
+        return self.base_url
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +320,7 @@ class AppConfig:
         """一行摘要，启动时打日志用。"""
         b = self.core.behavior
         return (
-            f"Jarvis={self.core.jarvis.base_url} "
+            f"Jarvis={self.core.jarvis.describe_connection()} "
             f"timeout={self.core.jarvis.timeout_seconds}s "
             f"respond_all={b.group_respond_all} "
             f"max_reply_chars={b.max_reply_chars} "
@@ -298,6 +377,58 @@ def _as_str(value: Any, default: str) -> str:
     if value is None:
         return default
     return str(value)
+
+
+def _as_command(value: Any) -> tuple[str, ...]:
+    """解析 ``core.jarvis.command``（stdio 传输的启动命令）。
+
+    三种来源都要认：
+
+    - TOML 数组：``command = ["jarvis", "brain", "--exec-cmd", "jarvis exec"]``
+    - 环境变量：``jarvis_adapter__CORE__JARVIS__COMMAND=jarvis brain --exec-cmd ...``
+    - 空：``()``（只有 http 传输会这样）
+
+    **元素里保留空格**：``--exec-cmd "jarvis exec --cwd ."`` 是**一个**参数，
+    不是七个。所以环境变量形态按 shlex 切（与 shell 同规则，引号内不切），
+    TOML 数组形态则原样保留每个元素 —— 数组已经是切好的了。
+
+    为什么环境变量不能像 ``allow_from`` 那样按空白切：``--exec-cmd`` 的值本身
+    带空格，按空白切会把一条命令劈成七个参数，执行部收到成立不了的
+    ``--exec-cmd jarvis``。
+    """
+    if value is None or value == "":
+        return ()
+    if isinstance(value, str):
+        import shlex
+
+        try:
+            parts = shlex.split(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"core.jarvis.command 解析失败（引号不配对？）: {value!r}（{exc}）"
+            ) from exc
+        return tuple(p for p in parts if p != "")
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for item in value:
+            if isinstance(item, bool):
+                raise ValueError(
+                    f"core.jarvis.command 里出现布尔值 {item!r}，这里要的是命令参数"
+                )
+            if not isinstance(item, (str, int, float)):
+                raise ValueError(
+                    f"core.jarvis.command 里的元素必须是字符串，收到 "
+                    f"{type(item).__name__}: {item!r}"
+                )
+            text = str(item)
+            # 空串丢掉：``["jarvis", "", "brain"]`` 多半是手滑，传给 subprocess
+            # 会变成一个空参数，报错点离真相很远。
+            if text.strip():
+                out.append(text)
+        return tuple(out)
+    raise ValueError(
+        f"core.jarvis.command 必须是字符串数组或字符串，收到 {type(value).__name__}"
+    )
 
 
 def _section(raw: Mapping[str, Any], name: str, origin: str = "") -> Mapping[str, Any]:
@@ -587,6 +718,8 @@ def load_config(
             jarvis_raw.get("connect_timeout_seconds"), DEFAULT_CONNECT_TIMEOUT_SECONDS
         ),
         max_retries=_as_int(jarvis_raw.get("max_retries"), DEFAULT_MAX_RETRIES),
+        transport=_as_str(jarvis_raw.get("transport"), DEFAULT_TRANSPORT),
+        command=_as_command(jarvis_raw.get("command")),
     )
     logging_cfg = LoggingConfig(
         level=_as_str(logging_raw.get("level"), DEFAULT_LOG_LEVEL).upper(),
@@ -642,12 +775,15 @@ __all__ = [
     "DEFAULT_STT_ENABLED",
     "DEFAULT_STT_LANGUAGE",
     "DEFAULT_STT_TIMEOUT_SECONDS",
+    "DEFAULT_TRANSPORT",
     "DEFAULT_TTS_TIMEOUT_SECONDS",
     "DEFAULT_TTS_VOICE",
     "ENV_PREFIX",
     "ENV_SEP",
+    "KNOWN_TRANSPORTS",
     "AppConfig",
     "AudioConfig",
+    "BrainConnection",
     "CoreConfig",
     "GroupRule",
     "LoggingConfig",

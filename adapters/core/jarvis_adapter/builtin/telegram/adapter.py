@@ -77,6 +77,26 @@ MODE_WEBHOOK = "webhook"
 VALID_MODES = frozenset({MODE_POLLING, MODE_WEBHOOK})
 
 
+def _bound_port(site: Any, fallback: int) -> int:
+    """读出 ``TCPSite`` **实际**绑定的端口。
+
+    为什么需要它：配置里 ``webhook_port = 0`` 时由内核分配端口，此时
+    「配置值」不是真实监听端口。把 0 写进日志或回给调用方，排查时毫无意义
+    （而且无法从外面 POST 进来）。取不到就退回 fallback，不抛异常——
+    这只是为了让日志准确，不该成为启动失败的新原因。
+    """
+    server = getattr(site, "_server", None)
+    sockets = getattr(server, "sockets", None) or ()
+    for sock in sockets:
+        try:
+            port = sock.getsockname()[1]
+        except (OSError, IndexError):
+            continue
+        if isinstance(port, int) and port > 0:
+            return port
+    return fallback
+
+
 class TelegramAdapter(AdapterPlugin):
     """Telegram Bot API 适配器。"""
 
@@ -117,6 +137,9 @@ class TelegramAdapter(AdapterPlugin):
 
         self._webhook_site: Any = None
         """webhook 模式的 ``TCPSite``。"""
+
+        self._webhook_port: int = 0
+        """webhook **实际**监听端口。配置 0 时这里是内核分配的那个真实端口。"""
 
         self._poll_timeout = 30
 
@@ -240,7 +263,11 @@ class TelegramAdapter(AdapterPlugin):
         if not path.startswith("/"):
             path = "/" + path
         bind = str(cfg.get("webhook_bind", "0.0.0.0") or "0.0.0.0")
-        port = int(cfg.get("webhook_port", 8891) or 8891)
+        # 不能用 ``cfg.get(...) or 8891``：``0`` 是合法端口（让内核分配）。
+        # 用 ``or`` 会把 0 悄悄改写成 8891 —— 于是「配置 port=0 的测试」实际上
+        # 仍然去抢固定的 8891，并行跑就撞车。
+        raw_port = cfg.get("webhook_port", 8891)
+        port = 8891 if raw_port is None or raw_port == "" else int(raw_port)
         secret = str(cfg.get("webhook_secret", "") or "")
         public_url = str(cfg.get("webhook_url", "") or "")
 
@@ -263,7 +290,11 @@ class TelegramAdapter(AdapterPlugin):
 
         self._webhook_runner = runner
         self._webhook_site = site
-        self.ctx.logger.info("webhook 监听 http://%s:%d%s", bind, port, path)
+        # 日志里报**实际**绑定的端口：配置 0 时内核会分配一个，"监听 0" 对排查毫无意义。
+        self._webhook_port = _bound_port(site, port)
+        self.ctx.logger.info(
+            "webhook 监听 http://%s:%d%s", bind, self._webhook_port, path
+        )
 
         if not public_url:
             # 不自动 setWebhook：公网 URL 只有部署的人知道，
@@ -469,6 +500,7 @@ class TelegramAdapter(AdapterPlugin):
         self._poll_task = None
         self._webhook_runner = None
         self._webhook_site = None
+        self._webhook_port = 0
         self._api = None
         self._started = False
 

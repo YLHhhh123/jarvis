@@ -20,8 +20,15 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub mod stage;
+pub mod transport;
 
 pub use stage::{StageStatus, TaskStage};
+
+// 传输插件层：把「怎么连执行部」从硬编码变成可插拔。
+// 顶层重导出高频类型，调用方不必写 `jarvis_proto::transport::` 全路径。
+pub use transport::{
+    FrameTransport, TransportEndpoint, TransportError, TransportPlugin, TransportRegistry,
+};
 
 /// 协议版本。两侧握手时比对，不匹配直接拒绝 —— 比跑到一半才发现字段缺失好。
 pub const PROTOCOL_VERSION: u32 = 1;

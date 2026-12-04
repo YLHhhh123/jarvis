@@ -185,7 +185,10 @@ class DiscordAPI:
         if self._session is not None:
             return
         timeout = aiohttp.ClientTimeout(total=self._timeout)
-        self._session = aiohttp.ClientSession(timeout=timeout)
+        # **必须带 trust_env** —— aiohttp 的 ClientSession 默认不读 HTTP_PROXY。
+        # 在必须走代理才能出网的环境里（WSL 走宿主代理、企业内网），
+        # 默认行为只会得到语焉不详的 TimeoutError（discord.com 根本连不上）。
+        self._session = aiohttp.ClientSession(timeout=timeout, trust_env=True)
         self._own_session = True
 
     async def close(self) -> None:

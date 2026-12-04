@@ -600,7 +600,12 @@ def make_ctx(config: dict[str, Any], emitted: list[IncomingMessage]) -> PluginCo
 
 
 BASE_CONFIG: dict[str, Any] = {
-    "port": 6221,
+    # port=0：让内核分配，不占任何固定端口。
+    # 为什么不写 6221：本机 NapCat / 上一轮没退干净的进程可能正占着它，
+    # 而 QQAdapter.start() 会先做 bind 预检，占着就直接抛「端口已被占用」——
+    # 症状正是「单独跑绿、一起跑红」，换台机器复现不了。
+    # 这里验证的是「配置里的 port 原样交给 run_task」，用 0 不影响这条语义。
+    "port": 0,
     "bind": "127.0.0.1",
     "path": "/ws",
     "access_token": "secret-token",
@@ -617,7 +622,9 @@ async def test_start_registers_handlers_and_emits() -> None:
     await adapter.start()
     try:
         assert adapter.bot.server_app.runs, "run_task 应被调用一次"
-        assert adapter.bot.server_app.runs[0]["port"] == 6221
+        # 断言「配置里的 port 原样传给 run_task」，而不是绑死某个具体端口号：
+        # 具体号是部署参数，拿它做断言只会把测试绑到本机环境上。
+        assert adapter.bot.server_app.runs[0]["port"] == BASE_CONFIG["port"]
         assert {"message.group", "message.private", "meta_event"} <= set(
             adapter.bot.handlers
         )

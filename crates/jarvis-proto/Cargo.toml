@@ -11,3 +11,20 @@ uuid.workspace = true
 # chrono 已不使用：协议帧的时间戳是 u64 毫秒，不需要日期库
 thiserror.workspace = true
 
+# 传输插件层需要 async trait。
+#
+# 为什么用 `async-trait` 而不是原生 `async fn in trait`：
+# `TransportPlugin::connect` 返回 `Arc<dyn FrameTransport>`，注册表里存的也是
+# `Arc<dyn TransportPlugin>` —— 必须是 dyn 兼容的。原生 async-in-trait 生成的
+# 是 RPITIT，不能直接装箱成 trait object（需要额外的 `trait-variant` 之类），
+# 而 `async-trait` 就是干这件事的、生态里最稳的那个。整个 workspace 已经用它
+# （jarvis-brain 的 `TaskExecutor` / `ChatBackend`），保持一致比换新技术更重要。
+async-trait = "0.1"
+
+# tokio 只在传输层用：stdio 子进程管道、TCP socket、Mutex。
+# 协议本身的编解码（encode/decode）是纯函数，不依赖运行时 ——
+# 这条边界刻意保住：不想让「只想解个 JSON 帧」的人被迫拉起 runtime。
+tokio.workspace = true
+
+# 传输层日志。warn 用于「坏帧被跳过」这类必须留痕但不该中断的事件。
+tracing.workspace = true

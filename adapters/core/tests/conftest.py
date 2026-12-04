@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import os
+import socket
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,70 @@ from aiohttp import web  # noqa: E402
 
 from jarvis_adapter.message import IncomingMessage, OutgoingMessage  # noqa: E402
 from jarvis_adapter.plugin import AdapterPlugin  # noqa: E402
+
+
+# --------------------------------------------------------------------------- #
+# 环境隔离
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(autouse=True)
+def _isolate_jarvis_env(monkeypatch: pytest.MonkeyPatch):
+    """隔离 ``jarvis_adapter__`` 环境变量。
+
+    为什么要 autouse：这些变量是**进程级**的，一个用例 setenv 之后如果没清，
+    下一个用例会读到上一个用例的值。症状是「失败用例随机漂移」，而且单独跑
+    那个用例永远是绿的 —— 最难查的一类故障。
+
+    注意这里清的是**外层 shell 传进来的**变量（比如开发者为了试配置 export
+    过 ``jarvis_adapter__CORE__JARVIS__BASE_URL``），不是用例自己 setenv 的：
+    ``monkeypatch`` 在每个用例结束后会自动回滚，所以用例内的改动本来就不会
+    泄漏出去，真正危险的是「进程启动时就带着」的那批。
+    """
+    for key in list(os.environ):
+        if key.lower().startswith("jarvis_adapter__"):
+            monkeypatch.delenv(key, raising=False)
+    yield
+
+
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+@pytest.fixture(autouse=True)
+def _bypass_proxy_for_loopback(monkeypatch: pytest.MonkeyPatch):
+    """让回环地址永远不走代理。
+
+    为什么必须加：被测代码为了支持「必须走代理才能出网」的环境，用的是
+    ``trust_env=True`` 的 session —— 它会读 ``HTTP_PROXY``。可是测试里的假
+    服务全在 ``127.0.0.1`` 上，如果开发者宿主机 export 了 ``HTTP_PROXY`` 而
+    ``NO_PROXY`` 又没覆盖回环，请求就会被塞进代理，症状是本地 mock 全部超时
+    / 502，且只在「开了代理的机器」上复现。
+
+    这里只补齐 ``NO_PROXY`` 的回环项，不动用例自己的断言。
+    """
+    existing = os.environ.get("NO_PROXY", "") or os.environ.get("no_proxy", "")
+    parts = [p.strip() for p in existing.split(",") if p.strip()]
+    for host in _LOOPBACK_HOSTS:
+        if host not in parts:
+            parts.append(host)
+    merged = ",".join(parts)
+    monkeypatch.setenv("NO_PROXY", merged)
+    monkeypatch.setenv("no_proxy", merged)
+    yield
+
+
+def free_port() -> int:
+    """取一个当前空闲的端口。
+
+    为什么不硬编码：CI 或本机可能已有服务占用该端口，症状是
+    「单独跑绿、一起跑红」，换台机器就复现不了。
+    注意：这只探测可用性，真正绑定时仍可能被抢占 ——
+    所以绑定后要用实际端口（``server.sockets[0].getsockname()[1]``），
+    而不是假设就是探测到的那个。
+    """
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 # --------------------------------------------------------------------------- #

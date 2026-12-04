@@ -78,7 +78,7 @@ cargo build --release -p jarvis
 
 ```bash
 # 2. 写一个最小配置。只要两个必填项就能起来。
-#    仓库里的示例文件目前叫 jarvis.toml.example（改名收尾中），照抄改名即可。
+#    复制示例配置，改成自己的路径与模型。
 cp jarvis.toml.example jarvis.toml
 $EDITOR jarvis.toml
 ```
@@ -111,6 +111,18 @@ export JARVIS_EMBED_KEY=sk-...
 
 `doctor` 会逐项报 `[OK]` / `[WARN]`，并在末尾打三张表：配置生效性、多智能体团队、
 大脑插件。看到 `插件 8 个：成功 N / 失败 0 / 跳过 M` 就算接线正常。
+
+「配置生效性」那张表也会报 `[brain.fallback]` 两行的**生效值**。LLM 判断/汇总失败
+时怎么办由这一节决定，缺省 `rule_based`（与旧版本行为一致）：
+
+```toml
+[brain.fallback]
+on_decide    = "rule_based"   # fail | rule_based | degrade
+on_summarize = "rule_based"
+```
+
+对外服务建议把 `on_decide` 设成 `fail` 或 `degrade` —— 「猜用户要执行什么」比「请他
+重试」危险得多。详见 [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md)。
 
 ```bash
 # 5. 验证决策部和执行部真的能配合（会起子进程跑一条 echo）

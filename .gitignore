@@ -41,6 +41,7 @@ ilink-state.json
 *.log
 _*.json
 _*.py
+!__init__.py
 *.bak
 *.bak.*
 
