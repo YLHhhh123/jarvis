@@ -1,0 +1,16 @@
+name = "discord"
+version = "1.0.0"
+description = "Discord Bot 适配器"
+entry = "adapter:DiscordAdapter"
+
+[config_schema]
+bot_token = { type = "string", required = true, secret = true }
+command_prefix = { type = "string", default = "!" }
+gateway_url = { type = "string", default = "" }
+api_base = { type = "string", default = "https://discord.com/api/v10" }
+# 只响应这些频道（逗号分隔，空 = 全部）
+allow_channel_ids = { type = "string", default = "" }
+# 下面是可选调优项，schema 里声明是为了让默认值能被校验器填上
+# 37377 = GUILDS(1) | GUILD_MESSAGES(512) | DIRECT_MESSAGES(4096) | MESSAGE_CONTENT(32768)
+intents = { type = "integer", default = 37377 }
+request_timeout_seconds = { type = "integer", default = 10 }

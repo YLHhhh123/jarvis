@@ -1,0 +1,280 @@
+# =============================================================================
+# Nexus 适配器 —— 完整配置样例（五个平台全配）
+# =============================================================================
+#
+# 复制成 config.toml 后改。安装脚本安装到 /etc/nexus-adapter/config.toml。
+#
+# 三条通用规则：
+#
+#   1. 优先级：环境变量 > 本文件 > 内置默认值。
+#      环境变量格式 NEXUS_ADAPTER__<节>__<字段>（双下划线走层级）：
+#        NEXUS_ADAPTER__CORE__NEXUS__BASE_URL=http://127.0.0.1:8787
+#        NEXUS_ADAPTER__ADAPTERS__QQ__ACCESS_TOKEN=xxxx
+#
+#   2. 插件「没配 = 不启用」。装了五个插件只想跑一个，不用给别的手写
+#      enabled = false —— 但要显式写 enabled = true 才会启用。
+#
+#   3. 未知键会被拒绝并列出可选值。拼错 require_mentions 会在启动时
+#      立刻报错（而不是静默忽略，让人查半天「这个群怎么还在乱回」）。
+#
+# 分节速查：
+#   [core.behavior]  要不要回、回多长、并发、语音策略、黑白名单、群规则
+#   [core.nexus]     指向 Nexus HTTP 服务
+#   [core.logging]   日志级别与文件
+#   [core.audio]     STT/TTS 参数（语音能力）
+#   [core]           目录插件扫描路径
+#   [adapters.X]     每个平台的凭据与参数
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# [core.behavior] 响应策略
+# -----------------------------------------------------------------------------
+# 这里的每个开关都直接决定「bot 会不会在你群里刷屏」，默认值一律偏保守。
+[core.behavior]
+# 群聊不看 @ 就回？默认关 —— 开了等于让 bot 在每个群里当复读机。
+group_respond_all = false
+
+# 单段回复上限，按**字符**（中文一个汉字算 1）。
+# QQ/Telegram/Discord 的长度限制都是按字符算的，按字节算会把中文误判成 3 倍长。
+# 超长回复会被切成多段按顺序发（切分保证不丢字）。
+max_reply_chars = 1500
+
+# 同时在途的 Nexus 调用上限。Nexus 背后是一个模型，堆太多只会一起超时。
+# 这是**排队**不是拒绝：超过上限的消息等前面的跑完再发。
+max_concurrency = 8
+
+# 语音回复策略，三选一：
+#   "never"               永远发文字（默认）
+#   "always"              永远发语音（合成失败 / 插件不支持时降级成文字）
+#   "when_input_is_voice" 用户发语音就回语音
+# 默认不在「用户发语音就回语音」：语音合成要钱、要延迟，
+# 而且音色不合口味时是**每一条回复**都在惹人烦。
+voice_reply = "never"
+
+# 私聊白名单。空 = 全部允许（保持旧行为）。
+# 只作用于私聊：群里谁能说话由群规则管。
+# allow_from = ["123456789", "987654321"]
+
+# 拒绝列表。**优先级高于 allow_from**，私聊群聊都生效。按「人」拉黑。
+# deny_from = ["10001"]
+
+# 同一会话里，同一个发言者在窗口内连发几条就判定为 bot 循环。
+# 3 而不是 2：真人快速补一句话很常见，两条就拦会误伤。
+loop_guard_threshold = 3
+
+# 未列出的群用这套默认规则（默认 = 启用 + 必须 @，与旧行为一致）。
+default_group_enabled = true
+default_group_require_mention = true
+
+# 逐群覆盖。未列出的群用上面的默认规则，所以新增群不会意外继承某个特殊群的行为。
+# [core.behavior.group_rules."-1001234567890"]
+# enabled = true
+# require_mention = false      # 这个群全量响应（不要求 @）
+#
+# [core.behavior.group_rules."123456789"]
+# enabled = false              # 这个群完全静默（连 @ 也不回）
+
+
+# -----------------------------------------------------------------------------
+# [core.nexus] 指向 Nexus
+# -----------------------------------------------------------------------------
+[core.nexus]
+# Nexus HTTP 服务地址。同机部署就是 127.0.0.1:8787（nexus serve 的默认 bind）。
+base_url = "http://127.0.0.1:8787"
+
+# 读超时：**两次 socket 读之间的空闲上限**，不是整轮总时长。
+# 长任务（工具调用、多轮思考）可能跑到 3 分钟，所以给 180。
+# 注意：这不是 total timeout —— 客户端刻意不用 total，
+# 否则一个 3 分钟的工具调用必然被误杀。
+timeout_seconds = 180
+
+# 连接超时。Nexus 在本机/内网，5 秒连不上就是真连不上。
+connect_timeout_seconds = 5
+
+# 重试次数。只重试 5xx 与网络错误；4xx 立即失败（请求写错了，重试无用）。
+# 2 = 最多 3 次尝试。
+max_retries = 2
+
+
+# -----------------------------------------------------------------------------
+# [core.logging] 日志
+# -----------------------------------------------------------------------------
+[core.logging]
+# DEBUG / INFO / WARNING / ERROR / CRITICAL
+level = "INFO"
+# 留空 = 只输出到 stdout（systemd 下由 journald 收）。
+# 服务化部署建议留空，轮转交给 journald。
+file = ""
+
+
+# -----------------------------------------------------------------------------
+# [core] 目录插件
+# -----------------------------------------------------------------------------
+[core]
+# 目录插件的扫描路径。相对路径按**本配置文件所在目录**解析。
+# 三种插件来源的优先级：builtin > entry_point > directory（同名只保留第一个）。
+plugin_dirs = ["plugins"]
+
+
+# -----------------------------------------------------------------------------
+# [core.audio] 语音参数（STT 入站转写 / TTS 出站合成）
+# -----------------------------------------------------------------------------
+# 这一节管**参数**；「什么时候用语音」是 [core.behavior] voice_reply 管**策略**。
+# 上游地址与模型名不在这里 —— 它们在 Nexus 的 nexus.toml [audio.stt]/[audio.tts]。
+# 适配器只调用 Nexus 的 /v1/audio/transcriptions 与 /v1/audio/speech。
+[core.audio]
+# 是否对入站语音做转写。关掉 = 完全不做网络调用，text 里原样保留 [语音]。
+stt_enabled = true
+
+# 单条语音体积上限（字节）。超过就不转写，标 [语音（过大）]。
+# 默认 25MB —— 与 Nexus 侧 /v1/audio/transcriptions 的 body 上限一致。
+max_audio_bytes = 26214400
+
+# 单次转写超时（秒）。超时按「转写失败」处理，消息照常走（不吞消息）。
+stt_timeout_seconds = 60
+
+# 转写语言。空 = 交给上游自动识别（混合语言的群聊用这个）。"zh" 强制中文。
+stt_language = ""
+
+# 单次合成超时（秒）。超时降级成文字。
+tts_timeout_seconds = 90
+
+# 合成音色。空 = 用 Nexus / 上游的默认音色。
+# 具体可选值取决于上游 TTS 模型（如阿里云 sambert 的 "zhide"）。
+tts_voice = ""
+
+
+# =============================================================================
+# 平台 1：QQ（OneBot v11 反向 WebSocket）
+# =============================================================================
+# 链路：QQ → NapCat/SnowLuma（OneBot v11 客户端）→ 本适配器（WS 服务端，:6221）
+# 详细文档：nexus_adapter/builtin/qq/README.md
+[adapters.qq]
+enabled = true
+bind = "0.0.0.0"
+port = 6221
+path = "/ws"
+# 必填。NapCat / SnowLuma 那边也要配同一个 token（Authorization: Bearer <token>）。
+# 不配等于把这个端口对全网开放。日志里会打码。
+access_token = "CHANGE_ME"
+# 群聊指令前缀（/help → help）。私聊保留原文。
+group_prefix = "/"
+# 框架额外认的键：机器人自己的 QQ 号，用于挡住自己发的消息（防自问自答）。
+# 这是所有适配器最经典的线上事故，**务必填**。
+bot_self_id = "10001"
+
+
+# =============================================================================
+# 平台 2：Telegram（Bot API，长轮询 / Webhook）
+# =============================================================================
+# 详细文档：nexus_adapter/builtin/telegram/README.md
+[adapters.telegram]
+enabled = false
+# 必填。@BotFather → /newbot 拿到，形如 123456789:AAH...
+bot_token = "123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+# polling（默认，无需公网）| webhook
+mode = "polling"
+# 自建 Bot API server 时改这里。
+base_url = "https://api.telegram.org"
+# 长轮询单次等待（秒）。
+poll_timeout = 30
+command_prefix = "/"
+# ---- 只有 mode = "webhook" 才用 ----
+webhook_bind = "0.0.0.0"
+webhook_port = 8891
+webhook_path = "/tg/webhook"
+# 强烈建议设：Telegram 会把它回填到 X-Telegram-Bot-Api-Secret-Token 头。
+webhook_secret = ""
+# 公网可达的完整 URL。留空则本进程不自动 setWebhook（只监听），
+# 由部署者自己调一次 setWebhook —— 避免猜错域名让 Telegram 一直重试失败。
+webhook_url = ""
+
+
+# =============================================================================
+# 平台 3：Discord（Gateway WebSocket + REST）
+# =============================================================================
+# 详细文档：nexus_adapter/builtin/discord/README.md
+#
+# **必读**：intents 默认 37377 = GUILDS(1) | GUILD_MESSAGES(512)
+#          | DIRECT_MESSAGES(4096) | MESSAGE_CONTENT(32768)
+#   MESSAGE_CONTENT 是**特权 intent**，必须在 Developer Portal →
+#   Bot → Privileged Gateway Intents 里手动打开。
+#   不给的话消息能收到但 content 是空串 —— 表现为「bot 在线但从没回过话」。
+[adapters.discord]
+enabled = false
+# 必填。Developer Portal → Bot → Reset Token。
+bot_token = "MTIzNDU2Nzg5.GHIJKL.abcdefghijklmnopqrstuvwxyz0123456789"
+# Discord 社区习惯 !；空串 = 不识别指令前缀。
+command_prefix = "!"
+# 自建网关 / 测试用。空 = 由 GET /gateway/bot 自动发现。
+gateway_url = ""
+api_base = "https://discord.com/api/v10"
+# 只响应这些频道，逗号分隔。空 = 全部频道。
+allow_channel_ids = ""
+# 一般不用改。缺 MESSAGE_CONTENT 位时插件会在启动时打 WARNING。
+intents = 37377
+request_timeout_seconds = 10
+
+
+# =============================================================================
+# 平台 4：企业微信（应用消息 + 群机器人 webhook）
+# =============================================================================
+# 详细文档：nexus_adapter/builtin/wecom/README.md
+#
+# 与 QQ/Telegram 不同：企业微信是**回调**模式，需要一个公网可达的地址，
+# 并且后台填的 URL / Token / EncodingAESKey 必须与这里完全一致。
+[adapters.wecom]
+enabled = false
+# ---- 应用消息（收 + 发）----
+corp_id = "ww1234567890abcdef"
+corp_secret = "应用 Secret（应用管理 → 你的应用）"
+agent_id = 1000002
+# ---- 回调服务 ----
+callback_token = "自己定的 32 位以内字符串"
+# 企业微信生成的 43 位字符串
+encoding_aes_key = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+bind = "0.0.0.0"
+port = 8890
+path = "/wecom/callback"
+# ---- 群机器人（可选，只发不收）----
+webhook_key = ""
+# ---- 行为 ----
+command_prefix = "/"
+
+
+# =============================================================================
+# 平台 5：微信 iLink（实验性，仅私聊）
+# =============================================================================
+# 详细文档：nexus_adapter/builtin/ilink/README.md
+#
+# **风险先读**：绑定的是「微信 ClawBot」——腾讯账号体系里一个真实微信号。
+# 被判定异常时后果落在这个号上（轻则解绑，重则限制登录）。
+# **不要用主力号。** token 没有续期机制，失效只能重新扫码。
+[adapters.ilink]
+enabled = false
+# qrcode = 扫码登录（首次）；token = 直接填 bot_token（已登录过）
+login_mode = "qrcode"
+# token 模式下必填；qrcode 模式下留空（登录成功后自动写进 state_file）
+bot_token = ""
+# ★ 登录成功时服务端会下发 baseurl，它会覆盖这里的值
+base_url = "https://ilinkai.weixin.qq.com"
+cdn_base_url = ""
+# terminal = 在当前终端画 ASCII 二维码；file = 写一份 json（含渲染链接）
+qrcode_output = "terminal"
+qrcode_file = "ilink-qrcode.json"
+# token / base_url / bot_id / 游标 / context_token 全在这一个文件里
+state_file = "ilink-state.json"
+# 相对路径按它解析；留空用进程 CWD（systemd 下就是 WorkingDirectory）
+state_dir = ""
+# ---- 协议参数 ----
+poll_timeout = 35
+request_timeout = 20
+bot_type = "3"
+max_text_chars = 2000
+# ---- 可选：自报身份头（默认都不发）----
+# 服务端对 channel_version 做版本门禁，乱填（尤其填太高）会被记成 0.0.0
+app_id = ""
+client_version = ""
+# ---- 行为 ----
+command_prefix = "/"

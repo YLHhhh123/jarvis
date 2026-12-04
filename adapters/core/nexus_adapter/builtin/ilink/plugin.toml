@@ -1,0 +1,47 @@
+name = "ilink"
+version = "0.1.0"
+description = "微信 iLink 适配器（实验性，仅私聊）"
+entry = "adapter:ILinkAdapter"
+
+[config_schema]
+# ---- 登录方式 ----
+# qrcode = 扫码登录（首次）；token = 直接填 bot_token（已登录过）
+login_mode = { type = "string", default = "qrcode" }
+
+# token 模式下必填。qrcode 模式下留空即可（登录成功后自动写进 state_file）
+bot_token = { type = "string", default = "", secret = true }
+
+# API 地址。★ 登录成功时服务端会下发 baseurl，它会覆盖这里的值
+base_url = { type = "string", default = "https://ilinkai.weixin.qq.com" }
+# 媒体 CDN 地址。留空用官方默认 https://novac2c.cdn.weixin.qq.com/c2c
+cdn_base_url = { type = "string", default = "" }
+
+# ---- 二维码呈现 ----
+# terminal = 直接在当前终端画 ASCII 码；file = 写一份 json（含渲染链接）
+qrcode_output = { type = "string", default = "terminal" }
+qrcode_file = { type = "string", default = "ilink-qrcode.json" }
+
+# ---- 状态持久化 ----
+# token / base_url / bot_id / 游标 / context_token 全在这一个文件里
+state_file = { type = "string", default = "ilink-state.json" }
+# 相对路径按它解析；留空用进程 CWD
+state_dir = { type = "string", default = "" }
+
+# ---- 协议参数 ----
+# 长轮询单次等待（秒）。服务端可在响应里下发 longpolling_timeout_ms 动态调整
+poll_timeout = { type = "integer", default = 35 }
+# 单次普通 HTTP 请求超时（秒）
+request_timeout = { type = "integer", default = 20 }
+# bot_type，官方硬编码常量 3
+bot_type = { type = "string", default = "3" }
+# 单条文本上限（字符）。协议侧 4000，服务端硬限制未知，保守 2000
+max_text_chars = { type = "integer", default = 2000 }
+
+# ---- 可选：自报身份头 ----
+# 默认都不发。研究结论：服务端对 channel_version 做版本门禁，
+# 乱填（尤其填太高）会被记成 0.0.0 并按不支持处理，所以默认空。
+app_id = { type = "string", default = "" }
+client_version = { type = "string", default = "" }
+
+# ---- 行为 ----
+command_prefix = { type = "string", default = "/" }

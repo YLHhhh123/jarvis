@@ -1,0 +1,15 @@
+# 本插件额外的运行期依赖
+#
+# **没有额外依赖**：本插件只用框架已经依赖的 aiohttp。
+#
+# 为什么不用 python-telegram-bot 之类的库：
+#   1. 框架的契约是「插件自己收发」，库的 Dispatcher/Updater 会接管收消息，
+#      反而要绕过它的架构去拿 IncomingMessage；
+#   2. Bot API 的 getUpdates / sendMessage 就是两个 HTTP POST，自己写
+#      更容易控制 429 的 retry_after、offset 确认时机、以及自建 server 的 base_url；
+#   3. 少一个依赖 = 少一个版本冲突、少一个半夜被上游 breaking change 叫醒的机会。
+#
+# 如果将来要发图片/文件（multipart 上传），aiohttp 的 FormData 也够用。
+#
+# 这一份保持空着但在，是为了让「装插件时要不要额外 pip install」这个问题
+# 有一个确定的答案：不用。

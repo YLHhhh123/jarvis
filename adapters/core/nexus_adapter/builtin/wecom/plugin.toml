@@ -1,0 +1,23 @@
+name = "wecom"
+version = "1.0.0"
+description = "企业微信适配器（应用消息 + 群机器人 webhook）"
+entry = "adapter:WeComAdapter"
+
+[config_schema]
+# ---- 应用消息模式（收 + 发）----
+corp_id = { type = "string", required = true }
+corp_secret = { type = "string", required = true, secret = true }
+agent_id = { type = "integer", required = true }
+
+# ---- 回调服务 ----
+callback_token = { type = "string", required = true, secret = true }
+encoding_aes_key = { type = "string", required = true, secret = true }
+bind = { type = "string", default = "0.0.0.0" }
+port = { type = "integer", default = 8890 }
+path = { type = "string", default = "/wecom/callback" }
+
+# ---- 群机器人（可选，只发不收）----
+webhook_key = { type = "string", default = "", secret = true }
+
+# ---- 行为 ----
+command_prefix = { type = "string", default = "/" }

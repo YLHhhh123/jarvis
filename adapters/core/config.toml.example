@@ -1,0 +1,48 @@
+# 端到端启动示例。复制成 config.toml 后改。
+#
+# 覆盖 QQ 内置插件（OneBot v11 反向 WS）+ 一个目录插件的写法示例。
+
+[core.behavior]
+# 群聊不看 @ 就回？默认关 —— 开了等于让 bot 在每个群里当复读机。
+group_respond_all = false
+# 单段回复上限，按字符（中文一个汉字算 1）。
+max_reply_chars = 1500
+# 同时在途的 Nexus 调用上限。Nexus 背后是一个模型，堆太多只会一起超时。
+max_concurrency = 8
+
+[core.nexus]
+base_url = "http://127.0.0.1:8787"
+# 读超时（两次 socket 读之间的空闲上限）。长任务可能需要 3 分钟。
+timeout_seconds = 180
+# 连接超时：Nexus 在本机/内网，5 秒连不上就是真连不上。
+connect_timeout_seconds = 5
+# 只重试 5xx 与网络错误；4xx 立即失败（请求写错了，重试无用）。
+max_retries = 2
+
+[core.logging]
+level = "INFO"
+# 留空则只输出到 stdout
+file = ""
+
+[core]
+# 目录插件的扫描路径。相对路径按**本配置文件所在目录**解析。
+plugin_dirs = ["plugins"]
+
+# --------------------------------------------------------------------------- #
+# 插件配置节。键名 = 插件的 name。没配 = 不启用。
+# --------------------------------------------------------------------------- #
+
+[adapters.qq]
+enabled = true
+bind = "0.0.0.0"
+port = 6221
+path = "/ws"
+# NapCat / SnowLuma 那边也要配同一个 token。日志里会打码。
+access_token = "CHANGE_ME"
+group_prefix = "/"
+# 框架额外认的键：机器人自己的 QQ 号，用于挡住自己发的消息（防自问自答）。
+bot_self_id = "10001"
+
+# [adapters.telegram]
+# enabled = false
+# bot_token = "123456:ABC-DEF"

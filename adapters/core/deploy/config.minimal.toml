@@ -1,0 +1,62 @@
+# =============================================================================
+# Nexus 适配器 —— 最小可用配置（只配一个平台）
+# =============================================================================
+#
+# 目标：**改两行就能跑**。只接了 Telegram，因为它不需要公网、
+# 不需要装额外依赖、也不需要第二个进程。
+#
+# 已经有一份 config.toml 时不要用这个文件覆盖它
+# （安装脚本只在配置不存在时才写，所以直接重跑 install.sh 是安全的）。
+#
+# 复制成 config.toml：
+#   sudo install -m 0640 -o nexus -g nexus config.minimal.toml \
+#        /etc/nexus-adapter/config.toml
+#
+# 然后只改这一行：
+#   bot_token = "123456789:AAH..."     ← 从 @BotFather 拿
+#
+# 校验（不启动）：
+#   sudo -u nexus /opt/nexus-adapter/venv/bin/python -m nexus_adapter.main \
+#        --config /etc/nexus-adapter/config.toml --check-config
+# =============================================================================
+
+[core.nexus]
+# Nexus HTTP 服务。同机部署就是它。
+base_url = "http://127.0.0.1:8787"
+timeout_seconds = 180
+connect_timeout_seconds = 5
+max_retries = 2
+
+[core.behavior]
+group_respond_all = false
+max_reply_chars = 1500
+max_concurrency = 8
+
+[core.logging]
+level = "INFO"
+file = ""
+
+[adapters.telegram]
+enabled = true
+# ★ 唯一必改的一行
+bot_token = "123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+mode = "polling"
+command_prefix = "/"
+
+
+# -----------------------------------------------------------------------------
+# 想换成 QQ？把上面 [adapters.telegram] 整段删掉，换成下面这段。
+# 还需要：pip install aiocqhttp（sudo ./install.sh --platform qq）
+# -----------------------------------------------------------------------------
+# [adapters.qq]
+# enabled = true
+# bind = "0.0.0.0"
+# port = 6221
+# path = "/ws"
+# access_token = "CHANGE_ME"
+# group_prefix = "/"
+# bot_self_id = "10001"
+#
+# NapCat / SnowLuma 侧对应配置（messageFormat 必须是 array）：
+#   { "ws": { "enable": true, "host": "127.0.0.1", "port": 6221,
+#             "messageFormat": "array" } }

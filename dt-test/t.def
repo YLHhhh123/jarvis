@@ -1,0 +1,4 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetLastError@0
+Sleep@4

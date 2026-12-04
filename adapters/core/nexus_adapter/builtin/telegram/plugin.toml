@@ -1,0 +1,20 @@
+name = "telegram"
+version = "1.0.0"
+description = "Telegram Bot API 适配器（长轮询 / Webhook）"
+entry = "adapter:TelegramAdapter"
+
+[config_schema]
+bot_token = { type = "string", required = true, secret = true }
+mode = { type = "string", default = "polling" }
+base_url = { type = "string", default = "https://api.telegram.org" }
+poll_timeout = { type = "integer", default = 30 }
+command_prefix = { type = "string", default = "/" }
+
+# webhook 模式才需要
+webhook_bind = { type = "string", default = "0.0.0.0" }
+webhook_port = { type = "integer", default = 8891 }
+webhook_path = { type = "string", default = "/tg/webhook" }
+webhook_secret = { type = "string", default = "", secret = true }
+# 公网可达的完整 URL。留空则本进程不自动 setWebhook（只监听），
+# 由部署者自己调一次 setWebhook，避免猜错域名让 Telegram 一直重试失败。
+webhook_url = { type = "string", default = "" }

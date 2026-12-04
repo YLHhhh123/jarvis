@@ -1,0 +1,11 @@
+name = "qq"
+version = "2.0.0"
+description = "OneBot v11 适配器，支持反向 WebSocket"
+entry = "adapter:QQAdapter"
+
+[config_schema]
+port = { type = "integer", default = 6221 }
+bind = { type = "string", default = "0.0.0.0" }
+path = { type = "string", default = "/ws" }
+access_token = { type = "string", required = true, secret = true }
+group_prefix = { type = "string", default = "/" }

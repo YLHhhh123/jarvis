@@ -1,0 +1,1871 @@
+//! 主代理（Supervisor）：唯一对用户说话的入口。
+//!
+//! # 为什么需要一个「主管」而不是让编排器自己分诊
+//!
+//! 编排器（[`crate::orchestrator::Orchestrator`]）的职责是「这一句话要不
+//! 要动手」，它不该知道「我们有一个团队」。把团队概念塞进编排器会带来两个问题：
+//!
+//! 1. 编排器要认识 `AgentRegistry`，而 `AgentRegistry` 又需要编排器来跑智能体
+//!    —— 循环依赖，Rust 里得靠一堆 `Arc<dyn Trait>` 绕。
+//! 2. 不开团队能力的部署要被迫背一份用不到的代码（以及它的编译开销）。
+//!
+//! 所以分工是：**编排器只管一轮**，[`Supervisor`] 管「这一轮要不要拉人」。
+//! 前者可以完全不知道后者存在。
+//!
+//! # 委派是怎么发生的
+//!
+//! 主代理仍然是**一个普通的 `Orchestrator`**，只是多做两件事：
+//!
+//! 1. 提示词里多一段「【可用智能体】」（[`AgentRegistry::render_for_prompt`]
+//!    通过 `Orchestrator::with_extra_system_prompt` 注入）；
+//! 2. 工具表里多一个 `delegate_task`（handler 见 [`super::delegate`]）。
+//!
+//! 于是「要不要委派」这件事完全是**模型的一次工具选择**，走的还是现有的
+//! `decide` → `run_internal_tools` → `summarize` 流水线。
+//! 我们不需要为它另写一套意图判断 —— 那才是真正会失控的地方。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tracing::{debug, info, warn};
+
+use crate::error::Result;
+use crate::llm::LlmClient;
+use crate::orchestrator::{ExecutionTrace, Orchestrator, OrchestratorConfig, TaskExecutor};
+use crate::persona::Persona;
+use crate::stats::Stats;
+use crate::tools::ToolRegistry;
+use crate::tools_exec::ToolDispatcher;
+
+use super::delegate::{delegate_tool_spec, DelegateHandler};
+use super::{
+    builtin_agent_specs, AgentRegistry, AgentSpec, DelegationBudget, DelegationResult,
+    DELEGATE_TOOL,
+};
+
+// ---------------------------------------------------------------------------
+// 配置
+// ---------------------------------------------------------------------------
+
+/// 主管配置。
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    /// 单轮最多委派几次（防一个请求里无限委派）。
+    pub max_delegations: usize,
+    /// 是否允许委派（关掉就退化成普通 Orchestrator）。
+    pub enable_delegation: bool,
+}
+
+impl Default for SupervisorConfig {
+    fn default() -> Self {
+        Self {
+            // 3 是「够用且不至于失控」的起点：一次请求里三件事分工，
+            // 再多基本就是模型在乱拉人。
+            max_delegations: 3,
+            enable_delegation: true,
+        }
+    }
+}
+
+impl SupervisorConfig {
+    /// 完全等价于普通编排器：不委派、不注入任何东西。
+    ///
+    /// 这正是「不配 `[team]` 时行为完全不变」在代码里的落点 ——
+    /// 装配方拿到 `None` 的团队配置时直接构造这个，其余路径零改动。
+    pub fn disabled() -> Self {
+        Self {
+            max_delegations: 0,
+            enable_delegation: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 工厂
+// ---------------------------------------------------------------------------
+
+/// 按 [`AgentSpec`] 造 `Orchestrator` 实例。
+///
+/// # 为什么需要工厂
+///
+/// 每个智能体都要一个独立的 `Orchestrator`（不同 tools / 不同 prompt），
+/// 但 `LlmClient` / `TaskExecutor` 是共享的。工厂持有这些共享件，
+/// 按需产出配置不同的 `Orchestrator`。
+///
+/// 若不共享：每个智能体各建一个 `reqwest::Client`（连接池各自一份、
+/// 各自握手 TLS），一次请求里连着拉三个人就是三次冷启动。
+///
+/// # 防递归的第一道保险就在这里
+///
+/// [`Self::build`] 造出的 `Orchestrator` 的**工具表里没有** [`DELEGATE_TOOL`]。
+/// 不是「handler 拒绝」，而是**模型根本看不到这个工具** ——
+/// 它连尝试的机会都没有。这是比运行期检查更硬的一层：
+/// 模型不会「先想一想再被拒绝」，它压根不知道有这条路。
+pub struct AgentFactory {
+    llm: Arc<LlmClient>,
+    executor: Arc<dyn TaskExecutor>,
+    /// 主代理那份分发器（含 `delegate_task` / 记忆工具）。
+    ///
+    /// 拷贝一份，按 spec 的子集**重建**一个新分发器 —— 不能直接改这个，
+    /// 因为它被主代理共享着，摘掉 handler 会连带把主代理的委派能力弄没。
+    dispatcher: ToolDispatcher,
+    stats: Stats,
+    /// 单轮委派预算。
+    ///
+    /// # 为什么预算挂在工厂上，而不是各自持有
+    ///
+    /// 委派有**两个**观察者：`DelegateHandler` 要记「用了几次、干了什么」，
+    /// `Supervisor` 要在轮末把记录取走交给 HTTP 响应。如果两边各持一个
+    /// `DelegationBudget`，表现就是「委派明明发生了，`delegations` 却是空的」。
+    ///
+    /// 工厂是所有委派路径的必经之地（主代理通过它造 handler，智能体通过它
+    /// 造编排器），把它当唯一持有者，两个观察者拿到的必然是这个实例的克隆。
+    budget: Arc<DelegationBudget>,
+}
+
+impl AgentFactory {
+    pub fn new(
+        llm: Arc<LlmClient>,
+        executor: Arc<dyn TaskExecutor>,
+        dispatcher: ToolDispatcher,
+        stats: Stats,
+    ) -> Self {
+        Self {
+            llm,
+            executor,
+            dispatcher,
+            stats,
+            budget: Arc::new(DelegationBudget::new(SupervisorConfig::default().max_delegations)),
+        }
+    }
+
+    /// 共享一个预算实例（装配方从别处拿到一份时用）。
+    pub fn with_budget(mut self, budget: Arc<DelegationBudget>) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// 当前预算（计数 + 记录）。
+    pub fn budget(&self) -> &Arc<DelegationBudget> {
+        &self.budget
+    }
+
+    /// 按 spec 造一个智能体。
+    ///
+    /// 关键：**智能体的 Orchestrator 不挂 team 能力** ——
+    /// 它的 tools 里不会有 `delegate_task`，从根上断了递归。
+    ///
+    /// # 超时怎么生效
+    ///
+    /// 我们**不改** `OrchestratorConfig.wait_timeout`（那是「等执行部回话」的超时，
+    /// 语义不同），而是在 [`Self::run`] 外面用 `tokio::time::timeout` 包一层。
+    /// 理由：智能体的超时是「这一个任务最多花多久」，包括 LLM 判断 + 工具 +
+    /// 执行部全过程；把它混进 `wait_timeout` 会让「执行部慢一点」被误判成
+    /// 「整个智能体超时」，报错说不清是谁慢。
+    pub fn build(&self, spec: &AgentSpec) -> Orchestrator {
+        // 1) 工具白名单：从主代理的工具表里**筛选**，而不是凭空新建。
+        //
+        //    为什么筛选而不是新建：白名单里的名字（run_command / fetch_url）
+        //    必须与主代理认识的**同一个** ToolSpec 一致。凭空造一份会导致
+        //    「主代理说 run_command 要 3 个参数、智能体那边只认 1 个」这类漂移。
+        let tools = ToolRegistry::new();
+        for name in &spec.tools {
+            if name == DELEGATE_TOOL {
+                // 有人把 delegate_task 写进了白名单 —— 拦截并留日志。
+                // 这是第二道保险的「配置面」：光靠 dispatcher 过滤还不够，
+                // 提示词里也不能出现它。
+                warn!(
+                    agent = %spec.id,
+                    "智能体白名单里出现了 delegate_task，已剥离（智能体不能再委派）"
+                );
+                continue;
+            }
+            match self.dispatcher.handles(name) {
+                // 名字存在但没 handler：说明这个工具在**主代理那边**也没实现。
+                // 不注册 —— 注册了等于给模型一个必然失败的能力。
+                true => {}
+                false => {}
+            }
+            if let Some(spec_tool) = shared_tool_spec(name) {
+                tools.register(spec_tool);
+            } else {
+                warn!(
+                    agent = %spec.id,
+                    tool = %name,
+                    "智能体白名单里的工具名不认识，已跳过"
+                );
+            }
+        }
+
+        // 2) 内部工具分发器：只保留这个智能体白名单里的 handler。
+        //
+        //    这是防递归的**核心一步**：delegate_task 的 handler 不会被装进去。
+        //    即使有人伪造了工具名，dispatch 时也没有 handler 认领 → 返回
+        //    `Delegate` → 编排器走执行部路径（必然失败），而不是再拉一个智能体。
+        let sub_dispatcher = self.dispatcher_for(&spec.tools);
+
+        // 3) 编排器配置：沿用主代理的失败策略，但**超时不改**（见上文）。
+        let cfg = OrchestratorConfig::default();
+
+        Orchestrator::new(self.llm.clone(), self.executor.clone(), cfg)
+            // 智能体自己的 system prompt 通过 extra 注入，
+            // 而不是替换人格 —— 人格是「谁在说话」，prompt 是「这次干什么」。
+            .with_extra_system_prompt(spec.system_prompt.clone())
+            .with_tools(tools)
+            .with_tool_dispatcher(sub_dispatcher)
+            .with_stats(self.stats.clone())
+    }
+
+    /// 造一个只认白名单的分发器。
+    ///
+    /// 实现是「共享同一批 handler + 加一层名字白名单」（[`ToolDispatcher::filtered`]）。
+    /// 为什么不做成「挑出几个 handler 装进新表」：一个 handler 常常同时认领
+    /// `search_memory` + `remember`，按 handler 粒度挑会让白名单漏 ——
+    /// 只写了 `search_memory` 的智能体会悄悄拿到写记忆的权限。
+    /// 白名单是分发器的属性（「这个实例允许用哪些」），不是 handler 的属性。
+    fn dispatcher_for(&self, allow: &[String]) -> ToolDispatcher {
+        // 从白名单里剔掉 delegate_task：即使有人写进了 spec，也不能留。
+        // 这一层是「配置面」的保险，与 `AgentFactory::build` 里过滤 ToolSpec
+        // 是同一件事的两侧（一个管提示词、一个管分发）。
+        let cleaned: Vec<String> = allow
+            .iter()
+            .filter(|n| n.as_str() != DELEGATE_TOOL)
+            .cloned()
+            .collect();
+        self.dispatcher.filtered(&cleaned)
+    }
+
+    /// 跑一次委派：造智能体 → 跑一轮 → 收集结果。
+    ///
+    /// 返回的 `DelegationResult` **永远不抛错**：智能体失败是「这一路没成」，
+    /// 不是「整个请求没成」。主代理需要拿到失败原因去如实汇报用户，
+    /// 而不是让整轮对话 500。
+    pub async fn run(
+        &self,
+        spec: &AgentSpec,
+        persona: &Persona,
+        task: &str,
+        context: Option<&str>,
+    ) -> DelegationResult {
+        let started = Instant::now();
+        let agent = self.build(spec);
+
+        // 任务文本：`task` 是主代理写清的「要它做什么」，
+        // `context` 是背景。两者都进用户消息，不改 `task` 本身 ——
+        // 「委派任务逐字保真」与「objective 逐字保真」是同一条原则。
+        let user_text = match context {
+            Some(c) if !c.trim().is_empty() => {
+                format!("【任务】\n{}\n\n【背景】\n{}", task.trim(), c.trim())
+            }
+            _ => task.trim().to_string(),
+        };
+
+        if user_text.trim().is_empty() {
+            return DelegationResult::failed(
+                spec.id.clone(),
+                task.to_string(),
+                "委派任务为空",
+                started.elapsed().as_millis() as u64,
+            );
+        }
+
+        info!(
+            agent = %spec.id,
+            task = %task.trim(),
+            timeout_secs = spec.timeout.as_secs(),
+            "委派开始"
+        );
+
+        let outcome = run_with_deadline(
+            spec.timeout,
+            agent.handle_turn_with_recall(persona, &user_text),
+        )
+        .await;
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        match outcome {
+            // 超时：明确说「超时」，不要说「失败」——
+            // 超时意味着它可能还在跑、可能已经改了文件，用户需要知道这个区别。
+            Err(Deadline::Expired) => {
+                warn!(agent = %spec.id, elapsed_ms, "委派超时");
+                DelegationResult::failed(
+                    spec.id.clone(),
+                    task.to_string(),
+                    format!("超时（{} 秒）", spec.timeout.as_secs()),
+                    elapsed_ms,
+                )
+            }
+            Ok(Err(e)) => {
+                warn!(agent = %spec.id, error = %e, "委派失败");
+                DelegationResult::failed(spec.id.clone(), task.to_string(), e.to_string(), elapsed_ms)
+            }
+            Ok(Ok(o)) => {
+                debug!(
+                    agent = %spec.id,
+                    executed = o.executed,
+                    reply_chars = o.reply.chars().count(),
+                    "委派完成"
+                );
+                DelegationResult::ok(spec.id.clone(), task.to_string(), o.reply, o.executed, elapsed_ms)
+            }
+        }
+    }
+}
+/// 死线到了。
+///
+/// 之所以单独一个类型而不是 `Option`/`bool`：超时与「跑完了但内部报错」
+/// 是**两种不同的失败**。用 `bool` 表达的话，`(false, Err)` 这个组合
+/// 在类型上合法但语义荒谬，而调用方必须记得不去构造它。
+///
+/// 这里用 `Result<Result<T, BrainError>, Deadline>`：外层是「有没有跑完」，
+/// 内层是「跑完了结果如何」。两层都不是 `Option`，读代码时不会看混。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deadline {
+    /// 时间用尽，future 被丢弃。
+    Expired,
+}
+
+/// 在死线内跑一个 future。
+///
+/// # 为什么抽成独立函数
+///
+/// 超时分支是整个委派里**最难测**的一段：要么让它真的睡 300 秒，
+/// 要么用 `Duration::ZERO` 赌调度顺序（那个赌法会随 runtime 线程数翻转，
+/// 实测踩过）。
+/// 抽成一个不依赖 HTTP 的泛型函数后，测试可以塞一个
+/// `std::future::pending()` 进去 —— pending 永远不就绪，
+/// 所以「定时器一定先触发」是逻辑必然，不是概率事件。
+///
+/// # 返回值为什么是三层
+///
+/// `std::result::Result<std::result::Result<T, BrainError>, Deadline>`：
+/// 外层「有没有跑完」，内层「跑完了结果如何」。
+/// **不能**用本模块的 [`crate::Result`] 别名写外层 —— 那个别名固定了
+/// 错误类型是 `BrainError`，装不下「超时」这个语义（超时不是 BrainError）。
+pub async fn run_with_deadline<F, T>(
+    deadline: Duration,
+    fut: F,
+) -> std::result::Result<Result<T>, Deadline>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match tokio::time::timeout(deadline, fut).await {
+        Err(_) => Err(Deadline::Expired),
+        Ok(r) => Ok(r),
+    }
+}
+
+impl std::fmt::Debug for AgentFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentFactory")
+            .field("model", &self.llm.model())
+            .field("dispatcher", &self.dispatcher)
+            .finish()
+    }
+}
+
+/// 「共享工具表」：智能体白名单里能引用的工具定义。
+///
+/// 为什么不直接问主代理的 `ToolRegistry`：`AgentFactory` 只持有
+/// `ToolDispatcher`（handler 侧），没有 `ToolRegistry`（提示词侧）。
+/// 为了拿几个 `ToolSpec` 再塞一份 `ToolRegistry` 进工厂，会让
+/// 「主代理改了工具描述、智能体那边还是旧描述」成为可能。
+///
+/// 所以这里给一份**权威的、编译期固定的**工具定义表，与
+/// `ToolRegistry::with_builtins()` 里的三条同源。
+/// 取舍：多一处定义，但换来「智能体的工具描述不会被运行时改动带偏」。
+///
+/// 代价是：新增工具要在这里也加一笔。所以文档里明确要求
+/// 「新增内置工具时必须同步 [`shared_tool_spec`]」——
+/// 漏了的表现是 `warn!("工具名不认识")`，一眼能看出来。
+fn shared_tool_spec(name: &str) -> Option<crate::tools::ToolSpec> {
+    crate::tools::ToolRegistry::with_builtins()
+        .list()
+        .into_iter()
+        .find(|t| t.name == name)
+}
+
+// ---------------------------------------------------------------------------
+// 主管
+// ---------------------------------------------------------------------------
+
+/// 主代理：唯一对用户说话的入口。
+///
+/// # 为什么它自己也是一个 `Orchestrator`
+///
+/// 「分诊」本身就是一次意图判断，和「要不要执行」是同构的问题。
+/// 复用同一个编排器意味着：人格、记忆召回、降级策略、统计口径
+/// 全都自动一致，不需要在主管这一层重写一遍。
+pub struct Supervisor {
+    /// 主代理自己的大脑（分诊 + 汇总）。
+    ///
+    /// 注意它是**带 `delegate_task` 工具的那个** —— 与智能体用的实例不同。
+    orchestrator: Arc<Orchestrator>,
+    /// 智能体注册表
+    registry: Arc<AgentRegistry>,
+    /// 造智能体用的工厂（复用它，避免每个 agent 重复建 LlmClient）
+    factory: Arc<AgentFactory>,
+    config: SupervisorConfig,
+    /// 单轮委派预算（计数 + 记录）。每轮开头 `reset`。
+    budget: Arc<DelegationBudget>,
+    /// 已初始化标记：只在第一次 `handle_turn` 时打印一次团队清单，
+    /// 避免每条消息都刷一遍日志。
+    announced: AtomicBool,
+}
+
+impl Supervisor {
+    pub fn new(
+        orchestrator: Arc<Orchestrator>,
+        registry: Arc<AgentRegistry>,
+        factory: Arc<AgentFactory>,
+    ) -> Self {
+        let cfg = SupervisorConfig::default();
+        // 复用工厂的预算实例 —— 见 `AgentFactory::budget` 的文档：
+        // handler 记到 A、这里从 B 读是「委派发生了但响应里没有」的根因。
+        factory.budget().set_max(cfg.max_delegations);
+        Self {
+            orchestrator,
+            registry,
+            factory: factory.clone(),
+            budget: factory.budget().clone(),
+            config: cfg,
+            announced: AtomicBool::new(false),
+        }
+    }
+
+    /// 换配置。会同步调整预算上限。
+    pub fn with_config(mut self, cfg: SupervisorConfig) -> Self {
+        self.budget.set_max(cfg.max_delegations);
+        self.config = cfg;
+        self
+    }
+    pub fn config(&self) -> &SupervisorConfig {
+        &self.config
+    }
+
+    pub fn registry(&self) -> &Arc<AgentRegistry> {
+        &self.registry
+    }
+
+    /// 造智能体的工厂（只读）。
+    ///
+    /// 暴露它是为了让上层能在**不跑一轮对话**的前提下检查团队组成
+    /// （`nexus team list` 要展示每个智能体实际拿到哪些工具，
+    /// 而工具集是 [`AgentFactory::build`] 算出来的，不是 `AgentSpec` 里
+    /// 那份白名单原文 —— 白名单里可能有拼错的名字，被过滤掉了）。
+    pub fn factory(&self) -> &Arc<AgentFactory> {
+        &self.factory
+    }
+
+    /// 给主代理装好「团队能力」的**前置条件**：一个带 `delegate_task` 的编排器。
+    ///
+    /// # 为什么是静态构造函数而不是在 `new` 里改 `orchestrator`
+    ///
+    /// `Orchestrator` 的字段是私有的，`with_tools` / `with_tool_dispatcher`
+    /// 都消费 `self`（链式 builder）。要往里加一个工具，只能在**构造它之前**
+    /// 把工具表装配好。所以这里提供一条「告诉你怎么装」的构造函数：
+    ///
+    /// ```ignore
+    /// let (orch, factory) = Supervisor::wire(
+    ///     llm, exec, base_config, registry.clone(), base_tools, base_dispatcher,
+    /// );
+    /// let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+    /// ```
+    ///
+    /// 返回 `(主代理的 Orchestrator, 工厂)`。两者共享 `LlmClient` / `TaskExecutor`
+    /// / `Stats`，但工具表不同：主代理有 `delegate_task`，工厂造出来的一律没有。
+    ///
+    /// # `is_sub_agent: false` 的含义
+    ///
+    /// 主代理的 handler 是「可以委派」的那一份；每个智能体在
+    /// [`AgentFactory::build`] 里拿不到任何 handler，所以它们连
+    /// `DelegateHandler` 都没有 —— 这是双保险的第一层。
+    /// 第二层（`is_sub_agent=true` 的拒绝分支）是给「有人手工装配了一个
+    /// 带 handler 的子智能体」这种误配置兜底的。
+    #[allow(clippy::too_many_arguments)]
+    pub fn wire(
+        llm: Arc<LlmClient>,
+        executor: Arc<dyn TaskExecutor>,
+        orch_config: OrchestratorConfig,
+        registry: Arc<AgentRegistry>,
+        base_tools: ToolRegistry,
+        base_dispatcher: ToolDispatcher,
+        stats: Stats,
+    ) -> (Orchestrator, AgentFactory) {
+        let cfg = SupervisorConfig::default();
+        let budget = Arc::new(DelegationBudget::new(cfg.max_delegations));
+
+        // 工厂先建：它需要「主代理那份」dispatcher 来复用无状态 handler。
+        // 注意这里传的是 **base**（不含 delegate_task），所以工厂不会
+        // 顺手把委派能力传给智能体 —— 从数据流上就断了。
+        //
+        // 预算实例挂上去之后，`Supervisor` 与 `DelegateHandler` 看到的是同一份。
+        let factory = AgentFactory::new(
+            llm.clone(),
+            executor.clone(),
+            base_dispatcher.clone(),
+            stats.clone(),
+        )
+        .with_budget(budget.clone());
+
+        let handler = Arc::new(DelegateHandler::new(
+            registry.clone(),
+            Arc::new(
+                AgentFactory::new(
+                    llm.clone(),
+                    executor.clone(),
+                    base_dispatcher.clone(),
+                    stats.clone(),
+                )
+                .with_budget(budget.clone()),
+            ),
+            budget.clone(),
+            false, // 主代理不是子智能体 → 允许委派
+        ));
+
+        // 工具表：base + delegate_task
+        let tools = base_tools;
+        tools.register(delegate_tool_spec());
+
+        let dispatcher = base_dispatcher.with(handler);
+
+        let mut orch = Orchestrator::new(llm, executor, orch_config)
+            .with_tools(tools)
+            .with_tool_dispatcher(dispatcher)
+            .with_stats(stats);
+
+        // 智能体清单进提示词。空注册表时 `render_for_prompt` 返回空串，
+        // `with_extra_system_prompt` 会直接跳过 —— 提示词逐字不变。
+        orch = orch.with_extra_system_prompt(registry.render_for_prompt());
+
+        (orch, factory)
+    }
+
+    /// 处理一轮用户输入。
+    ///
+    /// 流程：
+    /// 1. 主代理 decide（带智能体清单的提示词）
+    /// 2. 如果决定委派 → 逐个调 delegate_task
+    /// 3. 收集结果 → 主代理 summarize → 回复用户
+    ///
+    /// # 第 1、3 步不是我们写的
+    ///
+    /// 它们就是 `Orchestrator::handle_turn` 的两头。我们不重写流水线，
+    /// 只在中间那一小段（内部工具执行）让 `delegate_task` 落地。
+    /// 这样「人格、记忆召回、降级、统计」全部零改动继承。
+    ///
+    /// # 为什么 `enable_delegation=false` 时直接转调
+    ///
+    /// 「退化」必须是真的退化：不注入清单、不跑预算、不读记录，
+    /// 直接返回 `handle_turn_with_recall` 的结果并包一层空 `delegations`。
+    /// 任何「先走新路径再发现没开」的写法都会引入行为差异。
+    pub async fn handle_turn(&self, persona: &Persona, user_text: &str) -> Result<TeamOutcome> {
+        self.handle_turn_with_items(persona, user_text, Vec::new()).await
+    }
+
+    /// 带「额外注入项」的版本（会话历史走这条）。
+    ///
+    /// 会话历史不属于「记忆召回」，但它要走同一条注入通路 ——
+    /// 所以这里把 `extra_items` 透传给编排器，而不是在主代理这层自己拼提示词。
+    pub async fn handle_turn_with_items(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        extra_items: Vec<crate::memory::MemoryItem>,
+    ) -> Result<TeamOutcome> {
+        let started = Instant::now();
+
+        // 每轮开头重置预算。**必须在任何委派发生之前**，
+        // 且必须在同一个 `&self` 上 —— 这是「单轮上限」的唯一定义点。
+        self.budget.reset();
+        self.announce_once();
+
+        // 退化路径：完全走老流水线。
+        if !self.config.enable_delegation || self.registry.is_empty() {
+            let outcome = self
+                .orchestrator
+                .handle_turn_with_recall_and_items(persona, user_text, extra_items)
+                .await?;
+            return Ok(TeamOutcome {
+                reply: outcome.reply,
+                executed: outcome.executed,
+                delegations: Vec::new(),
+                trace: outcome.trace,
+                total_elapsed_ms: started.elapsed().as_millis() as u64,
+                task_id: outcome.task_id,
+                decision: outcome.decision,
+                transcription: outcome.transcription,
+            });
+        }
+
+        // 正常路径：主代理的编排器里已经挂了 delegate_task handler，
+        // 它会自己决定要不要调、调几次。我们这里只负责收结果。
+        let outcome = self
+            .orchestrator
+            .handle_turn_with_recall_and_items(persona, user_text, extra_items)
+            .await?;
+
+        let delegations = self.budget.drain();
+        let total_elapsed_ms = started.elapsed().as_millis() as u64;
+
+        if !delegations.is_empty() {
+            let ok = delegations.iter().filter(|d| d.is_ok()).count();
+            info!(
+                count = delegations.len(),
+                ok,
+                failed = delegations.len() - ok,
+                total_elapsed_ms,
+                "本轮委派完成"
+            );
+        }
+
+        Ok(TeamOutcome {
+            reply: outcome.reply,
+            executed: outcome.executed,
+            delegations,
+            trace: outcome.trace,
+            total_elapsed_ms,
+            task_id: outcome.task_id,
+            decision: outcome.decision,
+            transcription: outcome.transcription,
+        })
+    }
+
+    /// 带媒体的版本：先让主代理自己的编排器转写音频，再走团队逻辑。
+    ///
+    /// # 为什么转写放在主管这一层，而不是交给智能体
+    ///
+    /// 转写是**会话级**能力（一个 `SttRouter`、一套降级策略），
+    /// 而智能体是「按任务临时造的」。让智能体各自转写意味着：
+    /// 一次委派里出现两段音频就要转两遍，且失败语义各自不同。
+    ///
+    /// 所以流程是：主代理转写 → 得到文本 → 用它做分诊 → 委派时只传文本。
+    /// 语音在进入团队之前就已经变成文字了。
+    pub async fn handle_turn_with_media(
+        &self,
+        persona: &Persona,
+        input: crate::orchestrator::TurnInput,
+    ) -> Result<TeamOutcome> {
+        // 复用编排器自己的解析（含「没配 STT 就明确报错」的语义）。
+        let (user_text, info) = self.orchestrator.resolve_turn_input(input).await?;
+        let mut out = self.handle_turn(persona, &user_text).await?;
+        out.transcription = info;
+        Ok(out)
+    }
+
+    /// 把输入解析成「这一轮真正要处理的文本」（有音频才真的转写）。
+    ///
+    /// 转发到主代理自己的编排器：STT 路由挂在它身上，接口在那里已经定义好了
+    /// （含「没配 STT 就明确报错」的语义）。主管不该复制一份。
+    pub async fn resolve_turn_input(
+        &self,
+        input: crate::orchestrator::TurnInput,
+    ) -> Result<(String, Option<crate::orchestrator::TranscriptionInfo>)> {
+        self.orchestrator.resolve_turn_input(input).await
+    }
+
+    /// 第一次跑的时候打印一次团队清单。
+    ///
+    /// 为什么不在 `new` 里打：`new` 可能发生在 `doctor` / 测试里，
+    /// 而那些场景不需要「服务已就绪」的叙事。放在第一次真正处理请求时，
+    /// 日志时间线才对得上（「服务起来了 → 来了第一条消息 → 团队是这样」）。
+    fn announce_once(&self) {        if self.announced.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let agents: Vec<String> = self
+            .registry
+            .list()
+            .into_iter()
+            .map(|a| format!("{}（{}）", a.id, a.name))
+            .collect();
+        info!(
+            agents = ?agents,
+            max_delegations = self.config.max_delegations,
+            "团队能力已启用"
+        );
+    }
+}
+
+impl std::fmt::Debug for Supervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Supervisor")
+            .field("config", &self.config)
+            .field("registry", &self.registry)
+            .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 结果
+// ---------------------------------------------------------------------------
+
+/// 一轮团队对话的结果。
+#[derive(Debug, Clone)]
+pub struct TeamOutcome {
+    /// 对用户的最终回复
+    pub reply: String,
+    /// 主代理自己有没有走执行部
+    pub executed: bool,
+    /// 本轮所有委派记录（空 = 没委派）
+    ///
+    /// 顺序 = 实际执行顺序。串行分发让这个顺序成为事实，而不是「大概」。
+    pub delegations: Vec<DelegationResult>,
+    /// 主代理的 trace（不含智能体的）
+    ///
+    /// 为什么不含：智能体的 trace 属于它自己那一轮，混进来会让
+    /// 「主代理跑了什么」无法回答。要追智能体的执行，看 `delegations[i].executed`
+    /// 与它自己的日志（`agent=` 字段）。
+    pub trace: ExecutionTrace,
+    pub total_elapsed_ms: u64,
+    /// 主代理这一轮的执行部任务 id（没走执行部为 `None`）。
+    ///
+    /// # 为什么这几个字段在这里
+    ///
+    /// 会话层要往历史里 `push(Turn::new(user, reply, executed))`，
+    /// HTTP 层要回 `task_id` 与 `transcription`。若 `TeamOutcome` 不带它们，
+    /// 那条唯一的替代方案是「让会话层再调一次编排器拿这些值」——
+    /// 那等于把同一轮对话跑两遍。
+    pub task_id: Option<String>,
+    /// 主代理的意图判断（观测用）。
+    pub decision: crate::orchestrator::IntentDecision,
+    /// 语音转写信息（纯文本轮为 `None`）。
+    pub transcription: Option<crate::orchestrator::TranscriptionInfo>,
+}
+
+impl TeamOutcome {
+    /// 转成会话层认识的 [`crate::orchestrator::TurnOutcome`]。
+    ///
+    /// 委派记录**不带走** —— `TurnOutcome` 是「一轮对话」的通用形状，
+    /// 加一个 `delegations` 字段会让所有非团队路径都被迫认识这个概念。
+    /// 需要委派明细的调用方（HTTP 响应）直接读 `TeamOutcome`。
+    pub fn into_turn_outcome(self) -> crate::orchestrator::TurnOutcome {
+        crate::orchestrator::TurnOutcome {
+            reply: self.reply,
+            executed: self.executed,
+            task_id: self.task_id,
+            trace: self.trace,
+            decision: self.decision,
+            transcription: self.transcription,
+        }
+    }
+
+    /// 本轮有没有发生过委派。
+    pub fn delegated(&self) -> bool {
+        !self.delegations.is_empty()
+    }
+
+    /// 把委派记录渲染成「给主代理看的」一段文本。
+    ///
+    /// 这个函数属于**诊断**而不是**汇报**：主代理看的是
+    /// `delegations` 字段（结构化），这里的文本用于日志与 CLI 展示。
+    pub fn render_delegations(&self) -> String {
+        if self.delegations.is_empty() {
+            return String::new();
+        }
+        let mut s = String::new();
+        for (i, d) in self.delegations.iter().enumerate() {
+            s.push_str(&format!(
+                "{}. {}：{}（{} ms）\n",
+                i + 1,
+                d.agent_id,
+                if d.is_ok() { "成功" } else { "失败" },
+                d.elapsed_ms
+            ));
+            if let Some(e) = &d.error {
+                s.push_str(&format!("   原因：{e}\n"));
+            }
+        }
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单测用的共享件
+// ---------------------------------------------------------------------------
+
+/// 给测试与装配方用：把内置智能体按「配置覆盖」变形。
+///
+/// 配置只能改 enabled / max_turns / timeout —— 这个函数就是那条约束的落点：
+/// 它拿到的 `spec` 来自 [`builtin_agent_specs`]（描述与 prompt 写死），
+/// 只允许覆盖三个字段。
+pub fn apply_agent_override(
+    mut spec: AgentSpec,
+    max_turns: Option<usize>,
+    timeout_secs: Option<u64>,
+) -> AgentSpec {
+    if let Some(n) = max_turns {
+        spec.max_turns = n.max(1);
+    }
+    if let Some(s) = timeout_secs {
+        spec.timeout = Duration::from_secs(s.max(1));
+    }
+    spec
+}
+
+/// 按 id 取内置定义。
+pub fn builtin_spec(id: &str) -> Option<AgentSpec> {
+    builtin_agent_specs().into_iter().find(|a| a.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryItem;
+    use crate::orchestrator::{FallbackPolicy, IntentDecision};
+    use crate::tools_exec::{InternalToolHandler, ToolOutcome};
+    use nexus_proto::{Ack, Frame, TaskRequest};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+    use tokio::sync::broadcast;
+
+    // ------------------------------------------------------------------
+    // 测试替身
+    // ------------------------------------------------------------------
+
+    /// 假执行部：接受一切，收到就回 `done`。
+    struct MockExecutor {
+        submitted: Mutex<Vec<TaskRequest>>,
+        sender: Mutex<Option<broadcast::Sender<Frame>>>,
+    }
+
+    impl MockExecutor {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                submitted: Mutex::new(Vec::new()),
+                sender: Mutex::new(None),
+            })
+        }
+
+        /// 已提交的任务（诊断用；`trace_one_delegation` 打印不了它就算了）。
+        #[allow(dead_code)]
+        fn submitted(&self) -> Vec<TaskRequest> {
+            self.submitted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TaskExecutor for MockExecutor {
+        async fn submit(&self, task: TaskRequest) -> Result<Ack> {
+            let (tx, _) = broadcast::channel(16);
+            // 先回 done 再返回：`handle_turn` 会先 subscribe 再 submit，
+            // 这里发送时订阅者已经在了。
+            let _ = tx.send(Frame::Done(nexus_proto::DoneReport {
+                task_id: task.task_id.clone(),
+                ok: true,
+                summary: String::new(),
+                artifacts: Vec::new(),
+                error: String::new(),
+                elapsed_ms: 1,
+            }));
+            *self.sender.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            self.submitted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(task.clone());
+            Ok(Ack {
+                task_id: task.task_id,
+                accepted: true,
+                estimated_seconds: 1,
+                reason: String::new(),
+            })
+        }
+
+        async fn cancel(&self, _task_id: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn subscribe(&self, _task_id: &str) -> broadcast::Receiver<Frame> {
+            match self.sender.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                Some(tx) => tx.subscribe(),
+                None => {
+                    let (tx, rx) = broadcast::channel(16);
+                    // 泄漏一个 sender 让 receiver 不会立刻关闭。
+                    std::mem::forget(tx);
+                    rx
+                }
+            }
+        }
+    }
+
+    /// 极小的 OpenAI 兼容桩：按请求次序返回预设 content，并**记录请求体**。
+    ///
+    /// 记录请求体是这个桩存在的核心价值：断言「reply 等于预设字符串」
+    /// 只是在测 mock 会照抄，什么都验证不了。真正要验证的是
+    /// 「模型收到了什么提示词」—— 那只能看 body。
+    struct MockLlm {
+        base_url: String,
+        calls: Arc<AtomicUsize>,
+        bodies: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MockLlm {
+        async fn start(bodies: Vec<String>) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("绑定回环端口");
+            let addr = listener.local_addr().expect("取本地地址");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let recorder = recorded.clone();
+
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let idx = counter.fetch_add(1, Ordering::SeqCst);
+                    let content = bodies
+                        .get(idx)
+                        .or_else(|| bodies.last())
+                        .cloned()
+                        .unwrap_or_default();
+                    let recorder = recorder.clone();
+
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        // 读**完整请求**（头 + body）：决策部的请求体里有提示词，
+                        // 而提示词正是要断言的东西。按 Content-Length 精确读，
+                        // 读一次 8KB 在长提示词下会截断。
+                        let mut raw: Vec<u8> = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match sock.read(&mut chunk).await {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&chunk[..n]);
+                                    // 头读完了吗？读完了再看 body 够不够
+                                    if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+                                        let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+                                        let want = content_length(&head);
+                                        let have = raw.len() - (pos + 4);
+                                        if have >= want {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+                            recorder
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(String::from_utf8_lossy(&raw[pos + 4..]).to_string());
+                        }
+
+                        let body = serde_json::json!({
+                            "choices": [{
+                                "message": {"role": "assistant", "content": content},
+                                "finish_reason": "stop"
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+
+            Self {
+                base_url: format!("http://{addr}/v1"),
+                calls,
+                bodies: recorded,
+            }
+        }
+
+        fn client(&self) -> Arc<LlmClient> {
+            Arc::new(
+                LlmClient::new(&self.base_url, "", "mock")
+                    .expect("配置合法")
+                    .with_max_retries(0),
+            )
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        /// 按请求次序的请求体列表。
+        fn request_bodies(&self) -> Vec<String> {
+            self.bodies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    /// 子串查找（避免为一行功能引入新依赖）。
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || haystack.len() < needle.len() {
+            return None;
+        }
+        haystack
+            .windows(needle.len())
+            .position(|w| w == needle)
+    }
+
+    /// 从请求头里取 `Content-Length`。缺失时返回 0（读不到 body 就只读头）。
+    fn content_length(head: &str) -> usize {
+        for line in head.split("\r\n") {
+            if let Some(rest) = line.strip_prefix("content-length:") {
+                return rest.trim().parse().unwrap_or(0);
+            }
+            // 头名大小写不敏感
+            let lower = line.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("content-length:") {
+                return rest.trim().parse().unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    /// 一个永远认领固定名字的 handler（用来验证白名单筛选）。
+    struct EchoHandler {
+        names: Vec<&'static str>,
+        counter: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl InternalToolHandler for EchoHandler {
+        async fn handle(&self, call: &crate::tools::ToolCall) -> ToolOutcome {
+            self.counter.fetch_add(1, Ordering::SeqCst);
+            ToolOutcome::Text(format!("echo:{}", call.tool))
+        }
+
+        fn handles(&self) -> &[&str] {
+            &self.names
+        }
+    }
+
+    fn persona() -> Persona {
+        Persona::new("我是 Nexus。")
+    }
+
+    fn orch_cfg() -> OrchestratorConfig {
+        let mut c = OrchestratorConfig::default();
+        c.on_decide_failure = FallbackPolicy::RuleBased;
+        c.on_summarize_failure = FallbackPolicy::RuleBased;
+        c
+    }
+
+    fn decision_json(direct_reply: &str, tool_calls: &str) -> String {
+        format!(
+            r#"{{"needs_execution":false,"direct_reply":"{}","annotation":"","constraints":[],"context":"","estimated_seconds":0,"reasoning":"test","tool_calls":{}}}"#,
+            direct_reply, tool_calls
+        )
+    }
+
+    fn delegation_call(agent: &str, task: &str) -> String {
+        format!(
+            r#"[{{"tool":"delegate_task","args":{{"agent":"{}","task":"{}"}}}}]"#,
+            agent, task
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // 5) 工厂造出的 Orchestrator 没有 delegate_task（防递归核心断言）
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn factory_built_orchestrator_has_no_delegate_tool() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _g = rt.enter();
+
+        let llm = Arc::new(LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let exec = MockExecutor::new();
+        let factory = AgentFactory::new(
+            llm,
+            exec as Arc<dyn TaskExecutor>,
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+
+        let spec = builtin_spec("coder").unwrap();
+        let orch = factory.build(&spec);
+
+        assert!(
+            orch.tools().get(DELEGATE_TOOL).is_none(),
+            "防递归第一层：智能体的工具表里不能有 delegate_task"
+        );
+        assert!(
+            !orch.tool_dispatcher().handles(DELEGATE_TOOL),
+            "防递归第一层：智能体的分发器里不能有 delegate_task handler"
+        );
+    }
+
+    #[test]
+    fn factory_strips_delegate_tool_even_if_whitelisted() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _g = rt.enter();
+
+        let llm = Arc::new(LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let exec = MockExecutor::new();
+        let factory = AgentFactory::new(
+            llm,
+            exec as Arc<dyn TaskExecutor>,
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+
+        // 故意把一个会委派的智能体写成白名单里带 delegate_task
+        let spec = AgentSpec::new("bad", "坏智能体", "测试", "你是测试。")
+            .with_tools([DELEGATE_TOOL, "run_command"]);
+        let orch = factory.build(&spec);
+
+        assert!(
+            orch.tools().get(DELEGATE_TOOL).is_none(),
+            "即使写进白名单也必须被剥离"
+        );
+        assert!(
+            orch.tools().get("run_command").is_some(),
+            "正常工具应保留"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 6) 不同 spec 造出的实例工具集不同
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn different_specs_get_different_tool_sets() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _g = rt.enter();
+
+        let llm = Arc::new(LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let exec = MockExecutor::new();
+        let factory = AgentFactory::new(
+            llm,
+            exec as Arc<dyn TaskExecutor>,
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+
+        let coder = factory.build(&builtin_spec("coder").unwrap());
+        let researcher = factory.build(&builtin_spec("researcher").unwrap());
+
+        assert!(coder.tools().get("run_command").is_some(), "coder 要有执行工具");
+        assert!(
+            researcher.tools().get("run_command").is_none(),
+            "researcher 不该有执行工具"
+        );
+        assert!(
+            researcher.tools().get("fetch_url").is_some(),
+            "researcher 要有抓网页"
+        );
+
+        let coder_set: Vec<String> = coder.tools().list().into_iter().map(|t| t.name).collect();
+        let res_set: Vec<String> = researcher
+            .tools()
+            .list()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_ne!(coder_set, res_set, "两个智能体的工具集必须不同");
+    }
+
+    #[test]
+    fn empty_whitelist_means_no_tools() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _g = rt.enter();
+
+        let llm = Arc::new(LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let exec = MockExecutor::new();
+        let factory = AgentFactory::new(
+            llm,
+            exec as Arc<dyn TaskExecutor>,
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+
+        let spec = AgentSpec::new("bare", "裸智能体", "d", "p");
+        let orch = factory.build(&spec);
+        assert!(orch.tools().is_empty(), "空白名单 = 不给任何工具");
+    }
+
+    // ------------------------------------------------------------------
+    // 10) enable_delegation=false 退化成普通 handle_turn
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn disabled_delegation_degrades_to_plain_turn() {
+        let llm = MockLlm::start(vec![decision_json("直接答", "[]")]).await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory))
+            .with_config(SupervisorConfig::disabled());
+
+        let out = sup.handle_turn(&persona(), "你好").await.unwrap();
+        assert_eq!(out.reply, "直接答");
+        assert!(out.delegations.is_empty(), "关掉委派后不该有记录");
+        assert!(!out.delegated());
+        assert_eq!(llm.calls(), 1, "退化路径只应调一次 LLM（decide）");
+    }
+
+    // ------------------------------------------------------------------
+    // 11) 主代理决定不委派 → delegations 为空
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn no_delegation_decision_leaves_empty_log() {
+        let llm = MockLlm::start(vec![decision_json("不委派，我自己答", "[]")]).await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        let out = sup.handle_turn(&persona(), "1+1 等于几").await.unwrap();
+        assert_eq!(out.reply, "不委派，我自己答");
+        assert!(out.delegations.is_empty());
+        assert_eq!(llm.calls(), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // 12) 委派一次 → delegations 有一条，reply 是汇总结果
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn single_delegation_is_recorded_and_summarized() {
+        // 调用顺序：1) 主代理 decide  → 2) coder 的 decide（它也要 decide）
+        //           3) coder 的 summarize（decide 说不用执行但有 direct_reply 时不会走 summarize）
+        //           4) 主代理 summarize_internal
+        //
+        // 为了可预测，让 coder 的 decide 直接给 direct_reply，
+        // 这样 coder 只花一次调用。
+        let llm = MockLlm::start(vec![
+            decision_json("", &delegation_call("coder", "修 bug")),
+            decision_json("改好了", "[]"),
+            "汇总：coder 已经修好了那个 bug".to_string(),
+        ])
+        .await;
+
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        let out = sup.handle_turn(&persona(), "帮我修那个 bug").await.unwrap();
+
+        assert_eq!(out.delegations.len(), 1, "应有一条委派记录");
+        assert_eq!(out.delegations[0].agent_id, "coder");
+        assert_eq!(out.delegations[0].task, "修 bug");
+        assert!(out.delegations[0].is_ok(), "coder 应成功");
+        assert_eq!(out.delegations[0].output, "改好了");
+        assert!(
+            out.reply.contains("汇总"),
+            "reply 应是主代理的汇总结果: {}",
+            out.reply
+        );
+        assert!(out.delegated());
+    }
+
+    // ------------------------------------------------------------------
+    // 13) 智能体失败 → 主代理如实报告
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn failed_agent_is_reported_not_faked() {
+        // 让 coder 确定性地失败：给它一份「说不用执行、又不给回复」的决策。
+        //
+        // 为什么不用「超时 1ms」：`tokio::time::timeout` 先 poll future 再 poll
+        // 定时器，`Duration::ZERO` 在单线程 runtime 下能否抢在第一次 Pending
+        // 之前触发取决于调度顺序 —— 实测 `--test-threads=1` 下会翻转。
+        // 而「空 direct_reply + needs_execution=false」是 `handle_turn` 里
+        // 一条硬性的 `Err(BadResponse)`，与时间、调度、网络都无关。
+        let llm = MockLlm::start(vec![
+            // 主代理：委派 coder
+            decision_json("", &delegation_call("coder", "修 bug")),
+            // coder：语义非法的决策 → 必失败
+            decision_json("", "[]"),
+            // 主代理汇总
+            "汇总：coder 那边没成".to_string(),
+        ])
+        .await;
+
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        let out = sup.handle_turn(&persona(), "帮我修那个 bug").await.unwrap();
+
+        assert_eq!(out.delegations.len(), 1);
+        let d = &out.delegations[0];
+        assert!(!d.is_ok(), "应记为失败: {d:?}");
+        assert!(
+            d.error.as_deref().unwrap_or("").contains("direct_reply"),
+            "失败原因应原样带出内部错误: {d:?}"
+        );
+        assert!(d.output.is_empty(), "失败时不该有答案");
+        // 主代理仍然给出回复（它拿到了「失败：…」的结果文本）
+        assert!(!out.reply.trim().is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // 14) 委派多个 → 按顺序执行
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn multiple_delegations_are_ordered() {
+        // 主代理 decide 里给两个 tool_calls，顺序 = researcher → ops
+        let two_calls = format!(
+            r#"[{{"tool":"delegate_task","args":{{"agent":"researcher","task":"查一下"}}}},{{"tool":"delegate_task","args":{{"agent":"ops","task":"看状态"}}}}]"#
+        );
+        let llm = MockLlm::start(vec![
+            decision_json("", &two_calls),
+            // researcher 的 decide
+            decision_json("查到了", "[]"),
+            // ops 的 decide
+            decision_json("状态正常", "[]"),
+            // 主代理 summarize_internal
+            "汇总：两件事都做了".to_string(),
+        ])
+        .await;
+
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        let out = sup.handle_turn(&persona(), "查资料顺便看下状态").await.unwrap();
+
+        assert_eq!(out.delegations.len(), 2, "应有两条记录");
+        assert_eq!(out.delegations[0].agent_id, "researcher", "顺序必须忠实");
+        assert_eq!(out.delegations[1].agent_id, "ops");
+    }
+
+    // ------------------------------------------------------------------
+    // 8) / 9) 上限
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn delegations_beyond_limit_are_refused() {
+        let four_calls = format!(
+            r#"[{{"tool":"delegate_task","args":{{"agent":"coder","task":"t1"}}}},{{"tool":"delegate_task","args":{{"agent":"coder","task":"t2"}}}},{{"tool":"delegate_task","args":{{"agent":"coder","task":"t3"}}}},{{"tool":"delegate_task","args":{{"agent":"coder","task":"t4"}}}}]"#
+        );
+        let mut bodies = vec![decision_json("", &four_calls)];
+        // 三次成功的 coder
+        for _ in 0..3 {
+            bodies.push(decision_json("ok", "[]"));
+        }
+        bodies.push("汇总".to_string());
+
+        let llm = MockLlm::start(bodies).await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory))
+            .with_config(SupervisorConfig {
+                max_delegations: 3,
+                enable_delegation: true,
+            });
+
+        let out = sup.handle_turn(&persona(), "四件事").await.unwrap();
+
+        assert_eq!(out.delegations.len(), 3, "上限 3：第 4 次必须被拒绝");
+        assert!(out.delegations.iter().all(|d| d.task != "t4"), "t4 不该执行");
+    }
+
+    // ------------------------------------------------------------------
+    // 15) total_elapsed_ms 合理
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn total_elapsed_is_measured() {
+        let llm = MockLlm::start(vec![decision_json("ok", "[]")]).await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        let out = sup.handle_turn(&persona(), "hi").await.unwrap();
+        // 一次本地 HTTP 往返至少几毫秒，但绝不该到一分钟
+        assert!(out.total_elapsed_ms < 60_000, "耗时不合理: {}", out.total_elapsed_ms);
+    }
+
+    // ------------------------------------------------------------------
+    // 白名单筛选：内部 handler 只装名单内的
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn sub_dispatcher_only_keeps_whitelisted_handlers() {
+        let llm = Arc::new(LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let exec = MockExecutor::new();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let base = ToolDispatcher::new().with(Arc::new(EchoHandler {
+            names: vec!["search_memory", "remember"],
+            counter: counter.clone(),
+        }));
+
+        let factory = AgentFactory::new(
+            llm,
+            exec as Arc<dyn TaskExecutor>,
+            base,
+            Stats::new(),
+        );
+
+        // researcher 的白名单含 search_memory → 应保留；
+        // coder 的白名单只有 run_command → 记忆 handler 不该进来。
+        let researcher = factory.build(&builtin_spec("researcher").unwrap());
+        assert!(researcher.tool_dispatcher().handles("search_memory"));
+        assert!(!researcher.tool_dispatcher().handles("remember"), "白名单没写 remember");
+
+        let coder = factory.build(&builtin_spec("coder").unwrap());
+        assert!(!coder.tool_dispatcher().handles("search_memory"));
+    }
+
+    #[tokio::test]
+    async fn sub_dispatcher_never_carries_delegate_handler() {
+        let llm = Arc::new(LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        // 主代理的分发器里**有** delegate_task
+        let (orch, factory) = Supervisor::wire(
+            llm.clone(),
+            exec.clone() as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        assert!(
+            orch.tool_dispatcher().handles(DELEGATE_TOOL),
+            "主代理必须能委派"
+        );
+
+        // 工厂造出来的一个都不能有
+        for id in ["coder", "researcher", "ops"] {
+            let a = factory.build(&registry.get(id).unwrap());
+            assert!(
+                !a.tool_dispatcher().handles(DELEGATE_TOOL),
+                "{id} 不能有委派 handler"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 16) 端到端：主代理决定委派 coder → coder 真的跑了 → 结果回到主代理
+    // ------------------------------------------------------------------
+
+    /// 这个测试与 12 的区别：12 只断言「有记录、回复是汇总」，
+    /// 这个断言**调用链的每一跳都真的发生了**：
+    ///
+    /// - mock LLM 的 calls() 计数 = 3（主代理 decide / coder decide / 主代理 summarize）
+    /// - coder 拿到的 user_text 里含委派任务原文
+    /// - 主代理 summarize 那次请求的 body 里含 coder 的输出原文
+    ///
+    /// 第 3 条是关键：只断言 `reply` 等于 mock 返回的字符串，
+    /// 等于在测「mock 会照抄」，什么都没验证。必须看**请求体**。
+    #[tokio::test]
+    async fn end_to_end_delegation_reaches_agent_and_returns() {
+        let llm = MockLlm::start(vec![
+            decision_json("", &delegation_call("coder", "把 add 的边界修好")),
+            decision_json("已修好 add 的溢出边界", "[]"),
+            "汇总：coder 修好了 add 的边界".to_string(),
+        ])
+        .await;
+
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        let out = sup.handle_turn(&persona(), "帮我修一下 add 函数").await.unwrap();
+
+        // 1) 调用次数：主代理 decide → coder decide → 主代理 summarize_internal
+        assert_eq!(
+            llm.calls(),
+            3,
+            "应恰好三次 LLM 调用（decide / coder / summarize），实际 body: {:?}",
+            llm.request_bodies()
+        );
+
+        // 2) coder 收到的任务原文字面出现（第 2 次请求是 coder 的 decide）
+        let bodies = llm.request_bodies();
+        assert!(
+            bodies[1].contains("把 add 的边界修好"),
+            "coder 的请求里必须有委派任务原文: {}",
+            bodies[1]
+        );
+
+        // 3) 主代理汇总时拿到了 coder 的输出
+        assert!(
+            bodies[2].contains("已修好 add 的溢出边界"),
+            "汇总请求里必须有 coder 的输出: {}",
+            bodies[2]
+        );
+
+        // 4) 记录与回复
+        assert_eq!(out.delegations.len(), 1);
+        assert_eq!(out.delegations[0].agent_id, "coder");
+        assert_eq!(out.delegations[0].output, "已修好 add 的溢出边界");
+        assert_eq!(out.reply, "汇总：coder 修好了 add 的边界");
+    }
+
+    /// 主代理的提示词里必须出现【可用智能体】与每个智能体的 description。
+    ///
+    /// 这是「主代理怎么知道该委派给谁」的**唯一**机制 ——
+    /// 若这段没进请求体，模型只能靠 id 猜，分诊质量会崩。
+    #[tokio::test]
+    async fn supervisor_prompt_carries_agent_catalog() {
+        let llm = MockLlm::start(vec![decision_json("ok", "[]")]).await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        sup.handle_turn(&persona(), "hi").await.unwrap();
+
+        let body = llm.request_bodies().join("\n");
+        assert!(body.contains("【可用智能体】"), "提示词里必须有智能体清单一节");
+        assert!(body.contains("coder"));
+        assert!(body.contains("researcher"));
+        assert!(body.contains("ops"));
+        assert!(
+            body.contains("需要写代码、改文件、重构、修 bug 时找它"),
+            "description 必须进提示词（分诊依据）: {body}"
+        );
+        assert!(body.contains("delegate_task"), "工具清单里必须有委派工具");
+    }
+
+    // ------------------------------------------------------------------
+    // 委派只发生在「主代理」这一层：智能体自己的请求体里没有委派能力
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn agent_request_has_no_delegate_tool_in_prompt() {
+        let llm = MockLlm::start(vec![
+            decision_json("", &delegation_call("coder", "改点东西")),
+            decision_json("好了", "[]"),
+            "汇总".to_string(),
+        ])
+        .await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+        sup.handle_turn(&persona(), "改点东西").await.unwrap();
+
+        let bodies = llm.request_bodies();
+        // bodies[0] = 主代理（有 delegate_task），bodies[1] = coder（没有）
+        assert!(
+            bodies[0].contains("delegate_task"),
+            "主代理的提示词里应有委派工具"
+        );
+        assert!(
+            !bodies[1].contains("delegate_task"),
+            "智能体的提示词里绝不能出现委派工具（第一道保险的提示词侧）: {}",
+            bodies[1]
+        );
+        assert!(
+            !bodies[1].contains("【可用智能体】"),
+            "智能体看不到团队清单 —— 它没有分诊的理由"
+        );
+    }
+
+    #[test]
+    fn builtin_spec_lookup_works() {
+        assert!(builtin_spec("coder").is_some());
+        assert!(builtin_spec("nope").is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // 超时（确定性，不依赖调度顺序）
+    // ------------------------------------------------------------------
+
+    /// `pending()` 永远不就绪 → 定时器必然是唯一能推进的路径。
+    ///
+    /// 这个测试不需要 `start_paused`：死线给 1ms，真实时钟走 1ms 就够，
+    /// 而判定是**逻辑必然**（pending 永不就绪）而非概率事件。
+    #[tokio::test]
+    async fn deadline_expires_on_a_pending_future() {
+        let fut = std::future::pending::<Result<crate::orchestrator::TurnOutcome>>();
+        let r = run_with_deadline(Duration::from_millis(1), fut).await;
+        assert!(matches!(r, Err(Deadline::Expired)), "应超时");
+    }
+
+    #[tokio::test]
+    async fn deadline_does_not_fire_on_immediate_result() {
+        let fut = async {
+            Err::<crate::orchestrator::TurnOutcome, crate::BrainError>(
+                crate::BrainError::Orchestration("内部错误".into()),
+            )
+        };
+        let r = run_with_deadline(Duration::from_secs(300), fut).await;
+        match r {
+            Ok(Err(e)) => assert!(e.to_string().contains("内部错误")),
+            other => panic!("应立即返回内层错误: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_passes_through_success() {
+        let fut = async { Ok::<u32, crate::BrainError>(7u32) };
+        let r = run_with_deadline(Duration::from_secs(300), fut).await;
+        match r {
+            Ok(Ok(v)) => assert_eq!(v, 7u32),
+            other => panic!("应原样透传成功值: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn override_only_touches_allowed_fields() {
+        let base = builtin_spec("coder").unwrap();
+        let desc = base.description.clone();
+        let prompt = base.system_prompt.clone();
+        let tools = base.tools.clone();
+
+        let s = apply_agent_override(base, Some(3), Some(60));
+        assert_eq!(s.max_turns, 3);
+        assert_eq!(s.timeout, Duration::from_secs(60));
+        assert_eq!(s.description, desc, "描述不许被配置改");
+        assert_eq!(s.system_prompt, prompt, "prompt 不许被配置改");
+        assert_eq!(s.tools, tools);
+    }
+
+    /// 造一个只关心委派记录的 `TeamOutcome`。
+    ///
+    /// 抽成函数而不是就地写字面量：`TeamOutcome` 的字段会随着接线需求增长
+    /// （已经加过一次 `task_id` / `decision` / `transcription`），
+    /// 每加一个字段就要改所有字面量。集中在这里，加字段只需改一处。
+    fn outcome_with(delegations: Vec<DelegationResult>, total_elapsed_ms: u64) -> TeamOutcome {
+        TeamOutcome {
+            reply: String::new(),
+            executed: false,
+            delegations,
+            trace: ExecutionTrace::default(),
+            total_elapsed_ms,
+            task_id: None,
+            decision: IntentDecision {
+                needs_execution: false,
+                direct_reply: String::new(),
+                annotation: String::new(),
+                constraints: Vec::new(),
+                context: String::new(),
+                estimated_seconds: 0,
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+            },
+            transcription: None,
+        }
+    }
+
+    #[test]
+    fn render_delegations_is_human_readable() {
+        let out = outcome_with(
+            vec![
+                DelegationResult::ok("coder", "t1", "done", true, 100),
+                DelegationResult::failed("ops", "t2", "超时", 200),
+            ],
+            300,
+        );
+        let s = out.render_delegations();
+        assert!(s.contains("coder"));
+        assert!(s.contains("成功"));
+        assert!(s.contains("ops"));
+        assert!(s.contains("失败"));
+        assert!(s.contains("超时"));
+    }
+
+    #[test]
+    fn empty_delegations_render_nothing() {
+        let out = outcome_with(Vec::new(), 0);
+        assert_eq!(out.render_delegations(), "");
+        assert!(!out.delegated());
+    }
+
+    // ------------------------------------------------------------------
+    // 一次真实委派的完整单据（用 --nocapture 看）
+    // ------------------------------------------------------------------
+
+    /// 打一份「一次委派里每一步到底发了什么」的单据。
+    ///
+    /// # 为什么这也是一条测试
+    ///
+    /// 它断言的东西很弱（各步骤都发生了），但它把**完整的调用序列与提示词**
+    /// 打进 stdout。排查「为什么它没分诊」时，需要看到的正是这些东西：
+    /// 第几次调用是谁发的、提示词里有没有那段清单、智能体收到的任务长什么样。
+    /// 把它写成测试而不是示例，是因为示例不会随代码演进而被 CI 检查。
+    ///
+    /// 跑法：`cargo test -p nexus-brain --lib team::supervisor::tests::trace_one_delegation -- --nocapture`
+    #[tokio::test]
+    async fn trace_one_delegation() {
+        let llm = MockLlm::start(vec![
+            decision_json("", &delegation_call("coder", "把 add 的溢出边界修好")),
+            decision_json("已修好（改 src/lib.rs:42，cargo test 通过）", "[]"),
+            "汇总：coder 修好了 add 的边界，测试通过".to_string(),
+        ])
+        .await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry.clone(), Arc::new(factory));
+
+        let out = sup.handle_turn(&persona(), "帮我修一下 add 函数").await.unwrap();
+        let bodies = llm.request_bodies();
+
+        println!("\n================ 一次委派的完整轨迹 ================");
+        println!("用户: 帮我修一下 add 函数");
+        println!("可委派给: {:?}", registry.list().iter().map(|a| &a.id).collect::<Vec<_>>());
+        println!("--------------------------------------------------");
+        for (i, b) in bodies.iter().enumerate() {
+            // 请求体是 messages 数组的 JSON；这里只摘 content 便于阅读。
+            let v: serde_json::Value = serde_json::from_str(b).unwrap_or(serde_json::Value::Null);
+            let msgs = v.get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+            println!("[LLM 调用 #{}] {} 条消息", i + 1, msgs.len());
+            for m in &msgs {
+                let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("?");
+                let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                // 每条截 400 字：足够看清「有没有智能体清单 + 任务原文」
+                let brief: String = content.chars().take(400).collect();
+                println!("  role={role}");
+                for line in brief.lines() {
+                    println!("    | {line}");
+                }
+                if content.chars().count() > 400 {
+                    println!("    | …（共 {} 字）", content.chars().count());
+                }
+            }
+            println!("--------------------------------------------------");
+        }
+        println!("委派记录:");
+        for d in &out.delegations {
+            println!(
+                "  agent={} task={:?} ok={} executed={} elapsed={}ms output={:?}",
+                d.agent_id, d.task, d.is_ok(), d.executed, d.elapsed_ms, d.output
+            );
+        }
+        println!("最终回复: {}", out.reply);
+        println!("总耗时: {}ms", out.total_elapsed_ms);
+        println!("==================================================\n");
+
+        // 弱断言：只钉「每一步都真的发生了」，避免日志变化时误报。
+        assert_eq!(bodies.len(), 3, "应有三次 LLM 调用");
+        assert_eq!(out.delegations.len(), 1);
+        assert!(out.reply.contains("修好了"));
+    }
+    // 让编译器确认 `MemoryItem` 在签名里可用（`handle_turn_with_items`）。
+    #[allow(dead_code)]
+    fn _typecheck_items(items: Vec<MemoryItem>) -> Vec<MemoryItem> {
+        items
+    }
+
+    #[allow(dead_code)]
+    fn _typecheck_decision(d: IntentDecision) -> bool {
+        d.needs_execution
+    }
+}

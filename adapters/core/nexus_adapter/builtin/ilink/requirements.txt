@@ -1,0 +1,26 @@
+# 本插件额外的运行期依赖
+#
+# **没有额外依赖。** 框架的 requirements.txt 里已有的两样就够了：
+#
+#   aiohttp       —— 长轮询与 CDN 上传下载
+#   cryptography  —— AES-128-ECB + PKCS#7（媒体加解密）
+#
+# 为什么不用 pycryptodome（AstrBot 用的是它）
+# -----------------------------------------
+# 1. 框架已经依赖 cryptography（企业微信插件在用），装 iLink 插件不增加
+#    任何新的安装面；pycryptodome 会多带一个把 C 扩展编译进 wheel 的包。
+# 2. ECB + PKCS#7 是最基础的模式，两个库的结果完全一致（单测里用固定向量
+#    钉住了这一点），换库不影响与真实客户端的互通。
+# 3. 算法调用被收敛在 crypto.py 的 aes_ecb_encrypt / aes_ecb_decrypt 两个
+#    函数里，将来要换库只改那两处。
+#
+# 可选（不影响功能）：qrcode
+# ---------------------------
+# 装了才能在终端直接画 ASCII 二维码；没装则打印可渲染的 URL
+# （api.qrserver.com），扫码照样能完成。所以**不**写进依赖：
+#
+#   pip install qrcode            # 可选
+#
+# 下面这两行是「确保框架依赖存在」的显式声明，不是新增包：
+aiohttp>=3.9
+cryptography>=42.0

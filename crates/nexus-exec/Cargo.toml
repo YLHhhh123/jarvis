@@ -1,0 +1,19 @@
+[package]
+name = "nexus-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nexus-proto = { path = "../nexus-proto" }
+# nexus-core 已不使用：执行部不碰存储层（职责分离）
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# anyhow 已不使用：本 crate 全用 ExecError，# 保留注释以免有人误以为是漏删
+tracing.workspace = true
+uuid.workspace = true
+# 只为一个用途：ExecBackend 是 async trait。std 的 async fn in trait
+# 无法装进 `Arc<dyn ExecBackend>`（非 dyn 兼容），必须装箱返回。
+async-trait = "0.1"

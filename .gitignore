@@ -1,0 +1,59 @@
+# 构建产物
+/target
+/target-*/
+/dist
+*.exe
+*.pdb
+*.rlib
+*.rmeta
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# 本地配置（含密钥）
+nexus.toml
+!nexus.toml.example
+adapter-config.toml
+!adapter-config.toml.example
+config.toml
+!config.toml.example
+*.env
+.env*
+
+# 数据与状态
+nexus-data/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.nxvx
+vectors.bin
+ilink-state.json
+
+# 研究与临时
+/_research
+/_e2e
+/_verify
+*.log
+_*.json
+_*.py
+*.bak
+*.bak.*
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# 本地工具链
+/tools
+
+# 临时调试文件
+_*.txt
+_run_*
+*.bat

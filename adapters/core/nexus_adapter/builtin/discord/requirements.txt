@@ -1,0 +1,11 @@
+# 本插件额外的运行期依赖
+#
+# 框架本身只依赖 aiohttp（见 ../../../../requirements.txt）。
+# Discord 插件**不需要**额外依赖：Gateway 用 aiohttp 的 WS 客户端，
+# REST 用 aiohttp 的 ClientSession，JSON 用标准库。
+#
+# 这里刻意不写 discord.py —— 我们只要「收消息 + 发消息」，
+# 自己实现的 Gateway 约 300 行，比拖进完整的命令框架/扩展系统更可控。
+#
+#   pip install -r nexus_adapter/builtin/discord/requirements.txt
+aiohttp>=3.9

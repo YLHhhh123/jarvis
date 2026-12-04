@@ -1,0 +1,13 @@
+[package]
+name = "nexus-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+# chrono 已不使用：协议帧的时间戳是 u64 毫秒，不需要日期库
+thiserror.workspace = true
+
