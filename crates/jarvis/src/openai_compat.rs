@@ -970,39 +970,28 @@ async fn handle_chat_completions(
         Ok(r) => {
             let outcome = r.outcome;
             if req.stream {
-                stream_chat_completion(&chat_model, &outcome.reply, delay).into_response()
+                stream_chat_completion(
+                    &chat_model,
+                    &outcome.reply,
+                    delay,
+                    stream_meta(
+                        &outcome,
+                        elapsed_ms,
+                        &session_id,
+                        &r.delegations,
+                    ),
+                )
+                .into_response()
             } else {
-                // 转写信息只在**真的转写过**时出现：纯文本请求一个字段都不多，
-                // 这是「向后兼容」在响应形状上的体现（不是 null，是键不存在）。
-                let mut jarvis = json!({
-                    "executed": outcome.executed,
-                    "elapsed_ms": elapsed_ms,
-                    "session_id": session_id,
-                });
-                if let Some(t) = outcome.transcription.as_ref() {
-                    jarvis["transcription"] = json!({
-                        "backend": t.backend,
-                        "duration_ms": t.duration_ms,
-                        "original_had_audio": t.original_had_audio,
-                        "failed": t.failed,
-                    });
-                }
-                // 委派记录：没有委派时**键不出现**（同 transcription 的约定）。
-                //
-                // 只写 agent / elapsed_ms / executed —— 与 `/v1/chat` 的
-                // `DelegationWire` 保持同一形状。两个入口的响应形状必须一致，
-                // 否则适配器要写两套解析。
-                if !r.delegations.is_empty() {
-                    jarvis["delegations"] = json!(r
-                        .delegations
-                        .iter()
-                        .map(|d| json!({
-                            "agent": d.agent_id,
-                            "elapsed_ms": d.elapsed_ms,
-                            "executed": d.executed,
-                        }))
-                        .collect::<Vec<_>>());
-                }
+                // 非流式与流式共用 `stream_meta` 构造 `jarvis` 扩展：
+                // 两条路的键集合必须一致，否则前端要写两套解析，
+                // 而「一个接口有阶段、另一个没有」这种分叉最难排查。
+                let mut jarvis = stream_meta(
+                    &outcome,
+                    elapsed_ms,
+                    &session_id,
+                    &r.delegations,
+                );
                 Json(json!({
                     "id": completion_id(),
                     "object": "chat.completion",
@@ -1135,10 +1124,97 @@ fn sse_frame(payload: &Value) -> String {
     format!("data: {}\n\n", payload)
 }
 
+/// 一轮对话的 `jarvis` 私有扩展。**非流式与流式共用这一份构造**，
+/// 两条路的键集合必须一致 —— 否则前端要写两套解析，
+/// 而「一个接口有阶段、另一个没有」这种分叉最难排查。
+///
+/// # 为什么必须带上 `stages`
+///
+/// 前端此前只能靠 HTTP 里程碑**猜**阶段（响应头到达=plan、首帧=queue…），
+/// 猜出来的时间线与执行部真实报的阶段没有对应关系。
+/// `TurnOutcome.trace.stages` 里是执行部逐帧上报的
+/// `TaskStage` + `StageStatus` + `elapsed_ms`，那才是事实。
+///
+/// # 键的缺席约定与 `/v1/chat` 一致
+///
+/// `task_id` 只在真的下发了任务时出现；`stages` 只在真的有阶段汇报时出现
+/// （纯对话轮次执行部根本没参与）；`delegations` 只在真的委派过时出现。
+/// 空数组 / null 都会让前端误判成「有阶段但没内容」。
+fn stream_meta(
+    outcome: &jarvis_brain::TurnOutcome,
+    elapsed_ms: u64,
+    session_id: &str,
+    delegations: &[jarvis_brain::team::DelegationResult],
+) -> Value {
+    let mut jarvis = json!({
+        "executed": outcome.executed,
+        "elapsed_ms": elapsed_ms,
+        "session_id": session_id,
+    });
+    if let Some(id) = outcome.task_id.as_ref() {
+        jarvis["task_id"] = json!(id);
+    }
+    if !outcome.trace.stages.is_empty() {
+        jarvis["stages"] = json!(outcome
+            .trace
+            .stages
+            .iter()
+            .map(|p| json!({
+                "stage": p.stage.as_str(),
+                "label": p.label,
+                "status": stage_status_str(p.status),
+                "detail": p.detail,
+                "elapsed_ms": p.elapsed_ms,
+            }))
+            .collect::<Vec<_>>());
+    }
+    if let Some(t) = outcome.transcription.as_ref() {
+        jarvis["transcription"] = json!({
+            "backend": t.backend,
+            "duration_ms": t.duration_ms,
+            "original_had_audio": t.original_had_audio,
+            "failed": t.failed,
+        });
+    }
+    // 委派记录：只写 agent / elapsed_ms / executed —— 与 `/v1/chat` 的
+    // `DelegationWire` 保持同一形状。两个入口的响应形状必须一致，
+    // 否则适配器要写两套解析。
+    if !delegations.is_empty() {
+        jarvis["delegations"] = json!(delegations
+            .iter()
+            .map(|d| json!({
+                "agent": d.agent_id,
+                "elapsed_ms": d.elapsed_ms,
+                "executed": d.executed,
+            }))
+            .collect::<Vec<_>>());
+    }
+    jarvis
+}
+
+/// `StageStatus` 的线路值。与 `jarvis-proto` 的 `snake_case` 序列化保持一致
+/// （`running` / `ok` / `failed` / `stopped` / `skipped`），
+/// 前端按这套字符串判断「进行中 / 终态」。
+fn stage_status_str(s: jarvis_proto::StageStatus) -> &'static str {
+    use jarvis_proto::StageStatus as S;
+    match s {
+        S::Running => "running",
+        S::Ok => "ok",
+        S::Failed => "failed",
+        S::Stopped => "stopped",
+        S::Skipped => "skipped",
+    }
+}
+
 /// 构造伪流式的响应。
 ///
 /// 真正的「流」只有节奏，内容早就全在手里了 —— 见模块文档。
-fn stream_chat_completion(model: &str, reply: &str, delay: Duration) -> Response {
+fn stream_chat_completion(
+    model: &str,
+    reply: &str,
+    delay: Duration,
+    jarvis: Value,
+) -> Response {
     let id = completion_id();
     let created = now_secs();
     let model = model.to_string();
@@ -1160,6 +1236,8 @@ fn stream_chat_completion(model: &str, reply: &str, delay: Duration) -> Response
         "created": created,
         "model": model,
         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        // 收尾帧挂真实事实：是否下发了任务、真实耗时、执行部上报的阶段序列。
+        "jarvis": jarvis,
     })));
     frames.push("data: [DONE]\n\n".to_string());
 
@@ -2126,6 +2204,132 @@ mod tests {
         }
         assert_eq!(content, "你好世界", "拼起来的增量应等于完整回复");
         assert!(saw_stop, "应有 finish_reason=stop 的收尾帧");
+    }
+
+    /// 收尾帧必须带 `jarvis` 扩展：没有它，前端只能靠 HTTP 里程碑猜阶段。
+    ///
+    /// 这条是「阶段时间线从猜测变成事实」的回归点：收尾帧里的
+    /// `jarvis.executed` / `jarvis.elapsed_ms` / `jarvis.session_id`
+    /// 必须与非流式响应同形。
+    #[tokio::test]
+    async fn stream_final_frame_carries_jarvis_ext() {
+        let llm = MockLlm::start("你好世界").await;
+        let app = app(&llm, compat_with(&["sk-test-1"], Arc::new(NoAudio)));
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                Some(AUTH),
+                r#"{"messages":[{"role":"user","content":"hi"}],"stream":true,
+                    "metadata":{"session_id":"s-ext"}}"#,
+            ))
+            .await
+            .unwrap();
+        let text = String::from_utf8(body_bytes(resp).await).expect("SSE 必须是合法 UTF-8");
+
+        let mut final_frame: Option<Value> = None;
+        for line in text.lines().filter(|l| l.starts_with("data: ")) {
+            let payload = &line["data: ".len()..];
+            if payload == "[DONE]" {
+                continue;
+            }
+            let v: Value = serde_json::from_str(payload).expect("每帧必须是合法 JSON");
+            if v["choices"][0]["finish_reason"] == "stop" {
+                final_frame = Some(v);
+            }
+        }
+
+        let f = final_frame.expect("必须有收尾帧");
+        assert_eq!(f["jarvis"]["executed"], false, "没下发任务时 executed=false");
+        assert!(
+            f["jarvis"]["elapsed_ms"].as_u64().is_some(),
+            "收尾帧必须带真实耗时: {f}"
+        );
+        assert!(
+            f["jarvis"]["session_id"].as_str().unwrap().ends_with("s-ext"),
+            "应回会话 id（含 key 命名空间）: {f}"
+        );
+        // 纯对话轮次执行部没参与：stages / task_id 两个键必须**不存在**，
+        // 而不是空数组 —— 空数组会让前端误判成「有阶段但没内容」。
+        assert!(f["jarvis"].get("stages").is_none(), "不该有 stages: {f}");
+        assert!(f["jarvis"].get("task_id").is_none(), "不该有 task_id: {f}");
+    }
+
+    /// `stream_meta` 的键缺席约定：真的下发了任务时 `task_id` 与 `stages` 都要出现。
+    #[test]
+    fn stream_meta_reports_task_and_stages_when_executed() {
+        use jarvis_brain::{ExecutionTrace, IntentDecision, Progress, TurnOutcome};
+        use jarvis_proto::{StageStatus, TaskStage};
+
+        let mut trace = ExecutionTrace::default();
+        trace.stages.push(Progress {
+            stage: TaskStage::Run,
+            label: "执行".into(),
+            status: StageStatus::Ok,
+            detail: "第 1/1 步完成".into(),
+            elapsed_ms: 42,
+        });
+
+        // `IntentDecision` 没有 `Default`（它是一个 LLM 响应形状，
+        // 缺省构造没有意义），所以按字段逐个写出来。
+        let outcome = TurnOutcome {
+            reply: "好了".into(),
+            executed: true,
+            task_id: Some("task-1".into()),
+            trace,
+            decision: IntentDecision {
+                needs_execution: true,
+                direct_reply: String::new(),
+                annotation: "ls".into(),
+                constraints: Vec::new(),
+                context: String::new(),
+                estimated_seconds: 0,
+                reasoning: "测试".into(),
+                tool_calls: Vec::new(),
+            },
+            transcription: None,
+        };
+
+        let m = stream_meta(&outcome, 1234, "k:s1", &[]);
+        assert_eq!(m["executed"], true);
+        assert_eq!(m["elapsed_ms"], 1234);
+        assert_eq!(m["session_id"], "k:s1");
+        assert_eq!(m["task_id"], "task-1");
+        let stages = m["stages"].as_array().expect("应带阶段数组");
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0]["stage"], "RunStage");
+        assert_eq!(stages[0]["status"], "ok");
+        assert_eq!(stages[0]["elapsed_ms"], 42);
+        assert_eq!(stages[0]["detail"], "第 1/1 步完成");
+        // 没委派过时键必须不存在（不是空数组）。
+        assert!(m.get("delegations").is_none(), "没委派不该有键: {m}");
+    }
+
+    /// 非流式响应也必须带 `jarvis.stages`（如果执行部报了阶段）。
+    ///
+    /// 两条路共用 `stream_meta`，这条守的是「重构时只给流式加了阶段」。
+    #[tokio::test]
+    async fn non_stream_response_carries_stage_fields() {
+        let llm = MockLlm::start("好的").await;
+        let app = app(&llm, compat_with(&["sk-test-1"], Arc::new(NoAudio)));
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                Some(AUTH),
+                r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .await
+            .unwrap();
+        let v = body_json(resp).await;
+        // 纯对话轮次：stages / task_id / delegations 都不该出现，
+        // 但基础三键必须在，且与流式收尾帧同形。
+        assert_eq!(v["jarvis"]["executed"], false);
+        assert!(v["jarvis"]["elapsed_ms"].as_u64().is_some());
+        assert!(v["jarvis"]["session_id"].is_string());
+        assert!(v["jarvis"].get("stages").is_none(), "{v}");
+        assert!(v["jarvis"].get("task_id").is_none(), "{v}");
+        assert!(v["jarvis"].get("delegations").is_none(), "{v}");
     }
 
     /// 切块不能破 UTF-8：中文 + emoji 混排，每帧都必须是合法 JSON/UTF-8。

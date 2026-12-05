@@ -45,7 +45,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -309,12 +309,72 @@ impl Sessions {
         }
     }
 
+    /// 只读地取一个已存在的会话（**不创建**）。
+    ///
+    /// # 为什么必须和 `get_or_create` 分开
+    ///
+    /// 查询接口的语义是「看看有没有」，而 `get_or_create` 是「没有就建一个」。
+    /// 用后者实现查询会让「查一个不存在的会话」在表里留下一条空记录 ——
+    /// 空闲淘汰与容量上限都要多管一个本来不该存在的东西，而且第二次查
+    /// 会从「不存在」变成「存在但 0 轮」，前端的状态判断直接失真。
+    ///
+    /// # 锁的两层
+    ///
+    /// 表锁只在 `map.read()` 里做一次 HashMap 查找，不跨 await；
+    /// 会话锁（tokio Mutex）跨 await 持有 —— 因为要等正在飞行的那一轮
+    /// 结束才能读到确定的历史，这与 `clear` 是同一条理由。
+    ///
+    /// 返回 `(历史快照, 最近活跃时间戳)`。会话不存在时返回 `None`。
+    pub(crate) async fn peek(&self, id: &str) -> Option<(SessionSnapshot, i64)> {
+        let entry = self
+            .map
+            .read()
+            .expect("会话表读锁未中毒")
+            .get(id)
+            .cloned()?;
+        let last_active = entry.last_active();
+        let g = entry.inner.lock().await;
+        Some((SessionSnapshot::from(&g.session), last_active))
+    }
+
     /// 只在测试里用：断言淘汰后表的大小。
     ///
     /// `pub(crate)`：`ingress` 的测试要断言「两个入口共享同一张会话表」。
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.map.read().expect("会话表读锁未中毒").len()
+    }
+}
+
+/// 一个会话历史的只读快照。
+///
+/// 为什么不直接把 `Vec<Turn>` 传出去：`Turn` 是 `jarvis-brain` 的类型，
+/// HTTP 层的线路契约不该反向依赖内核的具体类型（改内核字段名会破坏协议）。
+/// 多一层自己的结构体，字段名就成了**契约**而不是实现细节。
+#[derive(Debug, Clone)]
+pub(crate) struct SessionSnapshot {
+    pub turns: Vec<SessionTurnWire>,
+    pub summary: Option<SessionSummaryWire>,
+}
+
+impl From<&jarvis_brain::Session> for SessionSnapshot {
+    fn from(s: &jarvis_brain::Session) -> Self {
+        Self {
+            turns: s
+                .turns()
+                .iter()
+                .map(|t| SessionTurnWire {
+                    user: t.user.clone(),
+                    assistant: t.assistant.clone(),
+                    at_ms: t.at_ms,
+                    executed: t.executed,
+                })
+                .collect(),
+            summary: s.summary().map(|sum| SessionSummaryWire {
+                text: sum.text.clone(),
+                covered_turns: sum.covered_turns,
+            }),
+        }
     }
 }
 
@@ -392,6 +452,14 @@ struct HealthResponse {
     /// 执行部报告的并发上限。
     #[serde(skip_serializing_if = "Option::is_none")]
     exec_max_concurrent: Option<u32>,
+    /// 执行部自报的可用 shell 列表（握手 `Ready.capabilities.shells`）。
+    ///
+    /// 为什么要单独加这个键：前端此前只能写死 `cmd · powershell`，
+    /// 而真实的 shell 取决于执行部跑在什么平台上（Windows / Linux / 容器）。
+    /// 写死一个值比不显示更糟 —— 用户会以为「它只能用 cmd」。
+    /// `None`（键不出现）= 执行部没连上（测试替身就是这种形态）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exec_shells: Option<Vec<String>>,
     /// 团队装配摘要。`None` = 团队未启用（键不出现）。
     ///
     /// 放进 health 的理由与 `recall_backend` 一样：serve 模式下没有 doctor，
@@ -404,6 +472,44 @@ struct HealthResponse {
 struct ClearResponse {
     ok: bool,
     cleared: usize,
+}
+
+/// `GET /v1/session/{id}` 里的一轮历史。
+///
+/// 字段名与 `jarvis_brain::Turn` 一一对应（`at_ms` 是 unix 毫秒），
+/// 不做重命名：前端要按时间排序，名字对不上就得靠猜。
+#[derive(Debug, Clone, Serialize)]
+struct SessionTurnWire {
+    user: String,
+    assistant: String,
+    at_ms: i64,
+    executed: bool,
+}
+
+/// 被压缩掉的更早历史（`Session::summary()`）。
+///
+/// `None` = 这个会话还没做过摘要（轮数没到阈值），此时 `turns` 就是全部历史。
+#[derive(Debug, Clone, Serialize)]
+struct SessionSummaryWire {
+    text: String,
+    covered_turns: usize,
+}
+
+/// `GET /v1/session/{id}` 的响应。
+///
+/// `session_id` 回的是**后端真正使用的那个 id**（可能带 key 命名空间前缀），
+/// 而不是 URL 里的那段 —— 调用方据此才知道「我查的到底是哪一份历史」。
+#[derive(Debug, Serialize)]
+struct SessionInfoResponse {
+    ok: bool,
+    session_id: String,
+    exists: bool,
+    turn_count: usize,
+    turns: Vec<SessionTurnWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<SessionSummaryWire>,
+    /// 最近一次活跃的 unix 毫秒。前端可以据此判断「这份历史是不是已经凉了」。
+    last_active_ms: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -616,7 +722,14 @@ pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/chat", post(handle_chat))
         .route("/v1/health", get(handle_health))
-        .route("/v1/session/{session_id}", delete(handle_clear))
+        // 同一条路径挂两个方法。axum 0.8 的 `route` 只收 `MethodRouter`，
+        // 用 `get(..).delete(..)` 链起来才是「两个方法都挂上」；
+        // 只写 `.delete(..)` 时 GET 会落到 405 Method Not Allowed ——
+        // 那正是前端会话检查器此前拿到的结果。
+        .route(
+            "/v1/session/{session_id}",
+            get(handle_session_info).delete(handle_clear),
+        )
         // OpenAI 兼容层：`/v1/models`、`/v1/chat/completions`、`/v1/audio/*`。
         // merge 而不是 nest：这些路径与上面三条**同级**（都是 /v1/xxx），
         // 没有共同前缀可以 nest；而且 nest 会在中间多一层 Router，状态要传两遍。
@@ -639,6 +752,7 @@ async fn handle_health(State(st): State<AppState>) -> Json<HealthResponse> {
         recall_limit: h.recall_limit,
         recall_backend: h.recall_backend,
         exec_max_concurrent: h.exec_max_concurrent,
+        exec_shells: h.exec_shells,
         team: h.team,
     })
 }
@@ -650,6 +764,62 @@ async fn handle_clear(
     let cleared = st.brain().clear_session(&session_id).await.unwrap_or(0);
     info!(session = %session_id, cleared, "会话已清空");
     Json(ClearResponse { ok: true, cleared })
+}
+
+/// `GET /v1/session/{id}`：只读地查一份会话历史。
+///
+/// # 为什么「不存在」也回 200
+///
+/// 契约上 `DELETE /v1/session/{id}` 对不存在的会话回 `cleared: 0` 而不是 404
+/// （清理是幂等的）。查询沿用同一条口径：`exists: false` 已经把「不存在」
+/// 说清楚了，404 只会让调用方多写一个错误分支，而它与「后端挂了」在
+/// 前端是同一个 `!res.ok` 分支 —— 两种完全不同的情况会混成一种。
+///
+/// # 命名空间
+///
+/// `/v1/chat` 用 URL 里的 id 原样建会话；`/v1/chat/completions` 会给 id 加
+/// `{key_id}:` 前缀（按 key 隔离，见 `openai_compat::derive_session`）。
+/// 所以同一个「看起来一样」的 id 在两条路上是两份历史。这里**不猜**：
+/// 先按原样查，查不到再按匿名 key（`anon:` 前缀）查一次，
+/// 命中哪个就把哪个的完整 id 回报出来。
+async fn handle_session_info(
+    State(st): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Json<SessionInfoResponse> {
+    let brain = st.brain();
+    let hit = match brain.peek_session(&session_id).await {
+        Some(v) => Some((session_id.clone(), v)),
+        // 匿名 key 下的同名会话：没配 api_keys 时所有 OpenAI 兼容请求
+        // 都落在 `anon:{id}` 上（见 `openai_compat::authenticate`）。
+        None => brain
+            .peek_session(&format!("anon:{session_id}"))
+            .await
+            .map(|v| (format!("anon:{session_id}"), v)),
+    };
+
+    match hit {
+        Some((real_id, (snap, last_active_ms))) => {
+            let turn_count = snap.turns.len();
+            Json(SessionInfoResponse {
+                ok: true,
+                session_id: real_id,
+                exists: true,
+                turn_count,
+                turns: snap.turns,
+                summary: snap.summary,
+                last_active_ms,
+            })
+        }
+        None => Json(SessionInfoResponse {
+            ok: true,
+            session_id,
+            exists: false,
+            turn_count: 0,
+            turns: Vec::new(),
+            summary: None,
+            last_active_ms: 0,
+        }),
+    }
 }
 
 /// `POST /v1/chat`
@@ -1306,6 +1476,234 @@ pub(crate) mod tests {
             .await
             .expect("读响应体");
         serde_json::from_slice(&bytes).expect("响应应是 JSON")
+    }
+
+    fn get_req(uri: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    // -----------------------------------------------------------------------
+    // 2.5 GET /v1/session/{id}（会话查询）
+    // -----------------------------------------------------------------------
+
+    /// 查一个从未存在过的会话：200 + `exists: false`，**不是 404**。
+    ///
+    /// 口径与 `DELETE` 一致（幂等，不为「不存在」制造错误分支）——
+    /// 见 `handle_session_info` 的文档。
+    #[tokio::test]
+    async fn session_info_missing_is_200_not_404() {
+        let llm = MockLlm::start().await;
+        let app = router(AppState {
+            deps: test_deps(&llm),
+            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
+        });
+
+        let resp = app
+            .oneshot(get_req("/v1/session/never-seen"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["exists"], false);
+        assert_eq!(v["turn_count"], 0);
+        assert_eq!(v["session_id"], "never-seen");
+        assert!(v["turns"].as_array().unwrap().is_empty());
+    }
+
+    /// 查询**不能**创建会话：查完表里仍然是空的。
+    ///
+    /// 这是 `peek` 与 `get_or_create` 必须分开的那条理由 ——
+    /// 用后者实现查询会让「查不存在的 id」在表里留下一条空记录。
+    #[tokio::test]
+    async fn session_info_does_not_create_session() {
+        let llm = MockLlm::start().await;
+        let sessions = Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS));
+        let app = router(AppState {
+            deps: test_deps(&llm),
+            sessions: sessions.clone(),
+        });
+
+        let _ = app.oneshot(get_req("/v1/session/ghost")).await.unwrap();
+        assert_eq!(sessions.len(), 0, "查询不该创建会话");
+    }
+
+    /// 聊两轮后查：拿到的历史必须与真的发进 LLM 的那两句一致，
+    /// 且 `executed` 字段如实带回。
+    #[tokio::test]
+    async fn session_info_returns_real_history() {
+        let llm = MockLlm::start().await;
+        let sessions = Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS));
+        let app = router(AppState {
+            deps: test_deps(&llm),
+            sessions: sessions.clone(),
+        })
+        .clone();
+
+        for text in ["第一句-标记", "第二句-标记"] {
+            let resp = app
+                .clone()
+                .oneshot(post_chat(
+                    "/v1/chat",
+                    &format!(r#"{{"session_id":"probe","text":"{text}"}}"#),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let resp = app.oneshot(get_req("/v1/session/probe")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["exists"], true);
+        assert_eq!(v["turn_count"], 2);
+        assert_eq!(v["session_id"], "probe", "原样 id 应直接命中");
+        let turns = v["turns"].as_array().expect("turns 应是数组");
+        assert_eq!(turns[0]["user"], "第一句-标记");
+        assert_eq!(turns[1]["user"], "第二句-标记");
+        assert_eq!(turns[0]["assistant"], "好的");
+        assert_eq!(turns[0]["executed"], false);
+        assert!(turns[0]["at_ms"].as_i64().unwrap() > 0, "应带时间戳");
+        assert!(v["last_active_ms"].as_i64().unwrap() > 0);
+    }
+
+    /// 会话隔离在查询接口上同样成立：A 的历史里不该出现 B 的话。
+    #[tokio::test]
+    async fn session_info_is_isolated_per_session() {
+        let llm = MockLlm::start().await;
+        let app = router(AppState {
+            deps: test_deps(&llm),
+            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
+        })
+        .clone();
+
+        for (sid, text) in [("A", "AAA-独特标记"), ("B", "BBB-独特标记")] {
+            let _ = app
+                .clone()
+                .oneshot(post_chat(
+                    "/v1/chat",
+                    &format!(r#"{{"session_id":"{sid}","text":"{text}"}}"#),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let v = body_json(app.clone().oneshot(get_req("/v1/session/A")).await.unwrap()).await;
+        let dump = v.to_string();
+        assert!(dump.contains("AAA-独特标记"), "A 自己的历史要在: {dump}");
+        assert!(!dump.contains("BBB-独特标记"), "A 的历史里混进了 B: {dump}");
+    }
+
+    /// 清空之后查：`exists: false`（会话被移出表，不是「存在但 0 轮」）。
+    #[tokio::test]
+    async fn session_info_after_clear_reports_missing() {
+        let llm = MockLlm::start().await;
+        let app = router(AppState {
+            deps: test_deps(&llm),
+            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
+        })
+        .clone();
+
+        let _ = app
+            .clone()
+            .oneshot(post_chat(
+                "/v1/chat",
+                r#"{"session_id":"gone","text":"一句话"}"#,
+            ))
+            .await
+            .unwrap();
+
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/session/gone")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let v = body_json(app.oneshot(get_req("/v1/session/gone")).await.unwrap()).await;
+        assert_eq!(v["exists"], false, "清空后该会话不在表里: {v}");
+    }
+
+    /// GET 与 DELETE 挂在同一条路径上：两个方法都必须还能用。
+    ///
+    /// 这条守的是「加 GET 时把 DELETE 弄丢了」—— 那种回归在
+    /// 只测 GET 的用例里永远发现不了。
+    #[tokio::test]
+    async fn session_path_serves_both_get_and_delete() {
+        let llm = MockLlm::start().await;
+        let app = router(AppState {
+            deps: test_deps(&llm),
+            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
+        })
+        .clone();
+
+        let _ = app
+            .clone()
+            .oneshot(post_chat("/v1/chat", r#"{"session_id":"both","text":"hi"}"#))
+            .await
+            .unwrap();
+
+        let g = app.clone().oneshot(get_req("/v1/session/both")).await.unwrap();
+        assert_eq!(g.status(), StatusCode::OK, "GET 必须可用");
+
+        let d = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/session/both")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d.status(), StatusCode::OK, "DELETE 必须仍可用");
+        let v = body_json(d).await;
+        assert_eq!(v["cleared"], 1);
+    }
+
+    /// `/v1/chat/completions` 的会话带 key 命名空间：查询要能命中它，
+    /// 并把**真实的** id（含前缀）回报出来。
+    ///
+    /// 没配 api_keys 时前缀是 `anon:`（见 `openai_compat::authenticate`）。
+    #[tokio::test]
+    async fn session_info_finds_namespaced_openai_session() {
+        let llm = MockLlm::start().await;
+        let app = router(AppState {
+            deps: test_deps(&llm),
+            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
+        })
+        .clone();
+
+        // test_deps 的 api_keys 为空 → 不鉴权 → key_id = "anon"。
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"messages":[{"role":"user","content":"OPENAI-标记"}],
+                            "metadata":{"session_id":"ns"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let v = body_json(app.oneshot(get_req("/v1/session/ns")).await.unwrap()).await;
+        assert_eq!(v["exists"], true, "应命中命名空间会话: {v}");
+        assert_eq!(v["session_id"], "anon:ns", "应回报真实 id");
+        assert!(v.to_string().contains("OPENAI-标记"));
     }
 
     fn post_chat(uri: &str, body: &str) -> Request<Body> {

@@ -11,10 +11,16 @@ import { RefreshCw, Terminal } from 'lucide-react'
 export function OfflineGate({
   message,
   loading,
+  failures,
+  nextRetryMs,
   onRetry,
 }: {
   message: string
   loading: boolean
+  /** 连续失败次数（0 = 第一次就失败）。 */
+  failures: number
+  /** 距下次自动重试还有多少毫秒；`null` = 正在请求中。 */
+  nextRetryMs: number | null
   onRetry: () => void
 }) {
   return (
@@ -42,7 +48,7 @@ export function OfflineGate({
           </pre>
         </div>
 
-        <div className="mt-4 flex items-center gap-3">
+        <div className="mt-4 flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={onRetry}
@@ -50,13 +56,20 @@ export function OfflineGate({
             className="inline-flex items-center gap-1.5 rounded border border-accent/50 bg-accent/10 px-3 py-1.5 text-[12px] text-accent transition-colors hover:bg-accent/20 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            {loading ? '重试中' : '重试'}
+            {loading ? '重试中' : '立即重试'}
           </button>
-          <span className="text-[11px] text-dim">起好之后点重试，页面会自己接上</span>
+          <span className="font-mono text-[11px] text-dim">
+            {loading
+              ? '正在连接…'
+              : nextRetryMs !== null
+                ? `自动重连：第 ${Math.max(1, failures)} 次失败，${Math.max(0, Math.ceil(nextRetryMs / 1000))} 秒后重试`
+                : '起好之后页面会自己接上'}
+          </span>
         </div>
 
         <p className="mt-5 text-[11px] leading-relaxed text-dim">
           后端没起时页面上不会有任何假数据 —— 连线图不会显示模型名，对话框会禁用。
+          重试间隔按 1 → 2 → 4 → 8 → 16 → 30 秒退避，接上之后立刻回到 10 秒一次。
         </p>
       </div>
     </div>

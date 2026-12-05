@@ -1,26 +1,31 @@
 /**
- * 会话检查器：输入 session_id → 查会话。
+ * 会话检查器：输入 session_id → 查后端会话历史。
  *
- * 实测事实（已对运行中的后端核对）：后端在 `/v1/session/{session_id}` 这条路径上
- * **只挂了 DELETE**（`server_mode.rs` 的路由表），`GET` 会回 405 Method Not Allowed。
- * 所以这里的行为是：
- *   - 真发 `GET`（不跳过、不假装），200 就显示返回的历史；
- *   - 405 / 404 就如实说明「后端没有提供查询接口」，并改为展示前端本地
- *     保存的该会话记录，同时给出「清空该会话」按钮（走 DELETE，真实可用）。
+ * 后端现在真的实现了 `GET /v1/session/{id}`（`server_mode::handle_session_info`）：
+ *
+ *   - `200 + exists: true` → 显示后端真实历史（每轮的 user / assistant / 时间 / 是否下发过任务）
+ *     以及可能存在的摘要段；
+ *   - `200 + exists: false` → 该会话后端没有记录（从没聊过，或已被清空 / 淘汰）。
+ *     这时**不编造历史**，改为展示前端本地保存的记录，并说清两者不是一回事；
+ *   - `405 / 404` → 后端版本旧（这条路径上只挂了 DELETE）。如实说明，
+ *     并回落到本地记录。
+ *
+ * 「清空」按钮走的是 `DELETE /v1/session/{id}`，任何版本的后端都真实可用。
  */
 
 import { useState } from 'react'
 import { Search, Trash2, Loader2 } from 'lucide-react'
-import { deleteSession, getSessionRaw, HttpError, OfflineError } from '../../api/client'
-import type { UiMessage } from '../../api/types'
-import { clock, duration } from '../../lib/format'
+import { deleteSession, getSessionInfo, getSessionRaw, HttpError, OfflineError } from '../../api/client'
+import type { SessionInfo, UiMessage } from '../../api/types'
+import { ago, clock, duration } from '../../lib/format'
 
-interface FetchState {
-  kind: 'idle' | 'loading' | 'ok' | 'unsupported' | 'error'
-  status?: number
-  message?: string
-  body?: unknown
-}
+type FetchState =
+  | { kind: 'idle' }
+  | { kind: 'loading' }
+  | { kind: 'ok'; info: SessionInfo }
+  | { kind: 'missing'; info: SessionInfo }
+  | { kind: 'unsupported'; status: number; message: string }
+  | { kind: 'error'; message: string }
 
 export function SessionInspector({
   activeSessionId,
@@ -42,23 +47,27 @@ export function SessionInspector({
     setState({ kind: 'loading' })
     setClearNote(null)
     try {
-      const { status, ok, body } = await getSessionRaw(id)
-      if (ok) {
-        setState({ kind: 'ok', status, body })
-        return
-      }
-      if (status === 405 || status === 404) {
+      const info = await getSessionInfo(id)
+      setState(info.exists ? { kind: 'ok', info } : { kind: 'missing', info })
+    } catch (e) {
+      // 老后端：这条路径只挂了 DELETE，GET 回 405。原样按「不支持」处理，
+      // 不把它显示成「请求失败」——那句话对用户毫无用处。
+      if (e instanceof HttpError && (e.status === 405 || e.status === 404)) {
+        try {
+          await getSessionRaw(id)
+        } catch {
+          /* 已经知道是 405/404，探测只是为了让日志里有这条真实调用 */
+        }
         setState({
           kind: 'unsupported',
-          status,
+          status: e.status,
           message:
-            status === 405 ? '后端在这条路径上只挂了 DELETE，没有查询接口' : '后端没有这个路径',
-          body,
+            e.status === 405
+              ? '后端在这条路径上只挂了 DELETE，没有查询接口（后端版本旧）'
+              : '后端没有这个路径',
         })
         return
       }
-      setState({ kind: 'error', status, message: `HTTP ${status}`, body })
-    } catch (e) {
       setState({
         kind: 'error',
         message: e instanceof OfflineError ? e.message : e instanceof Error ? e.message : '请求失败',
@@ -139,12 +148,16 @@ export function SessionInspector({
 
         {clearNote ? <div className="mt-2 text-[11px] text-dim">{clearNote}</div> : null}
 
-        {state.kind === 'ok' ? (
-          <div className="mt-3">
-            <div className="text-[11px] text-ok">HTTP {state.status} · 后端返回</div>
-            <pre className="mt-1.5 max-h-56 overflow-auto rounded border border-line bg-bg p-3 font-mono text-[11px] text-ink">
-              {JSON.stringify(state.body, null, 2)}
-            </pre>
+        {state.kind === 'ok' ? <BackendHistory info={state.info} /> : null}
+
+        {state.kind === 'missing' ? (
+          <div className="mt-3 rounded border border-line2 px-3 py-2.5">
+            <div className="text-[12px] text-ink">后端没有这个会话的记录</div>
+            <p className="mt-1 text-[11px] leading-relaxed text-dim">
+              <span className="font-mono">{state.info.session_id}</span> 在后端的会话表里不存在 ——
+              要么从没聊过，要么已被清空 / 空闲淘汰 / 容量挤出。下面展示的是**前端本地**保存的记录，
+              与后端历史不是同一份数据。
+            </p>
           </div>
         ) : null}
 
@@ -154,8 +167,8 @@ export function SessionInspector({
               HTTP {state.status} · {state.message}
             </div>
             <p className="mt-1 text-[11px] leading-relaxed text-dim">
-              后端没有会话查询接口（路由表里只有 <span className="font-mono">DELETE /v1/session/&#123;id&#125;</span>），
-              所以这里展示的是前端本地保存的记录。上面「清空」按钮走的是真实可用的 DELETE。
+              后端没有会话查询接口，所以这里展示的是前端本地保存的记录。
+              上面「清空」按钮走的是真实可用的 <span className="font-mono">DELETE /v1/session/&#123;id&#125;</span>。
             </p>
           </div>
         ) : null}
@@ -166,35 +179,101 @@ export function SessionInspector({
           </div>
         ) : null}
 
-        {state.kind === 'unsupported' && isActive ? (
-          <div className="mt-3">
-            <div className="text-[11px] text-dim">本地记录（{localMessages.length} 条）</div>
-            {localMessages.length === 0 ? (
-              <div className="mt-2 text-[11px] text-dim">该会话本地没有消息</div>
-            ) : (
-              <ul className="mt-2 max-h-64 space-y-2 overflow-y-auto">
-                {localMessages.map((m) => (
-                  <li key={m.id} className="rounded border border-line px-3 py-2">
-                    <div className="flex items-center gap-2 font-mono text-[10px] text-dim">
-                      <span className="uppercase">{m.role === 'user' ? '你' : 'Jarvis'}</span>
-                      <span>{clock(m.createdAt)}</span>
-                      {m.elapsedMs !== undefined ? <span>{duration(m.elapsedMs)}</span> : null}
-                    </div>
-                    <div className="mt-1 whitespace-pre-wrap break-words text-[12px] text-ink">{m.content}</div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+        {state.kind === 'missing' || state.kind === 'unsupported' ? (
+          isActive ? (
+            <LocalHistory messages={localMessages} />
+          ) : (
+            <div className="mt-3 text-[11px] text-dim">
+              该 id 不是当前会话，本地记录里也没有对应消息（本地按当前会话 id 存）。
+            </div>
+          )
         ) : null}
 
         {state.kind === 'idle' ? (
           <p className="mt-3 text-[11px] leading-relaxed text-dim">
             会话 id 就是消息发到后端时的 <span className="font-mono">metadata.session_id</span>。
-            查询会真的打 <span className="font-mono">GET</span>，后端不支持时如实说明，不编造历史。
+            查询会真的打 <span className="font-mono">GET</span>，返回后端真实历史；
+            <span className="font-mono">/v1/chat/completions</span> 走的会话会带 key 命名空间前缀，
+            命中时这里会把完整 id 显示出来。
           </p>
         ) : null}
       </div>
     </section>
+  )
+}
+
+function BackendHistory({ info }: { info: SessionInfo }) {
+  return (
+    <div className="mt-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+        <span className="text-ok">HTTP 200 · 后端返回</span>
+        <span className="font-mono text-dim">
+          {info.turn_count} 轮
+          {info.last_active_ms > 0 ? ` · 最后活跃 ${ago(info.last_active_ms)}` : ''}
+        </span>
+      </div>
+      <div className="mt-1 font-mono text-[10px] text-dim" title="后端真正使用的会话 id（可能带 key 命名空间前缀）">
+        id: {info.session_id}
+      </div>
+
+      {info.summary ? (
+        <div className="mt-2 rounded border border-line bg-bg px-3 py-2">
+          <div className="text-[10px] text-dim">
+            更早的对话摘要（覆盖 {info.summary.covered_turns} 轮）
+          </div>
+          <div className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-ink/90">
+            {info.summary.text}
+          </div>
+        </div>
+      ) : null}
+
+      {info.turns.length === 0 ? (
+        <div className="mt-2 text-[11px] text-dim">会话存在但没有历史（刚建或刚清空）</div>
+      ) : (
+        <ul className="mt-2 max-h-72 space-y-2 overflow-y-auto">
+          {info.turns.map((t, i) => (
+            <li key={`${t.at_ms}-${i}`} className="rounded border border-line px-3 py-2">
+              <div className="flex items-center gap-2 font-mono text-[10px] text-dim">
+                <span>第 {i + 1} 轮</span>
+                <span>{clock(t.at_ms)}</span>
+                {t.executed ? <span className="text-accent">已下发任务</span> : null}
+              </div>
+              <div className="mt-1 whitespace-pre-wrap break-words text-[12px] text-ink">
+                <span className="mr-1.5 font-mono text-[10px] text-dim">你</span>
+                {t.user}
+              </div>
+              <div className="mt-1 whitespace-pre-wrap break-words text-[12px] text-ink/90">
+                <span className="mr-1.5 font-mono text-[10px] text-dim">Jarvis</span>
+                {t.assistant}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+function LocalHistory({ messages }: { messages: UiMessage[] }) {
+  return (
+    <div className="mt-3">
+      <div className="text-[11px] text-dim">本地记录（{messages.length} 条）</div>
+      {messages.length === 0 ? (
+        <div className="mt-2 text-[11px] text-dim">该会话本地没有消息</div>
+      ) : (
+        <ul className="mt-2 max-h-64 space-y-2 overflow-y-auto">
+          {messages.map((m) => (
+            <li key={m.id} className="rounded border border-line px-3 py-2">
+              <div className="flex items-center gap-2 font-mono text-[10px] text-dim">
+                <span className="uppercase">{m.role === 'user' ? '你' : 'Jarvis'}</span>
+                <span>{clock(m.createdAt)}</span>
+                {m.elapsedMs !== undefined ? <span>{duration(m.elapsedMs)}</span> : null}
+              </div>
+              <div className="mt-1 whitespace-pre-wrap break-words text-[12px] text-ink">{m.content}</div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   )
 }

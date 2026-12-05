@@ -94,11 +94,19 @@ function MessageRow({ msg }: { msg: UiMessage }) {
   const isUser = msg.role === 'user'
   return (
     <div className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-      <div className="mb-1 flex items-center gap-2 text-[10px] text-dim">
+      <div className="mb-1 flex flex-wrap items-center gap-2 text-[10px] text-dim">
         <span className="font-mono uppercase tracking-wider">{isUser ? '你' : 'Jarvis'}</span>
         <span className="font-mono">{clock(msg.createdAt)}</span>
-        {msg.elapsedMs !== undefined ? <span className="font-mono">{duration(msg.elapsedMs)}</span> : null}
-        {msg.executed ? <span className="font-mono text-accent">已执行</span> : null}
+        {msg.elapsedMs !== undefined ? (
+          <span className="font-mono" title="后端处理这一轮的耗时">
+            {duration(msg.elapsedMs)}
+          </span>
+        ) : null}
+        {msg.executed !== undefined ? (
+          <span className={`font-mono ${msg.executed ? 'text-accent' : 'text-dim'}`}>
+            {msg.executed ? '已下发任务' : '未下发任务'}
+          </span>
+        ) : null}
       </div>
 
       <div
@@ -119,6 +127,26 @@ function MessageRow({ msg }: { msg: UiMessage }) {
         <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-err">
           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
           <span>{msg.error}</span>
+        </div>
+      ) : null}
+
+      {msg.stages && msg.stages.length > 0 ? (
+        <div className="mt-1.5 flex flex-wrap gap-1.5">
+          {msg.stages.map((s, i) => (
+            <span
+              key={`${s.stage}-${i}`}
+              className={`rounded border border-line px-2 py-0.5 font-mono text-[10px] ${
+                s.status === 'failed' || s.status === 'stopped'
+                  ? 'text-err'
+                  : s.status === 'skipped'
+                    ? 'text-dim/70'
+                    : 'text-dim'
+              }`}
+              title={`${s.stage} · ${s.status}${s.detail ? ` · ${s.detail}` : ''}`}
+            >
+              {s.label || s.stage.replace(/Stage$/, '')} · {duration(s.elapsed_ms)}
+            </span>
+          ))}
         </div>
       ) : null}
 

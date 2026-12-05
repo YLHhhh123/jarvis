@@ -15,7 +15,10 @@ import type {
   ChatReply,
   ClearResult,
   Health,
+  JarvisExt,
   ModelList,
+  SessionInfo,
+  StageReport,
 } from './types'
 
 export const BACKEND_URL = 'http://127.0.0.1:8787'
@@ -295,6 +298,14 @@ export interface StageHooks {
   onStage?: (stage: StageEvent) => void
 }
 
+/** 流式一轮的结果：完整回复 + 帧数 + 收尾帧里的真实事实。 */
+export interface StreamResult {
+  reply: string
+  frames: number
+  /** 收尾帧的 `jarvis` 扩展。旧版后端不发这个键，此时为 `null`。 */
+  jarvis: JarvisExt | null
+}
+
 /**
  * 流式对话（SSE）。
  *
@@ -302,11 +313,15 @@ export interface StageHooks {
  * 所以前端只要老老实实一帧一帧追加，就能得到打字效果。
  *
  * 阶段回调映射的是**前端能观测到的里程碑**，不是后端推送的阶段事件
- * （后端没有阶段推送通道）：
+ * （后端没有实时阶段推送通道）：
  * `plan` = 响应头到达 · `queue` = 首帧到达 · `run` = 持续接收增量 ·
  * `verify` = 收到 `finish_reason=stop` · `done` = 收到 `[DONE]`。
  *
- * @returns 完整回复文本与帧数。通过 `onDelta` 增量回调。
+ * **这些里程碑只是「在传输层看到了什么」**。执行部真实上报的阶段序列在
+ * 收尾帧的 `jarvis.stages` 里 —— 拿到它之后，时间线以它为准（见
+ * `JarvisContext` 的 `applyBackendStages`）。
+ *
+ * @returns 完整回复文本、帧数与收尾帧的 `jarvis` 扩展。通过 `onDelta` 增量回调。
  */
 export async function streamChatCompletion(
   sessionId: string,
@@ -314,7 +329,7 @@ export async function streamChatCompletion(
   onDelta: (delta: string) => void,
   signal?: AbortSignal,
   hooks?: StageHooks,
-): Promise<{ reply: string; frames: number }> {
+): Promise<StreamResult> {
   const method = 'POST'
   const path = '/v1/chat/completions'
   const started = performance.now()
@@ -364,6 +379,7 @@ export async function streamChatCompletion(
   let reply = ''
   let frames = 0
   let sawStop = false
+  let jarvis: JarvisExt | null = null
 
   try {
     for (;;) {
@@ -387,7 +403,7 @@ export async function streamChatCompletion(
             continue
           }
           try {
-            const chunk = JSON.parse(payload) as ChatCompletionChunk
+            const chunk = JSON.parse(payload) as ChatCompletionChunk & { jarvis?: JarvisExt }
             const delta = chunk.choices?.[0]?.delta?.content
             if (delta) {
               frames += 1
@@ -398,6 +414,9 @@ export async function streamChatCompletion(
             }
             if (chunk.choices?.[0]?.finish_reason === 'stop') {
               sawStop = true
+              // 收尾帧才带 `jarvis`：真实耗时 / 是否下发任务 / 执行部阶段序列。
+              // 增量帧里没有，也不该有 —— 那些值在一轮结束时才确定。
+              if (chunk.jarvis) jarvis = chunk.jarvis
               stage('verify')
             }
           } catch {
@@ -423,7 +442,7 @@ export async function streamChatCompletion(
     note: frames ? `${frames} 帧` : undefined,
   })
 
-  return { reply, frames }
+  return { reply, frames, jarvis }
 }
 
 /** 探测后端是否在线（用于顶部连接指示，不进日志）。 */
@@ -432,12 +451,22 @@ export async function probeBackend(signal?: AbortSignal): Promise<Health> {
 }
 
 /**
- * `GET /v1/session/{id}`。
+ * `GET /v1/session/{id}` —— 查一份会话历史。
  *
- * 后端在这条路径上只挂了 DELETE，GET 会回 405 —— 这是一个**已知的、可预期的**
- * 结果而不是异常，所以它不走 `request()`（那里会把非 2xx 变成 HttpError 抛出来），
- * 而是原样把状态码与 body 交回给调用方，由界面决定怎么讲。
- * 调用仍然进日志：它是一次真实的 API 调用。
+ * 后端现在真的实现了它（`server_mode::handle_session_info`）。不存在的会话
+ * 回 `200 + exists: false` 而不是 404，所以这里按普通成功请求处理；
+ * 只有真正的 4xx/5xx 才抛错。
+ */
+export function getSessionInfo(sessionId: string, signal?: AbortSignal): Promise<SessionInfo> {
+  return request<SessionInfo>({ path: `/v1/session/${encodeURIComponent(sessionId)}`, signal })
+}
+
+/**
+ * 旧版后端的会话查询（保留给「后端还没升级」的场景）。
+ *
+ * 老后端在这条路径上只挂了 DELETE，GET 会回 405。原样把状态码交回给调用方，
+ * 由界面决定怎么讲 —— 不把它当异常抛掉，否则「后端版本旧」会显示成
+ * 「请求失败」这种没有信息量的话。
  */
 export async function getSessionRaw(
   sessionId: string,
@@ -469,4 +498,24 @@ export async function getSessionRaw(
   })
   if (!res.ok && isProxyRefused(res.status, parsed)) throw new OfflineError(parsed)
   return { status: res.status, ok: res.ok, body: parsed }
+}
+
+/** 把后端回报的阶段序列原样校验一遍，滤掉不认识的形状。 */
+export function normalizeStages(raw: unknown): StageReport[] {
+  if (!Array.isArray(raw)) return []
+  const known = new Set(['running', 'ok', 'failed', 'stopped', 'skipped'])
+  const out: StageReport[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const r = item as Record<string, unknown>
+    if (typeof r.stage !== 'string') continue
+    out.push({
+      stage: r.stage,
+      label: typeof r.label === 'string' ? r.label : '',
+      status: (known.has(String(r.status)) ? r.status : 'ok') as StageReport['status'],
+      detail: typeof r.detail === 'string' ? r.detail : '',
+      elapsed_ms: typeof r.elapsed_ms === 'number' ? r.elapsed_ms : 0,
+    })
+  }
+  return out
 }

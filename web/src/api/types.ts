@@ -17,6 +17,8 @@ export interface Health {
   recall_backend?: string
   /** 执行部报告的并发上限。缺键 = 没测出来。 */
   exec_max_concurrent?: number
+  /** 执行部自报的可用 shell（握手 `Ready.capabilities.shells`）。缺键 = 执行部没连上。 */
+  exec_shells?: string[]
   /** 团队装配摘要。缺键 = 团队未启用。 */
   team?: string
 }
@@ -56,11 +58,46 @@ export interface ClearResult {
   cleared: number
 }
 
+/** `GET /v1/session/{id}` 里的一轮历史。 */
+export interface SessionTurn {
+  user: string
+  assistant: string
+  /** unix 毫秒。 */
+  at_ms: number
+  /** 这一轮是否真的下发了任务到执行部。 */
+  executed: boolean
+}
+
+/** 被压缩掉的更早历史。 */
+export interface SessionSummary {
+  text: string
+  covered_turns: number
+}
+
+/**
+ * `GET /v1/session/{id}` 的响应。
+ *
+ * 不存在的会话回 `200 + exists: false`（不是 404）—— 口径与 `DELETE` 一致：
+ * 清理与查询都是幂等的，「不存在」不该制造错误分支。
+ */
+export interface SessionInfo {
+  ok: boolean
+  /** 后端**真正使用**的会话 id（可能带 `anon:` / key 命名空间前缀）。 */
+  session_id: string
+  exists: boolean
+  turn_count: number
+  turns: SessionTurn[]
+  summary?: SessionSummary
+  /** 最近一次活跃的 unix 毫秒。不存在时是 0。 */
+  last_active_ms: number
+}
+
 /** `/v1/chat/completions` 非流式响应里 jarvis 的私有扩展。 */
 export interface JarvisExt {
   executed: boolean
   elapsed_ms: number
   session_id: string
+  task_id?: string
   delegations?: Array<{ agent: string; elapsed_ms: number; executed: boolean }>
   transcription?: {
     backend: string
@@ -68,6 +105,20 @@ export interface JarvisExt {
     original_had_audio: boolean
     failed: number
   }
+  /** 执行部真实上报的阶段序列。没走执行部时**整键不出现**。 */
+  stages?: StageReport[]
+}
+
+/** 执行部上报的一个阶段（`jarvis-proto` 的 `StageReport` 的线路形状）。 */
+export interface StageReport {
+  /** `AcceptStage` / `PlanStage` / `QueueStage` / `RunStage` / `VerifyStage` / `DoneStage`。 */
+  stage: string
+  /** 执行部给的标签。空串时前端回落到 `stage` 自己映射的中文名。 */
+  label: string
+  /** `running` / `ok` / `failed` / `stopped` / `skipped`。 */
+  status: 'running' | 'ok' | 'failed' | 'stopped' | 'skipped'
+  detail: string
+  elapsed_ms: number
 }
 
 /** `/v1/chat/completions` 非流式响应。 */
@@ -125,6 +176,10 @@ export interface UiMessage {
   executed?: boolean
   /** 本轮耗时（毫秒），后端回报。 */
   elapsedMs?: number
+  /** 执行部上报的真实阶段序列。没走执行部时为空。 */
+  stages?: StageReport[]
+  /** 后端真正使用的会话 id（含可能的命名空间前缀）。 */
+  backendSessionId?: string
   /** 团队委派记录。 */
   delegations?: Array<{ agent: string; elapsed_ms: number; executed: boolean }>
   /** 出错时的文案。 */

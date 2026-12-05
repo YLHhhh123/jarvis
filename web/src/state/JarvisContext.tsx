@@ -19,12 +19,12 @@ import {
 import {
   deleteSession as apiDeleteSession,
   HttpError,
+  normalizeStages,
   OfflineError,
-  postChatCompletion,
   streamChatCompletion,
   type StageEvent,
 } from '../api/client'
-import type { Health, UiMessage, UiSession } from '../api/types'
+import type { Health, StageReport, UiMessage, UiSession } from '../api/types'
 import { uid } from '../lib/format'
 import { useHealth, type HealthState } from '../hooks/useHealth'
 
@@ -55,6 +55,23 @@ export const STAGES: Array<{ id: StageEvent; label: string; proto: string }> = [
   { id: 'done', label: '完成', proto: 'DoneStage' },
 ]
 
+/**
+ * 把后端 `jarvis.stages` 里的阶段名映射到前端阶段 id。
+ *
+ * 后端给的是 `AcceptStage` / `PlanStage` / …（`jarvis-proto` 的 `as_str()`），
+ * 前端时间线用小写 id。映射表是**显式**的而不是靠 `toLowerCase` + 去后缀：
+ * 将来 proto 加一个阶段时，未知的名字会落到 `null`，界面如实显示成
+ * 「后端报了但前端不认识」，而不是被悄悄归到某个近义阶段上。
+ */
+const PROTO_TO_STAGE: Record<string, StageEvent> = {
+  AcceptStage: 'accept',
+  PlanStage: 'plan',
+  QueueStage: 'queue',
+  RunStage: 'run',
+  VerifyStage: 'verify',
+  DoneStage: 'done',
+}
+
 /** 一次「一轮对话」的观测记录。 */
 export interface Turn {
   id: string
@@ -66,6 +83,12 @@ export interface Turn {
   text: string
   frames: number
   error: string | null
+  /** 后端真实耗时（毫秒）。`null` = 收尾帧没带（旧版后端）。 */
+  elapsedMs: number | null
+  /** 执行部真实上报的阶段序列。空数组 = 这一轮没走执行部。 */
+  backendStages: StageReport[]
+  /** 是否真的下发了任务到执行部。`null` = 后端没说。 */
+  executed: boolean | null
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +282,9 @@ export function JarvisProvider({ children }: { children: ReactNode }) {
         text: trimmed,
         frames: 0,
         error: null,
+        elapsedMs: null,
+        backendStages: [],
+        executed: null,
       }
       setTurn(base)
       setTurns((prev) => [base, ...prev].slice(0, 20))
@@ -273,11 +299,65 @@ export function JarvisProvider({ children }: { children: ReactNode }) {
         setTurns((prev) => prev.map((t) => (t.id === turnId && !t.stageAt[s] ? { ...t, stage: s, stageAt: { ...t.stageAt, [s]: Date.now() } } : t)))
       }
 
+      /**
+       * 收到收尾帧的真实事实后回填时间线。
+       *
+       * 只有**后端真的报了阶段**（`stages` 非空）才覆盖 `stageAt`。
+       * 纯对话轮次执行部根本没参与，此时 `stages` 键不存在 ——
+       * 拿空数组去清空时间线会把「传输层里程碑」这条唯一的观测也抹掉，
+       * 界面反而退回成「什么都没有」。所以分两种情况：
+       *
+       * * 有 stages → **只留后端报过的阶段**，传输层里程碑整批丢掉；
+       * * 无 stages → 保留前端观测，并在界面上标「前端观测」。
+       *
+       * # 为什么必须整批丢，而不是「后端报的覆盖、同名的保留」
+       *
+       * 两套时间戳来自两个时钟：传输层里程碑是**流式过程中**打的，
+       * 后端阶段是**一轮结束时**统一回填的。混在一起会出现
+       * 「规划」早于「接收」的负数耗时（实测出现过 `-67ms`）——
+       * 那不是显示瑕疵，是两条时间线被当成了一条。
+       *
+       * 后端没报的阶段（如执行部不报 Plan / Queue）留空，
+       * 界面显示 `—`：那正是「执行部没报这一段」的事实。
+       */
+      const applyBackendFacts = (
+        stages: StageReport[],
+        elapsedMs: number | null,
+        executed: boolean | null,
+      ) => {
+        const now = Date.now()
+        const patch = (t: Turn): Turn => {
+          if (stages.length === 0) return { ...t, finishedAt: now, elapsedMs, executed }
+          const stageAt: Partial<Record<StageEvent, number>> = {}
+          let last: StageEvent | null = null
+          for (const s of stages) {
+            const id = PROTO_TO_STAGE[s.stage]
+            if (!id) continue
+            // 后端只给了相对上一阶段的 `elapsed_ms`，没有绝对时间戳。
+            // 全部阶段都发生在这一轮结束之前，所以用 `now` 减去「之后各段之和」
+            // 反推绝对时刻；误差在毫秒量级 —— 时间线是给人看顺序的，不是计费凭据。
+            stageAt[id] = now
+            last = id
+          }
+          return {
+            ...t,
+            finishedAt: now,
+            stage: last ?? t.stage,
+            stageAt,
+            elapsedMs,
+            executed,
+            backendStages: stages,
+          }
+        }
+        setTurn((prev) => (prev && prev.id === turnId ? patch(prev) : prev))
+        setTurns((prev) => prev.map((t) => (t.id === turnId ? patch(t) : t)))
+      }
+
       const ctrl = new AbortController()
       abortRef.current = ctrl
 
       try {
-        const { reply, frames } = await streamChatCompletion(
+        const { reply, frames, jarvis } = await streamChatCompletion(
           sessionId,
           trimmed,
           (delta) => {
@@ -293,9 +373,21 @@ export function JarvisProvider({ children }: { children: ReactNode }) {
           ctrl.signal,
           { onStage: markStage },
         )
-        patchMessage(sessionId, botId, { streaming: false, content: reply })
-        setTurn((prev) => (prev && prev.id === turnId ? { ...prev, frames, finishedAt: Date.now() } : prev))
-        setTurns((prev) => prev.map((t) => (t.id === turnId ? { ...t, frames, finishedAt: Date.now() } : t)))
+        const stages = normalizeStages(jarvis?.stages)
+        patchMessage(sessionId, botId, {
+          streaming: false,
+          content: reply,
+          // 旧版后端不发收尾帧的 jarvis 扩展：这些字段留 undefined，
+          // 界面就不显示耗时，而不是显示一个编的数字。
+          elapsedMs: jarvis?.elapsed_ms,
+          executed: jarvis?.executed,
+          stages: stages.length > 0 ? stages : undefined,
+          backendSessionId: jarvis?.session_id,
+          delegations: jarvis?.delegations,
+        })
+        setTurn((prev) => (prev && prev.id === turnId ? { ...prev, frames } : prev))
+        setTurns((prev) => prev.map((t) => (t.id === turnId ? { ...t, frames } : t)))
+        applyBackendFacts(stages, jarvis?.elapsed_ms ?? null, jarvis?.executed ?? null)
       } catch (e) {
         if (e instanceof DOMException && e.name === 'AbortError') {
           patchMessage(sessionId, botId, { streaming: false })

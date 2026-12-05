@@ -89,6 +89,22 @@ function rowsOf(h: Health): Row[] {
     })
   }
 
+  if (h.exec_shells !== undefined && h.exec_shells.length > 0) {
+    rows.push({
+      key: 'exec_shells',
+      value: h.exec_shells.join(' · '),
+      origin: '生效值',
+      configNote: '执行部握手 Ready.capabilities.shells 自报',
+    })
+  } else {
+    rows.push({
+      key: 'exec_shells',
+      value: '未上报',
+      origin: '生效值',
+      configNote: '执行部没连上（握手未完成）',
+    })
+  }
+
   if (h.team !== undefined) {
     rows.push({ key: 'team', value: h.team, origin: '生效值', configNote: 'jarvis.toml → [team]' })
   } else {

@@ -10,7 +10,7 @@ import { QuickTest } from './QuickTest'
 import { SessionInspector } from './SessionInspector'
 
 export function ConsolePage() {
-  const { health, online, messages, activeSessionId, send, removeSession } = useJarvis()
+  const { health, online, messages, activeSessionId, streaming, send, removeSession } = useJarvis()
   const { entries, clear } = useApiLog()
 
   return (
@@ -30,7 +30,9 @@ export function ConsolePage() {
               if (id === activeSessionId) void removeSession(id)
             }}
           />
-          <QuickTest disabled={!online} streaming={false} onSend={(t) => void send(t)} />
+          {/* `streaming` 必须传真实值：写死 false 会让按钮在一轮进行中仍可点，
+              而 `send` 内部会静默丢弃第二次发送 —— 用户以为发出去了。 */}
+          <QuickTest disabled={!online} streaming={streaming} onSend={(t) => void send(t)} />
         </div>
 
         <div className="xl:col-span-5">

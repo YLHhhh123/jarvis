@@ -30,7 +30,7 @@ export function NodeDetail({
   const stats = statsFor(node, health)
 
   return (
-    <aside className="flex h-full w-full flex-col border-l border-line bg-panel lg:w-[380px]">
+    <aside className="flex h-full w-full flex-col border-t border-line bg-panel lg:w-[380px] lg:border-l lg:border-t-0">
       <header className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
         <div>
           <h2 className="text-[13px] font-medium text-ink">{layer.title}</h2>

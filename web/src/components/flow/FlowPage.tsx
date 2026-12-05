@@ -15,7 +15,8 @@ export function FlowPage() {
 
   return (
     <div className="flex h-full w-full flex-col lg:flex-row">
-      <div className="flex min-w-0 flex-1 flex-col">
+      {/* 画布区：窄屏时必须留出最小高度，否则节点缩放后仍会被挤没。 */}
+      <div className="flex min-h-[320px] min-w-0 flex-1 flex-col">
         <div className="min-h-0 flex-1">
           <FlowCanvas
             health={health.health}

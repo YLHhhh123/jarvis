@@ -69,6 +69,11 @@ pub struct HealthInfo {
     pub recall_backend: Option<String>,
     /// 执行部报告的并发上限。
     pub exec_max_concurrent: Option<u32>,
+    /// 执行部自报的可用 shell 列表（握手 `Ready.capabilities.shells`）。
+    ///
+    /// `None` = 执行部没连上（例如测试里的假执行部），键不出现。
+    /// 前端据此显示真实 shell，而不是写死 `cmd · powershell`。
+    pub exec_shells: Option<Vec<String>>,
     /// 团队装配摘要。`None` = 团队未启用。
     pub team: Option<String>,
 }
@@ -167,8 +172,31 @@ impl BrainHandle {
             recall_limit: d.applied.recall_limit,
             recall_backend: d.applied.recall_backend.clone(),
             exec_max_concurrent: d.applied.exec_max_concurrent,
+            // 从**真的连着的那个执行部**读，不从配置抄：
+            // `ExecSource::Endpoint` 形态下本进程根本不生成 exec 参数，
+            // 抄配置等于报一个不存在的值。
+            exec_shells: d
+                .exec
+                .as_ref()
+                .map(|e| e.capabilities().shells.clone())
+                .filter(|s| !s.is_empty()),
             team: d.team_summary.clone(),
         }
+    }
+
+    /// 只读地查一个会话的历史（**不创建**）。
+    ///
+    /// `None` = 后端没有这个会话的记录。调用方据此区分
+    /// 「查到了但是空的」与「根本不存在」—— 这两件事对界面完全不同：
+    /// 前者说明「聊过又清空了」，后者说明「id 写错了」。
+    ///
+    /// `pub(crate)`：返回类型 [`crate::server_mode::SessionSnapshot`] 是
+    /// 线路契约的一部分，不该从 crate 外被直接构造或改字段。
+    pub(crate) async fn peek_session(
+        &self,
+        session_id: &str,
+    ) -> Option<(crate::server_mode::SessionSnapshot, i64)> {
+        self.sessions.peek(session_id).await
     }
 
     /// 清空一个会话，返回它原有的轮数。

@@ -41,8 +41,8 @@ export function LogPanel({ entries, onClear }: { entries: ApiLogEntry[]; onClear
       {entries.length === 0 ? (
         <div className="px-4 py-8 text-center text-[12px] text-dim">还没有请求记录</div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <table className="w-full text-left">
+        <div className="min-h-0 flex-1 overflow-auto">
+          <table className="w-full min-w-[520px] text-left">
             <thead className="sticky top-0 bg-panel">
               <tr className="border-b border-line text-[10px] text-dim">
                 <th className="px-4 py-2 font-normal">时间</th>
@@ -62,7 +62,7 @@ export function LogPanel({ entries, onClear }: { entries: ApiLogEntry[]; onClear
                   <td className="whitespace-nowrap px-4 py-1.5 font-mono text-[11px] text-ink/80">
                     {e.method}
                   </td>
-                  <td className="max-w-[22rem] truncate px-4 py-1.5 font-mono text-[11px] text-ink" title={e.path}>
+                  <td className="max-w-[16rem] truncate px-4 py-1.5 font-mono text-[11px] text-ink" title={e.path}>
                     {e.path}
                   </td>
                   <td className={`whitespace-nowrap px-4 py-1.5 font-mono text-[11px] ${statusClass(e.status)}`}>
@@ -71,7 +71,7 @@ export function LogPanel({ entries, onClear }: { entries: ApiLogEntry[]; onClear
                   <td className="whitespace-nowrap px-4 py-1.5 font-mono text-[11px] text-dim">
                     {duration(e.elapsedMs)}
                   </td>
-                  <td className="max-w-[18rem] truncate px-4 py-1.5 text-[11px] text-dim" title={e.note}>
+                  <td className="max-w-[14rem] truncate px-4 py-1.5 text-[11px] text-dim" title={e.note}>
                     {e.note ?? ''}
                   </td>
                 </tr>

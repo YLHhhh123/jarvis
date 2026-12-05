@@ -162,13 +162,15 @@ export function brainPlugins(health: Health | null): PluginRow[] {
 
 /** 执行部的后端行。并发上限来自 health；后端注册情况后端不回报。 */
 export function execPlugins(health: Health | null): PluginRow[] {
+  const shells = health?.exec_shells
   return EXEC_BACKENDS.map((b) => ({
     id: b.id,
     role: b.role,
     state: b.id === 'local' ? ('active' as const) : ('unknown' as const),
     basis:
       b.id === 'local'
-        ? `health 回报 exec_max_concurrent=${health?.exec_max_concurrent ?? '未上报'}，说明执行部进程已连接`
+        ? `health 回报 exec_max_concurrent=${health?.exec_max_concurrent ?? '未上报'}，` +
+          `shells=${shells && shells.length > 0 ? shells.join(' / ') : '未上报'}（执行部握手自报）`
         : 'MCP 后端按任务前缀路由，注册情况后端不回报',
   }))
 }
@@ -187,10 +189,11 @@ export interface StatRow {
   source: 'health' | 'missing'
 }
 
+/** 后端没起时，节点上该显示什么。 */
+const OFFLINE_ROWS: StatRow[] = [{ key: '状态', value: '未知 · 后端未连接', source: 'missing' }]
+
 export function statsFor(id: NodeId, health: Health | null): StatRow[] {
-  if (!health) {
-    return [{ key: '状态', value: '未连接', source: 'missing' }]
-  }
+  if (!health) return OFFLINE_ROWS
   if (id === 'adapter') {
     return [
       { key: '平台', value: '未接（0 / 5 启用）', source: 'missing' },
@@ -220,7 +223,14 @@ export function statsFor(id: NodeId, health: Health | null): StatRow[] {
       value: health.exec_max_concurrent === undefined ? '未上报' : String(health.exec_max_concurrent),
       source: health.exec_max_concurrent === undefined ? 'missing' : 'health',
     },
-    { key: 'shells', value: 'cmd · powershell', source: 'missing' },
+    {
+      // 真实值来自握手 `Ready.capabilities.shells`；缺键 = 执行部没连上。
+      // 绝不回落到写死的 `cmd · powershell` —— 那是把「Windows 上的默认值」
+      // 当成事实报给所有部署。
+      key: 'shells',
+      value: health.exec_shells && health.exec_shells.length > 0 ? health.exec_shells.join(' · ') : '未上报',
+      source: health.exec_shells && health.exec_shells.length > 0 ? 'health' : 'missing',
+    },
     { key: '阶段', value: '6 段 · Accept→Done', source: 'health' },
   ]
 }

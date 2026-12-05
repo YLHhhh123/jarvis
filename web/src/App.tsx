@@ -103,6 +103,8 @@ function Shell() {
           <OfflineGate
             message={health.offline ?? `后端未连接（${BACKEND_URL}）`}
             loading={health.loading}
+            failures={health.failures}
+            nextRetryMs={health.nextRetryMs}
             onRetry={() => {
               setDismissedOffline(false)
               health.refresh()
@@ -119,9 +121,12 @@ function Shell() {
 
       {/* 后端离线但用户已经看过降级页、点了重试还没成功时，给一条不挡路的横幅。 */}
       {!online && dismissedOffline ? (
-        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line bg-panel px-5 py-2 text-[11px]">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-line bg-panel px-5 py-2 text-[11px]">
           <span className="text-dim">
             {health.offline ?? `后端未连接（${BACKEND_URL}）`}
+            {health.nextRetryMs !== null
+              ? ` · 第 ${Math.max(1, health.failures)} 次失败，${Math.max(0, Math.ceil(health.nextRetryMs / 1000))} 秒后自动重连`
+              : null}
           </span>
           <div className="flex items-center gap-3">
             <button
@@ -129,7 +134,7 @@ function Shell() {
               onClick={() => health.refresh()}
               className="text-accent transition-opacity hover:opacity-80"
             >
-              重试
+              立即重试
             </button>
             <button
               type="button"
