@@ -95,12 +95,65 @@ pub struct HealthInfo {
 pub struct BrainHandle {
     deps: Arc<Deps>,
     sessions: Arc<Sessions>,
+    /// 可热重载的配置快照。
+    ///
+    /// # 为什么放在 handle 而不是 `Deps`
+    ///
+    /// `Deps` 的文档写死了它「不含任何可变状态」—— 那是它被所有请求
+    /// 安全共享的前提。`ReloadableState` 恰恰是**会变**的，塞进去等于
+    /// 打破那条约定。放在 handle 里，语义是「这个进程的配置入口」，
+    /// 与「启动期定死的依赖」界限清楚。
+    ///
+    /// 两个 `Arc` 指向同一份 `ArcSwap`，所以 HTTP 与 REPL 看到的是
+    /// 同一个配置游标 —— 在页面上改完，下一次 REPL 输入就用新值。
+    state: Arc<crate::config_api::ReloadableState>,
+    /// 配置文件路径。`None` = 本进程从默认配置启动，没有可写回的目标。
+    config_path: Option<std::path::PathBuf>,
 }
 
 impl BrainHandle {
     /// 用既有依赖与会话表构造。两个 `Arc` 都由调用方持有，可共享。
+    ///
+    /// 配置取 `AppConfig::default()`：这个构造函数是给「已经有了 deps、
+    /// 只差包一层」的调用方用的（主要是一些测试）。需要真实配置的路径
+    /// 请走 [`Self::from_assembled`] 或 [`Self::with_config`]。
     pub fn new(deps: Arc<Deps>, sessions: Arc<Sessions>) -> Self {
-        Self { deps, sessions }
+        Self {
+            deps,
+            sessions,
+            state: Arc::new(crate::config_api::ReloadableState::new(
+                AppConfig::default(),
+            )),
+            config_path: None,
+        }
+    }
+
+    /// 挂上真实的配置快照与路径。
+    ///
+    /// `serve` 装配完成后调：它同时把 `[team] max_delegations` 的运行时
+    /// 钩子挂进 `ReloadableState`，于是 `PATCH` 那条路能真的热改预算。
+    pub fn with_config(
+        mut self,
+        cfg: &AppConfig,
+        config_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        let state = crate::config_api::ReloadableState::new(cfg.clone());
+        // 团队启用时才挂预算钩子：没启用就没有可改的对象，
+        // 那时 `max_delegations` 会如实报 `needs_restart`。
+        //
+        // 路径是 `Supervisor::factory()::budget()` 而不是 `Supervisor::budget()`：
+        // `Supervisor` 自己那个字段是私有的，而 `Supervisor::new` 里
+        // `budget: factory.budget().clone()` —— 两者指向**同一个** `Arc`，
+        // 所以改工厂那份就是改 handler 记账的那份（见 `DelegationBudget`
+        // 的文档：记到 A、读 B 是「委派发生了但响应里没有」的根因）。
+        if let Some(sup) = self.deps.team.as_ref() {
+            state.attach_live(crate::config_api::LiveTargets {
+                delegation_budget: Some(sup.factory().budget().clone()),
+            });
+        }
+        self.state = Arc::new(state);
+        self.config_path = config_path;
+        self
     }
 
     /// 从装配结果直接构造（入口的常规路径）。
@@ -108,6 +161,8 @@ impl BrainHandle {
         Self {
             deps: Arc::new(Deps::from_assembled(assembled, cfg)),
             sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
+            state: Arc::new(crate::config_api::ReloadableState::new(cfg.clone())),
+            config_path: None,
         }
     }
 
@@ -119,6 +174,16 @@ impl BrainHandle {
     /// 会话表（HTTP 路由层的 `AppState` 需要它）。
     pub(crate) fn sessions(&self) -> &Arc<Sessions> {
         &self.sessions
+    }
+
+    /// 配置快照（入口层的 `AppState` 需要它）。
+    pub(crate) fn state(&self) -> &Arc<crate::config_api::ReloadableState> {
+        &self.state
+    }
+
+    /// 配置文件路径。`None` = 没有可写回的目标。
+    pub(crate) fn config_path(&self) -> Option<&std::path::PathBuf> {
+        self.config_path.as_ref()
     }
 
     /// 会话表规模（运维与测试用）。
@@ -262,6 +327,15 @@ pub struct IngressEnv {
     pub cwd: PathBuf,
     /// 数据目录（启动时确保存在）。
     pub data_dir: PathBuf,
+    /// 配置文件路径。`None` = 本进程用的是内置默认配置。
+    ///
+    /// # 为什么入口需要它
+    ///
+    /// `PATCH /v1/config` 要写回文件，而「写回哪个文件」只有启动时
+    /// 解析过 `--config` / `JARVIS_CONFIG` / 平台默认位置的人知道。
+    /// 让入口自己再解析一遍 `resolve_config_path` 会多一种「两次结果不同」
+    /// 的可能（比如中途有人改了环境变量）。
+    pub config_path: Option<PathBuf>,
 }
 
 /// 入口工厂：名字 -> 实现。
@@ -353,7 +427,9 @@ pub async fn run_all_with(
     std::fs::create_dir_all(&env.data_dir)
         .with_context(|| format!("创建数据目录失败: {}", env.data_dir.display()))?;
 
-    let brain = Arc::new(BrainHandle::from_assembled(assembled, cfg));
+    let brain = Arc::new(
+        BrainHandle::from_assembled(assembled, cfg).with_config(cfg, env.config_path.clone()),
+    );
 
     // 后台会话清理：只做「没人访问也会到期」的那一半职责。
     // 容量上限那一半由 `get_or_create` 即时处理，不能等定时器。
@@ -459,6 +535,7 @@ mod tests {
             bind: "127.0.0.1:0".to_string(),
             cwd: PathBuf::from("."),
             data_dir: PathBuf::from("."),
+            config_path: None,
         }
     }
 
@@ -705,6 +782,7 @@ mod tests {
                 bind: format!("127.0.0.1:{port}"),
                 cwd: PathBuf::from("."),
                 data_dir: std::env::temp_dir(),
+                config_path: None,
             },
         );
 
@@ -744,6 +822,7 @@ mod tests {
             bind: String::new(),
             cwd: PathBuf::from("."),
             data_dir: std::env::temp_dir(),
+            config_path: None,
         };
         let ing = crate::ingress::repl::factory(&AppConfig::default(), &env).expect("工厂应成功");
         assert_eq!(ing.id(), "repl");

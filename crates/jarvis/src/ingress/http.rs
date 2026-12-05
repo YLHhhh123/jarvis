@@ -82,9 +82,15 @@ impl MessageIngress for HttpIngress {
             .with_context(|| format!("创建数据目录失败: {}", self.data_dir.display()))?;
 
         // 会话表由 handle 持有：与 REPL 共享同一份（见模块文档）。
+        //
+        // `state` / `config_path` 来自 `BrainHandle`：整条进程只有一份
+        // `ReloadableState`，HTTP 与 REPL 两个入口看到的是同一份配置快照。
+        // 每个入口各造一份的后果是「在页面上改了配置，另一个入口还是旧值」。
         let state = AppState {
             deps: brain.deps().clone(),
             sessions: brain.sessions().clone(),
+            state: brain.state().clone(),
+            config_path: brain.config_path().cloned(),
         };
         let app = router(state);
 
@@ -185,6 +191,7 @@ pub async fn serve_with(
     data_dir: std::path::PathBuf,
     bind: &str,
     cwd: std::path::PathBuf,
+    config_path: Option<std::path::PathBuf>,
 ) -> Result<()> {
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
@@ -192,7 +199,12 @@ pub async fn serve_with(
     let assembled = crate::assemble::assemble(cfg, &cwd, &crate::assemble::session_tag("http")).await?;
     let deps = Arc::new(Deps::from_assembled(assembled, cfg));
     let sessions = Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS));
-    let brain = Arc::new(BrainHandle::new(deps, sessions.clone()));
+    // 配置路径由调用方给：`--config` 与 `JARVIS_CONFIG` 的解析只该发生一次，
+    // 在这条路径上重新解析会与 `main` 的结论分叉（那时 `--config` 已经
+    // 变成 `Some`，`resolve_config_path(None)` 看不到它）。
+    let brain = Arc::new(
+        BrainHandle::new(deps, sessions.clone()).with_config(cfg, config_path.clone()),
+    );
 
     let janitor = sessions;
     let reaper = tokio::spawn(async move {
@@ -208,6 +220,7 @@ pub async fn serve_with(
         bind: cfg.server.bind_or(bind).to_string(),
         cwd: cwd.clone(),
         data_dir: data_dir.clone(),
+        config_path: config_path.clone(),
     };
     let ing = HttpIngress::new(cfg, &env);
     let r = ing.serve(brain.clone()).await;
@@ -230,6 +243,7 @@ mod tests {
                 bind: "127.0.0.1:0".to_string(),
                 cwd: std::path::PathBuf::from("."),
                 data_dir: std::path::PathBuf::from("."),
+                config_path: None,
             },
         );
         assert_eq!(ing.id(), "http");
@@ -242,6 +256,7 @@ mod tests {
             bind: "127.0.0.1:9999".to_string(),
             cwd: std::path::PathBuf::from("."),
             data_dir: std::path::PathBuf::from("."),
+            config_path: None,
         };
         let ing = factory(&AppConfig::default(), &env).expect("工厂应成功");
         assert_eq!(ing.id(), "http");
@@ -258,6 +273,7 @@ mod tests {
             bind: "127.0.0.1:8787".to_string(),
             cwd: std::path::PathBuf::from("."),
             data_dir: std::path::PathBuf::from("."),
+            config_path: None,
         };
         let ing = HttpIngress::new(&cfg, &env);
         assert_eq!(ing.bind, "0.0.0.0:1234");
@@ -273,10 +289,10 @@ mod tests {
 
         let llm = crate::server_mode::tests::MockLlm::start().await;
         let deps = crate::server_mode::tests::test_deps(&llm);
-        let app = router(AppState {
+        let app = router(AppState::for_test(
             deps,
-            sessions: Arc::new(Sessions::new(8, IDLE_TTL_MS)),
-        });
+            Arc::new(Sessions::new(8, IDLE_TTL_MS)),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()

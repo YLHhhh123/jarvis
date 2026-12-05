@@ -225,6 +225,7 @@ mod tests {
             bind: String::new(),
             cwd: std::path::PathBuf::from("."),
             data_dir: std::path::PathBuf::from("."),
+            config_path: None,
         };
         let ing = factory(&crate::config_file::AppConfig::default(), &env).expect("工厂应成功");
         assert_eq!(ing.id(), "repl");
@@ -246,6 +247,7 @@ mod tests {
             bind: String::new(),
             cwd: std::path::PathBuf::from("."),
             data_dir: std::env::temp_dir(),
+            config_path: None,
         };
         let ing = factory(&crate::config_file::AppConfig::default(), &env).expect("工厂应成功");
 

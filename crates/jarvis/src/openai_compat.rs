@@ -473,12 +473,30 @@ fn authenticate(st: &CompatState, headers: &HeaderMap) -> Result<String, Respons
         // 启动时 `serve()` 会打一条 WARNING。
         return Ok("anon".to_string());
     }
+    authorize_keys(&st.api_keys, headers)
+}
+
+/// 用一份 key 表校验请求头。
+///
+/// # 为什么从 [`authenticate`] 里抽出来
+///
+/// `/v1/config` 那四个端点也要验同一套 key，但它们的 key 表来自
+/// **可热重载的配置**（`ReloadableState`），而不是启动期冻结的
+/// `CompatState`。把校验逻辑复制一份到 `server_mode` 的后果是
+/// 「两边支持的请求头写法慢慢分叉」—— 某天有人给这边加了 `X-API-Key`
+/// 的支持，配置端点那边还是只认 `Authorization`。
+///
+/// 抽成一个吃 `&[String]` 的函数，两边共用同一份实现。
+pub(crate) fn authorize_keys(api_keys: &[String], headers: &HeaderMap) -> Result<String, Response> {
+    if api_keys.is_empty() {
+        return Ok("anon".to_string());
+    }
     let Some(key) = extract_client_key(headers) else {
         return Err(unauthorized(
             "缺少 API key：请用 Authorization: Bearer <key> 或 X-API-Key: <key>",
         ));
     };
-    if st.api_keys.iter().any(|k| constant_time_eq(k, &key)) {
+    if api_keys.iter().any(|k| constant_time_eq(k, &key)) {
         Ok(key_id(&key))
     } else {
         Err(unauthorized("Invalid API key"))
@@ -1779,10 +1797,13 @@ mod tests {
     }
 
     fn app_with_deps(deps: Arc<crate::server_mode::Deps>) -> Router {
-        crate::server_mode::router(crate::server_mode::AppState {
+        crate::server_mode::router(crate::server_mode::AppState::for_test(
             deps,
-            sessions: Arc::new(Sessions::new(crate::server_mode::MAX_SESSIONS, crate::server_mode::IDLE_TTL_MS)),
-        })
+            Arc::new(Sessions::new(
+                crate::server_mode::MAX_SESSIONS,
+                crate::server_mode::IDLE_TTL_MS,
+            )),
+        ))
     }
 
     async fn body_bytes(resp: Response) -> Vec<u8> {

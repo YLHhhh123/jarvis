@@ -26,6 +26,7 @@
 mod assemble;
 mod brain_plugins;
 mod brain_stdin;
+mod config_api;
 mod config_file;
 mod ingress;
 mod openai_compat;
@@ -298,7 +299,7 @@ async fn main() -> Result<()> {
         Mode::Doctor => run_doctor(&cfg, config_path.as_deref(), data_dir).await,
         Mode::Chat { cwd } => run_chat(&cfg, cwd).await,
         Mode::Persona { action } => run_persona(&cfg, action),
-        Mode::Serve { bind, cwd } => run_serve(&cfg, data_dir, bind, cwd).await,
+        Mode::Serve { bind, cwd } => run_serve(&cfg, data_dir, bind, cwd, config_path).await,
         Mode::Index { action } => run_index(&cfg, data_dir, action).await,
         Mode::Team { action } => match action {
             TeamAction::List => run_team_list(&cfg),
@@ -332,6 +333,7 @@ async fn run_serve(
     data_dir: PathBuf,
     bind: String,
     cwd: PathBuf,
+    config_path: Option<PathBuf>,
 ) -> Result<()> {
     let names = cfg.server.ingress_names();
     let bind = cfg.server.bind_or(&bind).to_string();
@@ -339,6 +341,7 @@ async fn run_serve(
         bind,
         cwd,
         data_dir,
+        config_path: config_path.clone(),
     };
 
     // 先把入口全部构造出来（纯校验，不联网）：未知名字在这里就炸。
@@ -351,7 +354,8 @@ async fn run_serve(
     // 任何在它上面多套的一层（JoinSet、select、额外的 spawn）都只会让
     // 「Ctrl-C 之后进程多久退出」这类问题多一个变量。
     if is_default_http {
-        return server_mode::serve(cfg, env.data_dir, &env.bind, env.cwd).await;
+        return server_mode::serve(cfg, env.data_dir, &env.bind, env.cwd, env.config_path.clone())
+            .await;
     }
 
     // 多入口：装配一次，起 N 个。

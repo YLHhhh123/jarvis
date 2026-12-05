@@ -22,7 +22,7 @@
 + `openai_compat::tests::stream_final_frame_carries_jarvis_ext` /
 `stream_meta_reports_task_and_stages_when_executed` /
 `non_stream_response_carries_stage_fields`）。
-**全量 `cargo test --workspace`：1241 passed / 0 failed。**
+**全量 `cargo test --workspace`：1266 passed / 0 failed。**（1241 既有 + 25 配置 API 新增）
 
 ### 前端（`web/src`）
 
@@ -43,7 +43,7 @@
 ```bash
 # 后端（WSL，不要在服务器上跑）
 wsl -d Ubuntu -- bash -lc 'cd /mnt/a/DSH/nexus && cargo test --workspace'
-# 1241 passed / 0 failed
+# 1266 passed / 0 failed
 
 # 前端
 cd A:\DSH\nexus\web && npm run build     # 零 TS 错误，214 KB / gzip 67 KB
@@ -286,6 +286,148 @@ data: [DONE]
 3. **上游 token 计数**（缺口 5）：`usage` 真实化。
 4. **拖拽位置持久化**：节点位置现在每次刷新回到默认布局，可以存 localStorage。
 
+### 配置设置页：后端已交付（2026-12-05）
+
+**状态：四个端点已实现并跑通**，交付文件 `crates/jarvis/src/config_api.rs`。
+下面写的是**实测**的请求/响应形状（curl 实录），不是设计设想。
+
+#### 四个端点
+
+```
+GET   /v1/config            读当前配置（敏感值脱敏）
+GET   /v1/config/schema     可改字段元数据（30 个字段）
+PATCH /v1/config            局部更新 → 校验 → 备份 → 原子写 → 热应用
+POST  /v1/config/reload     从文件重载（不写文件）
+```
+
+**鉴权**：`[server.api_keys] keys` 非空时，四个端点全部要求
+`Authorization: Bearer <key>` 或 `X-API-Key: <key>`，缺失/错误 → `401`。
+空表 → 放行（与 OpenAI 兼容层同一判据，共用 `openai_compat::authorize_keys`）。
+
+#### GET /v1/config 实测响应（节选）
+
+```json
+{
+  "llm": {
+    "base_url": "http://127.0.0.1:3000/v1",
+    "model": "demo-model",
+    "temperature": 0.699999988079071,
+    "api_key": { "api_key_set": true, "api_key_preview": "...3456" }
+  },
+  "server": {
+    "api_keys": { "keys_set": true, "count": 1 },
+    "bind": "127.0.0.1:18900",
+    "ingress": ["http"]
+  },
+  "config_path": "/tmp/cfgdemo/jarvis.toml"
+}
+```
+
+**敏感值形状**：`api_key` 是**对象**，不是字符串 ——
+`{ "<name>_set": bool, "<name>_preview": "...尾4位" }`。
+key 短于 12 字符时 `_preview` 恒为 `null`（露尾 4 位等于露全部）。
+`server.api_keys.keys` 整表替换成 `{keys_set, count}`，不逐条打码。
+
+> **已设置**的口径包含环境变量：文件里 `api_key = ""` 但 `JARVIS_LLM_KEY`
+> 有值时，`api_key_set` 仍是 `true`。前端不要据此提示「未配置」。
+
+#### GET /v1/config/schema 实测响应
+
+```json
+{ "current": "demo-model", "label": "模型名", "path": "llm.model",
+  "reload": "restart", "secret": false, "type": "string" }
+{ "current": "...3456", "label": "对话 API Key", "path": "llm.api_key",
+  "reload": "restart", "secret": true, "type": "string" }
+{ "current": 3, "label": "单轮委派上限", "path": "team.max_delegations",
+  "reload": "hot", "secret": false, "type": "integer" }
+```
+
+字段是 `path / type / label / secret / reload / current` —— **没有 `description`**
+（最初设计里有，实现时去掉了：中文标签已经够用，多一个自由文本字段
+没人维护就会变成谎话）。`type` 取值：`string` / `integer` / `number` / `bool` / `string_array`。
+
+#### PATCH /v1/config 实测
+
+```bash
+curl -X PATCH http://127.0.0.1:18899/v1/config \
+  -H "content-type: application/json" -d '{"team.max_delegations":9}'
+```
+
+```json
+{
+  "applied": ["team.max_delegations"],
+  "needs_restart": [],
+  "failed": [],
+  "backup_path": "/tmp/cfgdemo/jarvis.toml.bak-20261205-132801-573804359",
+  "config_path": "/tmp/cfgdemo/jarvis.toml"
+}
+```
+
+三个列表互不重叠，合起来 = 本次请求改到的字段。状态码：
+
+| 情况 | 状态码 |
+|---|---|
+| 成功 | 200（**不区分**是否全部热生效，看 `needs_restart`） |
+| 未知字段 / 类型不符 / 语义越界（如 `temperature: 9.0`） | 400 |
+| 请求体不是合法 JSON | 400 |
+| 本进程没有配置文件（从内置默认启动） | 400 |
+| 读写文件失败 | 500 |
+
+**400 时文件一定没变**（校验在写之前）。`patch` 为空对象也是 400。
+
+#### hot / restart 的真实清单
+
+只有 **1 个**字段是 `hot`：
+
+| 字段 | reload |
+|---|---|
+| `team.max_delegations` | **hot**（写进 `DelegationBudget` 的 `AtomicUsize`） |
+
+其余 29 个全是 `restart`，包括 `llm.model` / `llm.base_url` / `llm.api_key` /
+`logging.level` / `brain.fallback.*` / `exec.*` / `memory.*` / `server.bind`。
+
+> **这里与最初的设计表不同，是刻意的。** 初版把 `llm.*`、`logging.level`、
+> `brain.fallback.*` 标成 `hot`，实现时逐条核查运行时结构后发现全都做不到：
+> `LlmClient` 的 `base_url`/`api_key`/`model` 是构造后的不可变字段、
+> 被 `Arc` 装进 `Orchestrator.chat`，没有任何 setter；`OrchestratorConfig`
+> （`[brain.fallback]` 的去处）装配期按值拷进去，只有只读 `config()`；
+> tracing subscriber 用 `try_init` 装一次、没保留 reload handle。
+> 标 `hot` 而实际没生效，用户会花两小时排查「为什么模型没变」。
+> 所以表里写 `hot` 的字段，`apply_live` 一定动过运行时对象。
+
+#### 写回会丢注释
+
+`toml` crate 的 `Value` 不保留注释与空行，写回会把人工排版拍平。
+因此每次写回**强制备份**到 `jarvis.toml.bak-<YYYYMMDD-HHMMSS>-<纳秒>`（UTC，
+不含冒号 —— Windows 文件名不允许），路径放进响应 `backup_path`。
+
+**UI 必须显示这条**：`backup_path` 要能点开/复制，并明确告知「注释会丢」。
+
+#### 前端设计要求
+
+1. **设置页作为第四个 Tab**（对话 / 连线图 / 控制台 / **设置**）
+2. **按 `reload` 分组**：
+   - `hot` 的字段一组，「改完立即生效」
+   - `restart` 的字段另一组，「改完需重启服务」，视觉区分（琥珀金边框）
+   - 现实是 `hot` 只有一项，所以设置页主体是 restart 组 —— 不要为了对称
+     把 restart 的字段藏起来，那会让用户以为改完就生效了
+3. **敏感字段**：`api_key_set: true` 时显示「已设置（...3456）」，
+   用 `api_key_preview` 而不是自己拼 `••••`
+4. **保存前确认**：PATCH 会写文件，要有明确提示
+5. **显示 `backup_path`**：让用户知道改坏了能回退
+6. **`config_path` 为 `null` 时禁用整个表单**：那种部署写不回去，PATCH 会 400
+
+#### 视觉约定（不变）
+
+```
+背景 #0a0a0c   面板 #121216   边框 rgba(255,255,255,0.06)
+主文字 #e4e4e7  次文字 #71717a  强调色 #f59e0b
+```
+
+设置页不引入 UI 组件库，Tailwind 手写。表单用细边框 + 等宽字体做值。
+
+
+---
 
 ---
 
@@ -327,9 +469,9 @@ npm run build    # 必须零 TS 错误
 ## 七、怎么验证
 
 ```bash
-# 后端全量测试（**必须在 WSL 里跑**，不要碰服务器 10.31.3.142）
+# 后端全量测试（**必须在 WSL 里跑**，不要碰真实服务器（只用 WSL））
 wsl -d Ubuntu -- bash -lc 'cd /mnt/a/DSH/nexus && cargo test --workspace'
-# 期望：1241 passed / 0 failed
+# 期望：1266 passed / 0 failed
 
 # 端到端 API 验证（WSL，mock LLM 上游）
 wsl -d Ubuntu -- bash /mnt/a/DSH/nexus/scripts/e2e-web-api.sh

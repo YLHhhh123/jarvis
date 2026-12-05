@@ -44,6 +44,11 @@ async-trait = "0.1"
 # 那是 JSON 端点，改成 multipart 会让所有现有 OpenAI 客户端失效。
 # 版本与 Cargo.lock 里已有的那份一致（reqwest 传递依赖），不额外拉新树。
 base64 = "0.22"
+# 配置热重载：`GET /v1/config` 与每轮对话都要读一份配置快照。
+# 用 `ArcSwap` 而不是 `RwLock<Arc<AppConfig>>`：读路径完全无锁（一次指针读），
+# 写路径（PATCH）本来就少。`ArcSwap::swap` 还顺带返回旧值，
+# 这正是「失败时回滚」与「算出哪些字段变了」需要的。
+arc-swap = "1"
 
 [dev-dependencies]
 # 测试替身实现 `TaskExecutor` / `AudioProvider` 时需要它；

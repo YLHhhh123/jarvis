@@ -684,9 +684,40 @@ pub(crate) struct TurnResult {
 pub(crate) struct AppState {
     pub(crate) deps: Arc<Deps>,
     pub(crate) sessions: Arc<Sessions>,
+    /// 可热重载的配置。
+    ///
+    /// # 为什么 `deps` 里还有一份配置
+    ///
+    /// 迁移是渐进的（见 [`Deps::model`] 等字段）。`deps` 里那些是**启动期
+    /// 定死的生效值**（模型名、人格 id、CompatState 的 key 表），
+    /// 它们在本次改造范围内换不掉。`ReloadableState` 是**文件里现在写着什么**。
+    ///
+    /// 两者刻意同时存在：`/v1/health` 报的是「实际在用的」（`deps`），
+    /// `/v1/config` 报的是「文件里的」（`state`）。混成一份会让
+    /// 「改了配置但需要重启」这件事没法表达。
+    pub(crate) state: Arc<crate::config_api::ReloadableState>,
+    /// 配置文件路径。`None` = 这个进程没从文件读配置（全默认），
+    /// 此时 `PATCH` 会拒绝而不是凭空造一个文件。
+    pub(crate) config_path: Option<PathBuf>,
 }
 
 impl AppState {
+    /// 测试用构造：配置取 `AppConfig::default()`，无配置文件路径。
+    ///
+    /// 现有 40+ 个测试都只写 `deps` + `sessions`；加两个字段会逼它们
+    /// 全部改一遍，而它们对新功能毫无兴趣。这个构造函数让它们一行不用动。
+    #[cfg(test)]
+    pub(crate) fn for_test(deps: Arc<Deps>, sessions: Arc<Sessions>) -> Self {
+        Self {
+            deps,
+            sessions,
+            state: Arc::new(crate::config_api::ReloadableState::new(
+                AppConfig::default(),
+            )),
+            config_path: None,
+        }
+    }
+
     /// 把状态包成 [`crate::ingress::BrainHandle`]。
     ///
     /// 为什么要包一层而不是让 handler 直接用 `deps` / `sessions`：
@@ -722,6 +753,17 @@ pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/chat", post(handle_chat))
         .route("/v1/health", get(handle_health))
+        // 配置管理：读 / 元数据 / 局部更新 / 从盘重载。
+        //
+        // 四个端点共用一份鉴权口径（`authorize_config`）：`[server.api_keys]`
+        // 非空时验 key，空则放行 —— 与 OpenAI 兼容层同一个判据，
+        // 否则会出现「兼容层要 key、配置页不用」这种更危险的不一致。
+        .route(
+            "/v1/config",
+            get(handle_config_get).patch(handle_config_patch),
+        )
+        .route("/v1/config/schema", get(handle_config_schema))
+        .route("/v1/config/reload", post(handle_config_reload))
         // 同一条路径挂两个方法。axum 0.8 的 `route` 只收 `MethodRouter`，
         // 用 `get(..).delete(..)` 链起来才是「两个方法都挂上」；
         // 只写 `.delete(..)` 时 GET 会落到 405 Method Not Allowed ——
@@ -737,6 +779,171 @@ pub(crate) fn router(state: AppState) -> Router {
         .with_state(state)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
+}
+
+// ---------------------------------------------------------------------------
+// 配置管理端点
+// ---------------------------------------------------------------------------
+
+/// 配置端点的鉴权。
+///
+/// # 为什么 key 表从**可热重载的配置**里取
+///
+/// `[server.api_keys]` 本身是可改字段（见 `config_api::FIELDS`）。如果这里
+/// 读启动期冻结的 `deps.openai.api_keys`，就会出现「用户刚在页面上加了
+/// 一个新 key，但页面的鉴权还在用旧表」—— 而在 `PATCH` 之后需要重启才生效
+/// 的语义下，那个新 key 也不该立刻能用。读同一份快照保证两边一致。
+///
+/// `Ok(())` = 放行，`Err(Response)` = 直接回 401。
+fn authorize_config(st: &AppState, headers: &axum::http::HeaderMap) -> Result<(), axum::response::Response> {
+    let cfg = st.state.config();
+    let keys: Vec<String> = cfg
+        .server
+        .api_keys
+        .keys
+        .iter()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+    crate::openai_compat::authorize_keys(&keys, headers).map(|_| ())
+}
+
+/// `GET /v1/config`：读配置，敏感值脱敏。
+async fn handle_config_get(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Err(resp) = authorize_config(&st, &headers) {
+        return resp;
+    }
+    let cfg = st.state.config();
+    let mut body = crate::config_api::read_masked(&cfg);
+    // 把「配置文件在哪」一并回出去：前端要显示「你改的是哪个文件」。
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "config_path".to_string(),
+            match &st.config_path {
+                Some(p) => serde_json::Value::String(p.display().to_string()),
+                None => serde_json::Value::Null,
+            },
+        );
+    }
+    Json(body).into_response()
+}
+
+/// `GET /v1/config/schema`：可改字段元数据。
+async fn handle_config_schema(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Err(resp) = authorize_config(&st, &headers) {
+        return resp;
+    }
+    let cfg = st.state.config();
+    let mut body = crate::config_api::schema(&cfg);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "config_path".to_string(),
+            match &st.config_path {
+                Some(p) => serde_json::Value::String(p.display().to_string()),
+                None => serde_json::Value::Null,
+            },
+        );
+    }
+    Json(body).into_response()
+}
+
+/// config_api 的错误 → HTTP 响应。
+///
+/// `BadRequest`（未知字段 / 类型不符 / 语义非法）→ 400；
+/// `Io`（读写文件失败）→ 500。这个分界让前端能区分「我传错了」与
+/// 「服务端文件系统出问题了」。
+fn config_error_response(e: crate::config_api::PatchError) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (status, kind) = match e {
+        crate::config_api::PatchError::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        crate::config_api::PatchError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io_error"),
+    };
+    let body = serde_json::json!({
+        "error": {
+            "message": e.to_string(),
+            "type": kind,
+        }
+    });
+    (status, Json(body)).into_response()
+}
+
+/// `PATCH /v1/config`：局部更新 → 校验 → 备份 → 原子写 → 热应用。
+async fn handle_config_patch(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: std::result::Result<Json<serde_json::Value>, JsonRejection>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Err(resp) = authorize_config(&st, &headers) {
+        return resp;
+    }
+    // 请求体不是合法 JSON → 400（而不是 axum 默认的 422）。
+    let Json(patch) = match body {
+        Ok(v) => v,
+        Err(rej) => {
+            return config_error_response(crate::config_api::PatchError::BadRequest(format!(
+                "请求体不是合法 JSON: {rej}"
+            )))
+        }
+    };
+    // 没有配置文件路径就不能写回：凭空造一个 `./jarvis.toml` 会让用户
+    // 完全不知道改动落到哪去了。
+    let Some(path) = st.config_path.clone() else {
+        return config_error_response(crate::config_api::PatchError::BadRequest(
+            "本进程没有配置文件（用内置默认配置启动），无法写回。\
+             请用 --config 或 JARVIS_CONFIG 指定一个路径后重启。"
+                .to_string(),
+        ));
+    };
+
+    match crate::config_api::patch(&st.state, &path, &patch) {
+        Ok(report) => {
+            info!(
+                applied = ?report.applied,
+                needs_restart = ?report.needs_restart,
+                failed = report.failed.len(),
+                backup = ?report.backup_path,
+                "配置已更新"
+            );
+            Json(report).into_response()
+        }
+        Err(e) => config_error_response(e),
+    }
+}
+
+/// `POST /v1/config/reload`：从文件重载（不写文件）。
+async fn handle_config_reload(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Err(resp) = authorize_config(&st, &headers) {
+        return resp;
+    }
+    let Some(path) = st.config_path.clone() else {
+        return config_error_response(crate::config_api::PatchError::BadRequest(
+            "本进程没有配置文件（用内置默认配置启动），无从重载。".to_string(),
+        ));
+    };
+    match crate::config_api::reload_from_file(&st.state, &path) {
+        Ok(report) => {
+            info!(
+                applied = ?report.applied,
+                needs_restart = ?report.needs_restart,
+                "配置已从文件重载"
+            );
+            Json(report).into_response()
+        }
+        Err(e) => config_error_response(e),
+    }
 }
 
 async fn handle_health(State(st): State<AppState>) -> Json<HealthResponse> {
@@ -912,9 +1119,16 @@ async fn handle_chat(
 /// * `cfg`：配置（LLM / 记忆 / 人格 / 执行部超时都从这里来）；
 /// * `data_dir`：数据目录，只用于「确保存在」与日志；
 /// * `bind`：监听地址，如 `127.0.0.1:8787`（配置里写了 `[server] bind` 时以配置为准）；
-/// * `cwd`：执行部的工作目录（沙箱根）。
-pub async fn serve(cfg: &AppConfig, data_dir: PathBuf, bind: &str, cwd: PathBuf) -> Result<()> {
-    crate::ingress::http::serve_with(cfg, data_dir, bind, cwd).await
+/// * `cwd`：执行部的工作目录（沙箱根）；
+/// * `config_path`：这次启动实际读的配置文件（`PATCH /v1/config` 写回它）。
+pub async fn serve(
+    cfg: &AppConfig,
+    data_dir: PathBuf,
+    bind: &str,
+    cwd: PathBuf,
+    config_path: Option<PathBuf>,
+) -> Result<()> {
+    crate::ingress::http::serve_with(cfg, data_dir, bind, cwd, config_path).await
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -938,6 +1152,382 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex as StdMutex;
     use tower::ServiceExt;
+
+    // -----------------------------------------------------------------------
+    // 配置端点（阶段 5 验收）
+    // -----------------------------------------------------------------------
+
+    /// 造一份不联网的最小 `Deps`。
+    ///
+    /// 配置端点完全不碰 LLM / 执行部，所以这里只需要一个**能构造出来**的
+    /// `Orchestrator`：`LlmClient::new` 只在构造时校验字符串，不发请求。
+    /// 用 `MockLlm` 会多一个监听的 socket，纯属浪费。
+    fn cfg_deps() -> Arc<Deps> {
+        let llm = jarvis_brain::LlmClient::new("http://127.0.0.1:1/v1", "sk-test", "cfg-model")
+            .expect("构造 LLM 客户端");
+        let executor: Arc<dyn TaskExecutor> = MockExec::new();
+        let orch = Orchestrator::new(Arc::new(llm), executor, OrchestratorConfig::default());
+        Arc::new(Deps {
+            orch: Arc::new(orch),
+            exec: None,
+            persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
+            evolve_cfg: jarvis_brain::EvolveConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            guard: jarvis_brain::Guard::default(),
+            reflector: None,
+            model: "cfg-model".to_string(),
+            persona_id: "main".to_string(),
+            applied: crate::config_file::AppliedFacts::default(),
+            openai: Arc::new(crate::openai_compat::CompatState {
+                api_keys: Vec::new(),
+                chat_model: "cfg-model".to_string(),
+                stt_model: String::new(),
+                tts_model: String::new(),
+                tts_voice: String::new(),
+                audio: Arc::new(crate::openai_compat::NoAudio),
+                stt_router: None,
+                stream_delay: std::time::Duration::ZERO,
+            }),
+            team: None,
+            team_summary: None,
+        })
+    }
+
+    /// 造一个带真实配置文件的 `AppState`。
+    ///
+    /// `keys` 非空 = 开了鉴权。返回 `(state, path)`，调用方负责删临时目录。
+    fn config_state(keys: &[&str]) -> (AppState, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-cfg-endpoint-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("jarvis.toml");
+        std::fs::write(
+            &path,
+            "[llm]\nmodel = \"file-model\"\n[server.api_keys]\nkeys = []\n",
+        )
+        .expect("写初始配置");
+
+        let mut cfg = AppConfig::default();
+        cfg.llm.model = "file-model".to_string();
+        for k in keys {
+            cfg.server.api_keys.keys.push((*k).to_string());
+        }
+
+        let mut state = AppState::for_test(cfg_deps(), Arc::new(Sessions::new(8, IDLE_TTL_MS)));
+        state.state = Arc::new(crate::config_api::ReloadableState::new(cfg));
+        state.config_path = Some(path.clone());
+        (state, path)
+    }
+
+    /// 打一个 GET，返回 (状态码, JSON)。
+    async fn get_json(app: Router, uri: &str, key: Option<&str>) -> (StatusCode, serde_json::Value) {
+        let mut b = Request::builder().uri(uri);
+        if let Some(k) = key {
+            b = b.header("authorization", format!("Bearer {k}"));
+        }
+        let resp = app.oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, v)
+    }
+
+    /// 10a. `GET /v1/config` 有正确响应，且不含明文 key。
+    #[tokio::test]
+    async fn config_get_returns_masked_config() {
+        let (state, path) = config_state(&[]);
+        let dir = path.parent().unwrap().to_path_buf();
+        let app = router(state);
+        let (status, v) = get_json(app, "/v1/config", None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["llm"]["model"], "file-model");
+        // 敏感字段是对象，不是字符串。
+        assert!(v["llm"]["api_key"]["api_key_set"].is_boolean());
+        assert!(v["llm"]["api_key"].as_str().is_none(), "不能回明文");
+        // 路径要如实回报。
+        assert!(v["config_path"].as_str().unwrap().contains("jarvis.toml"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 10b. `GET /v1/config/schema` 有正确响应。
+    #[tokio::test]
+    async fn config_schema_returns_fields() {
+        let (state, path) = config_state(&[]);
+        let dir = path.parent().unwrap().to_path_buf();
+        let app = router(state);
+        let (status, v) = get_json(app, "/v1/config/schema", None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        let fields = v["fields"].as_array().expect("fields 必须是数组");
+        assert!(!fields.is_empty());
+        let model = fields
+            .iter()
+            .find(|f| f["path"] == "llm.model")
+            .expect("schema 必须含 llm.model");
+        assert_eq!(model["reload"], "restart");
+        assert_eq!(model["current"], "file-model");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 10c. `PATCH /v1/config` 写回并回报分类。
+    #[tokio::test]
+    async fn config_patch_writes_and_reports() {
+        let (state, path) = config_state(&[]);
+        let dir = path.parent().unwrap().to_path_buf();
+        let app = router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"llm.model":"patched-model"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert!(v["needs_restart"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "llm.model"));
+        assert!(v["backup_path"].as_str().is_some(), "必须回报备份路径");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("patched-model"), "文件应被写回: {text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 10d. `PATCH /v1/config` 传非法字段值 → 400。
+    #[tokio::test]
+    async fn config_patch_bad_value_is_400() {
+        let (state, path) = config_state(&[]);
+        let dir = path.parent().unwrap().to_path_buf();
+        let app = router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"nope.field":"x"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 10e. `POST /v1/config/reload` 从盘重载。
+    #[tokio::test]
+    async fn config_reload_rereads_file() {
+        let (state, path) = config_state(&[]);
+        let dir = path.parent().unwrap().to_path_buf();
+        // 模拟「有人在编辑器里改了文件」。
+        std::fs::write(&path, "[llm]\nmodel = \"disk-model\"\n").unwrap();
+        let app = router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/config/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert!(v["needs_restart"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "llm.model"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 11. 配了 key 时无 key → 401（四个端点全都要拦）。
+    #[tokio::test]
+    async fn config_endpoints_require_key_when_configured() {
+        for uri in ["/v1/config", "/v1/config/schema"] {
+            let (state, path) = config_state(&["k-secret"]);
+            let app = router(state);
+            let dir = path.parent().unwrap().to_path_buf();
+            let (status, _) = get_json(app, uri, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} 应要求 key");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // PATCH 与 reload 也要拦。
+        let (state, path) = config_state(&["k-secret"]);
+        let dir = path.parent().unwrap().to_path_buf();
+        let app = router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"llm.model":"x"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (state, path) = config_state(&["k-secret"]);
+        let dir = path.parent().unwrap().to_path_buf();
+        let app = router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/config/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 带对的 key 就通。
+        let (state, path) = config_state(&["k-secret"]);
+        let dir = path.parent().unwrap().to_path_buf();
+        let app = router(state);
+        let (status, _) = get_json(app, "/v1/config", Some("k-secret")).await;
+        assert_eq!(status, StatusCode::OK, "带对的 key 应放行");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 无 key 时放行（阶段 5 验收 12 的一部分）。
+    ///
+    /// 与 `hot_field_applies_to_live_budget` 的区别：那条验的是
+    /// `config_api` 内部逻辑，这条验的是**装配真的把钩子挂对了** ——
+    /// `BrainHandle::with_config` 里那句 `sup.factory().budget()`。
+    /// 只验前者的话，装配路径上把预算挂错地方（比如挂到
+    /// `Supervisor::budget` 那种私有不存在的路径）测试照样绿。
+    #[tokio::test]
+    async fn config_patch_reaches_live_team_budget() {
+        // 造一个启用了团队的真实 Deps。
+        let llm = jarvis_brain::LlmClient::new("http://127.0.0.1:1/v1", "sk-test", "cfg-model")
+            .expect("构造 LLM 客户端");
+        let executor: Arc<dyn TaskExecutor> = MockExec::new();
+        let registry = Arc::new(jarvis_brain::AgentRegistry::with_builtins());
+        let (team_orch, factory) = jarvis_brain::Supervisor::wire(
+            Arc::new(llm.clone()),
+            executor.clone(),
+            OrchestratorConfig::default(),
+            registry.clone(),
+            jarvis_brain::ToolRegistry::with_builtins(),
+            jarvis_brain::ToolDispatcher::new(),
+            jarvis_brain::Stats::new(),
+        );
+        let sup = jarvis_brain::Supervisor::new(Arc::new(team_orch), registry, Arc::new(factory))
+            .with_config(jarvis_brain::SupervisorConfig {
+                max_delegations: 3,
+                enable_delegation: true,
+            });
+        // 装配方拿到的就是这一份预算 —— 断言的对象必须是它。
+        let budget = sup.factory().budget().clone();
+        assert_eq!(budget.max(), 3, "前提：预算从 3 开始");
+
+        let mut deps = cfg_deps();
+        let d = Arc::get_mut(&mut deps).expect("唯一持有");
+        d.team = Some(Arc::new(sup));
+
+        // 走真实的 `with_config`（装配路径的入口）。
+        let dir = std::env::temp_dir().join(format!("jarvis-cfg-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jarvis.toml");
+        std::fs::write(&path, "[team]\nenable = true\nmax_delegations = 3\n").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.team.enable = true;
+        cfg.team.max_delegations = 3;
+
+        let handle = crate::ingress::BrainHandle::new(deps, Arc::new(Sessions::new(8, IDLE_TTL_MS)))
+            .with_config(&cfg, Some(path.clone()));
+        let state = AppState {
+            deps: handle.deps().clone(),
+            sessions: handle.sessions().clone(),
+            state: handle.state().clone(),
+            config_path: handle.config_path().cloned(),
+        };
+        let app = router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"team.max_delegations":11}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["applied"], serde_json::json!(["team.max_delegations"]));
+
+        assert_eq!(
+            budget.max(),
+            11,
+            "运行时预算必须真的变了（装配路径的钩子挂错了）"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 12. 未配 key 时放行。
+    #[tokio::test]
+    async fn config_endpoints_open_when_no_keys() {
+        let (state, path) = config_state(&[]);
+        let dir = path.parent().unwrap().to_path_buf();
+        let app = router(state);
+        let (status, _) = get_json(app, "/v1/config", None).await;
+        assert_eq!(status, StatusCode::OK, "没配 key 应放行");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 没有配置文件路径时 PATCH 拒绝（而不是凭空造一个文件）。
+    #[tokio::test]
+    async fn config_patch_without_path_is_400() {
+        let state = AppState::for_test(cfg_deps(), Arc::new(Sessions::new(8, IDLE_TTL_MS)));
+        assert!(state.config_path.is_none(), "前提：没有路径");
+        let app = router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"llm.model":"x"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
 
     // -----------------------------------------------------------------------
     // 测试替身
@@ -1331,10 +1921,7 @@ pub(crate) mod tests {
         ])
         .await;
 
-        let app = router(AppState {
-            deps: team_deps(&llm),
-            sessions: Arc::new(Sessions::new(8, IDLE_TTL_MS)),
-        });
+        let app = router(AppState::for_test(team_deps(&llm), Arc::new(Sessions::new(8, IDLE_TTL_MS))));
 
         let resp = app
             .oneshot(post_chat(
@@ -1360,10 +1947,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn chat_omits_delegations_when_not_delegating() {
         let llm = ScriptedLlm::start(vec![decision("直接答", "[]")]).await;
-        let app = router(AppState {
-            deps: team_deps(&llm),
-            sessions: Arc::new(Sessions::new(8, IDLE_TTL_MS)),
-        });
+        let app = router(AppState::for_test(team_deps(&llm), Arc::new(Sessions::new(8, IDLE_TTL_MS))));
 
         let resp = app
             .oneshot(post_chat("/v1/chat", r#"{"session_id":"s1","text":"你好"}"#))
@@ -1391,8 +1975,8 @@ pub(crate) mod tests {
 
         let mut deps = team_deps(&llm);
         // 这个入口需要 key 表非空（否则 `authenticate` 直接放行也走通，但为稳妥给个 key）
-        let app = router(AppState {
-            deps: {
+        let app = router(AppState::for_test(
+            {
                 let d = Arc::get_mut(&mut deps).expect("唯一持有");
                 d.openai = Arc::new(crate::openai_compat::CompatState {
                     api_keys: vec!["k-test".to_string()],
@@ -1406,8 +1990,8 @@ pub(crate) mod tests {
                 });
                 deps.clone()
             },
-            sessions: Arc::new(Sessions::new(8, IDLE_TTL_MS)),
-        });
+            Arc::new(Sessions::new(8, IDLE_TTL_MS)),
+        ));
 
         let req = Request::builder()
             .method("POST")
@@ -1433,10 +2017,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn health_omits_team_when_disabled() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(8, IDLE_TTL_MS)),
-        });
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(8, IDLE_TTL_MS))));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -1454,10 +2035,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn health_reports_team_when_enabled() {
         let llm = ScriptedLlm::start(vec![decision("ok", "[]")]).await;
-        let app = router(AppState {
-            deps: team_deps(&llm),
-            sessions: Arc::new(Sessions::new(8, IDLE_TTL_MS)),
-        });
+        let app = router(AppState::for_test(team_deps(&llm), Arc::new(Sessions::new(8, IDLE_TTL_MS))));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -1497,10 +2075,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn session_info_missing_is_200_not_404() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        });
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))));
 
         let resp = app
             .oneshot(get_req("/v1/session/never-seen"))
@@ -1523,10 +2098,7 @@ pub(crate) mod tests {
     async fn session_info_does_not_create_session() {
         let llm = MockLlm::start().await;
         let sessions = Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS));
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: sessions.clone(),
-        });
+        let app = router(AppState::for_test(test_deps(&llm), sessions.clone()));
 
         let _ = app.oneshot(get_req("/v1/session/ghost")).await.unwrap();
         assert_eq!(sessions.len(), 0, "查询不该创建会话");
@@ -1538,10 +2110,7 @@ pub(crate) mod tests {
     async fn session_info_returns_real_history() {
         let llm = MockLlm::start().await;
         let sessions = Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS));
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: sessions.clone(),
-        })
+        let app = router(AppState::for_test(test_deps(&llm), sessions.clone()))
         .clone();
 
         for text in ["第一句-标记", "第二句-标记"] {
@@ -1575,10 +2144,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn session_info_is_isolated_per_session() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        })
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))))
         .clone();
 
         for (sid, text) in [("A", "AAA-独特标记"), ("B", "BBB-独特标记")] {
@@ -1602,10 +2168,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn session_info_after_clear_reports_missing() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        })
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))))
         .clone();
 
         let _ = app
@@ -1640,10 +2203,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn session_path_serves_both_get_and_delete() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        })
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))))
         .clone();
 
         let _ = app
@@ -1677,10 +2237,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn session_info_finds_namespaced_openai_session() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        })
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))))
         .clone();
 
         // test_deps 的 api_keys 为空 → 不鉴权 → key_id = "anon"。
@@ -1722,10 +2279,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn empty_text_returns_400_bad_request() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        });
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))));
 
         let resp = app
             .oneshot(post_chat(
@@ -1745,10 +2299,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn empty_text_does_not_touch_llm() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        });
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))));
         let _ = app
             .oneshot(post_chat("/v1/chat", r#"{"session_id":"s1","text":""}"#))
             .await
@@ -1763,10 +2314,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn health_reports_version_and_model() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        });
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))));
 
         let resp = app
             .oneshot(
@@ -1795,10 +2343,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn clear_unknown_session_returns_zero() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        });
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))));
 
         let resp = app
             .oneshot(
@@ -1822,10 +2367,7 @@ pub(crate) mod tests {
     async fn clear_existing_session_reports_turn_count() {
         let llm = MockLlm::start().await;
         let sessions = Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS));
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: sessions.clone(),
-        })
+        let app = router(AppState::for_test(test_deps(&llm), sessions.clone()))
         .clone();
 
         // 先真的聊两轮，让会话里有两轮历史
@@ -1863,10 +2405,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn sessions_do_not_share_history() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        })
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))))
         .clone();
 
         // A 说一句带独特标记的话
@@ -1961,10 +2500,7 @@ pub(crate) mod tests {
     async fn evicted_session_restarts_empty() {
         let llm = MockLlm::start().await;
         let sessions = Arc::new(Sessions::new(1, IDLE_TTL_MS));
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: sessions.clone(),
-        })
+        let app = router(AppState::for_test(test_deps(&llm), sessions.clone()))
         .clone();
 
         let _ = app
@@ -2030,10 +2566,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn same_session_requests_are_serialized() {
         let llm = MockLlm::start().await;
-        let app = router(AppState {
-            deps: test_deps(&llm),
-            sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
-        });
+        let app = router(AppState::for_test(test_deps(&llm), Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS))));
 
         let (r1, r2) = tokio::join!(
             app.clone().oneshot(post_chat(
