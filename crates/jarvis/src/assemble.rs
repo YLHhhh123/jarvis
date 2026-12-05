@@ -39,6 +39,19 @@ use crate::persona_cmd::{self, PersonaState};
 pub struct Assembled {
     /// 决策部核心。多会话共享同一份 —— 工具表与统计本来就是全局的。
     pub orch: Arc<jarvis_brain::Orchestrator>,
+    /// 主对话的 LLM 客户端**本体**。
+    ///
+    /// # 为什么已经有了 `orch` 还要单独留一份
+    ///
+    /// `orch` 内部拿的是 `Arc<dyn ChatProvider>` —— 那条抽象只说「能对话」，
+    /// 换端点是 OpenAI 兼容实现特有的动作，不在契约上。而配置热重载要的
+    /// 恰恰是「换端点」。
+    ///
+    /// 两者指向**同一个对象**（`Orchestrator::new` 做的是 unsize 转换，
+    /// 零成本），所以在这里 `update_settings` 就是改编排器下一次请求要读的
+    /// 那份设置。这是 `[llm] model/base_url/api_key/timeout/max_retries`
+    /// 能标 `hot` 的唯一依据。
+    pub llm: Arc<jarvis_brain::LlmClient>,
     /// 执行部子进程句柄。保留它是为了收尾时 `shutdown()`，以及读 capabilities。
     pub exec: Arc<jarvis_brain::StdioExecutor>,
     /// 人格快照（core + 有效特质），每轮对话都按它渲染提示词。
@@ -534,6 +547,9 @@ pub async fn assemble_with(
 
     Ok(Assembled {
         orch,
+        // 与 `orch` 内部那个 `Arc<dyn ChatProvider>` 指向同一个对象。
+        // 热重载拿它去 `update_settings`，编排器下一次请求就读到新值。
+        llm,
         exec,
         persona,
         persona_state,

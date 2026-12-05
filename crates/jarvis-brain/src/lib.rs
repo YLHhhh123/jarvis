@@ -94,7 +94,7 @@ pub use audio::{
     ModelPresence, OpenAiSttBackend, SttBackend, SttConfig, SttRequest, SttResponse, SttRouter,
     TtsConfig, MAX_AUDIO_BYTES,
 };
-pub use llm::{LlmClient, Message};
+pub use llm::{LlmClient, LlmSettings, Message};
 pub use memory::{
     MemoryItem, NoopRecallBackend, RecallBackend, RecallConfig, Recaller, VectorRecallBackend,
     VectorSearch,

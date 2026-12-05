@@ -49,6 +49,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any, Mapping
 
 import aiohttp
 
@@ -227,6 +228,52 @@ class BrainClient:
             return int(data.get("cleared", 0))
         except (TypeError, ValueError):
             return 0
+
+    # -- 适配器注册表 ------------------------------------------------------ #
+    #
+    # 为什么这三件事放在 ``BrainClient`` 而不是 registrar 里直接用传输：
+    # 「注册表协议长什么样」与「怎么连」是两件事（见模块头）。registrar 只管
+    # 节奏与失败策略，线路形状留在这里 —— 将来换端口 / 加字段只需改一处。
+    #
+    # **不重试**：注册是周期性的，下一次心跳本身就是重试。在这里再叠一层
+    # 退避只会让「Nexus 没起」时的启动日志多出十几行噪音。
+
+    async def register_adapter(self, payload: Mapping[str, Any]) -> dict:
+        """``POST /v1/adapter/register``。
+
+        返回服务端落表之后的完整记录，其中 ``heartbeat_interval_secs`` 与
+        ``liveness_ttl_ms`` 是**服务端说了算**的两个节奏参数 —— 适配器不该
+        自己写死（见 registrar 的文档）。
+
+        抛出 ``BrainError`` 子类；**调用方必须接住**（Nexus 可能没起）。
+        """
+        if not str(payload.get("id", "")).strip():
+            # 本地能判的错，不要发出去换一个 400。
+            raise BrainBadRequest("register_adapter: id 不能为空")
+        return await self._transport.request("/v1/adapter/register", dict(payload))
+
+    async def unregister_adapter(self, adapter_id: str) -> bool:
+        """``DELETE /v1/adapter/{id}``，返回「服务端本来是否有这条」。
+
+        不存在的 id 由服务端回 ``removed: false``（不是 404），这里照实转达。
+        """
+        if not adapter_id.strip():
+            raise BrainBadRequest("unregister_adapter: adapter_id 不能为空")
+        data = await self._transport.request(
+            f"/v1/adapter/{adapter_id}", {}, method="DELETE"
+        )
+        return bool(data.get("removed", False))
+
+    async def list_adapters(self) -> list[dict]:
+        """``GET /v1/adapters``，返回在线适配器列表（原始 dict）。
+
+        保持原始 dict 而不是转成 dataclass：这个端点**只给诊断用**
+        （运维 curl、`--list-plugins` 之外的排查）。给它定义结构化类型会
+        让「服务端加了一个字段」变成适配器侧的一次发版。
+        """
+        data = await self._transport.request("/v1/adapters", {}, method="GET")
+        adapters = data.get("adapters", [])
+        return [a for a in adapters if isinstance(a, Mapping)]
 
     # -- 语音 -------------------------------------------------------------- #
 

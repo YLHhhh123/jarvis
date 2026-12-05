@@ -91,6 +91,9 @@ impl MessageIngress for HttpIngress {
             sessions: brain.sessions().clone(),
             state: brain.state().clone(),
             config_path: brain.config_path().cloned(),
+            // 注册表也是**进程级一份**：与 sessions 同理，两个入口
+            // 各造一份就会出现「REPL 那侧看不到 HTTP 侧注册的适配器」。
+            adapters: brain.adapters().clone(),
         };
         let app = router(state);
 
@@ -197,13 +200,22 @@ pub async fn serve_with(
         .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
 
     let assembled = crate::assemble::assemble(cfg, &cwd, &crate::assemble::session_tag("http")).await?;
+    // 先取 `llm` 句柄：`Deps::from_assembled` 会消费整个 `Assembled`，
+    // 而热重载要的就是这个 `Arc`（与编排器内部那个 `dyn ChatProvider`
+    // 指向同一个对象，见 `Assembled::llm` 的文档）。
+    let llm = assembled.llm.clone();
     let deps = Arc::new(Deps::from_assembled(assembled, cfg));
     let sessions = Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS));
     // 配置路径由调用方给：`--config` 与 `JARVIS_CONFIG` 的解析只该发生一次，
     // 在这条路径上重新解析会与 `main` 的结论分叉（那时 `--config` 已经
     // 变成 `Some`，`resolve_config_path(None)` 看不到它）。
+    //
+    // `with_llm` 必须在 `with_config` 之前：后者按当时的 `llm` 组装
+    // `LiveTargets`，反过来调的话钩子是空的，`llm.model` 会一直报需要重启。
     let brain = Arc::new(
-        BrainHandle::new(deps, sessions.clone()).with_config(cfg, config_path.clone()),
+        BrainHandle::new(deps, sessions.clone())
+            .with_llm(llm)
+            .with_config(cfg, config_path.clone()),
     );
 
     let janitor = sessions;

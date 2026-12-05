@@ -119,6 +119,33 @@ pub struct Usage {
     pub completion_tokens: u32,
     #[serde(default)]
     pub total_tokens: u32,
+    /// 推理 token 明细。sensenova / o 系列这类带思维链的模型会给。
+    ///
+    /// 上游结构是 `"completion_tokens_details": {"reasoning_tokens": N}`。
+    /// 它是 `completion_tokens` 的**子集**，不能重复相加。
+    #[serde(default)]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
+    /// 输入侧的缓存命中明细。
+    ///
+    /// 上游结构是 `"prompt_tokens_details": {"cached_tokens": N}`。
+    /// 它是 `prompt_tokens` 的子集：命中缓存的那部分通常按更低单价计费，
+    /// 所以要原样透传给客户端，让它自己能算对钱。
+    #[serde(default)]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+/// `completion_tokens_details`：目前只取推理量，其余字段忽略。
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompletionTokensDetails {
+    #[serde(default)]
+    pub reasoning_tokens: u32,
+}
+
+/// `prompt_tokens_details`：目前只取缓存命中量，其余字段忽略。
+#[derive(Debug, Clone, Deserialize)]
+pub struct PromptTokensDetails {
+    #[serde(default)]
+    pub cached_tokens: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -245,5 +272,112 @@ mod tests {
         assert_eq!(Message::system("a").role, "system");
         assert_eq!(Message::user("b").role, "user");
         assert_eq!(Message::assistant("c").role, "assistant");
+    }
+
+    // -----------------------------------------------------------------------
+    // usage 解析（用例 3 / 4 / 5）
+    //
+    // 这三条钉的是「上游给了就如实解析、没给就 None」的边界。
+    // 为什么值得单独测：`usage` 会进 OpenAI 响应的计费字段，
+    // 解析错一个字段就是算错钱；而「缺字段」与「字段为 null」
+    // 在 serde 里是两条不同的路径（前者走 `default`，后者走 `Option`）。
+    // -----------------------------------------------------------------------
+
+    /// 用例 3：上游返回完整 usage → 三个必备字段与两个明细都解析正确。
+    #[test]
+    fn usage_full_payload_is_parsed() {
+        let r = parse(
+            r#"{
+                "choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage":{
+                    "prompt_tokens":1234,
+                    "completion_tokens":567,
+                    "total_tokens":1801,
+                    "completion_tokens_details":{"reasoning_tokens":89},
+                    "prompt_tokens_details":{"cached_tokens":1000}
+                }
+            }"#,
+        );
+        let u = r.usage.expect("上游给了 usage 就必须解析出来");
+        assert_eq!(u.prompt_tokens, 1234);
+        assert_eq!(u.completion_tokens, 567);
+        assert_eq!(u.total_tokens, 1801);
+        assert_eq!(
+            u.completion_tokens_details.map(|d| d.reasoning_tokens),
+            Some(89),
+            "reasoning 明细要解析出来"
+        );
+        assert_eq!(
+            u.prompt_tokens_details.map(|d| d.cached_tokens),
+            Some(1000),
+            "缓存命中明细要解析出来"
+        );
+    }
+
+    /// 用例 4：上游完全不返回 `usage` → `None`，不 panic。
+    ///
+    /// 现实场景：自建网关、部分本地模型、以及一些把 usage 放在别的键下的兼容层。
+    #[test]
+    fn usage_absent_is_none() {
+        let r = parse(
+            r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+        );
+        assert!(r.usage.is_none(), "没给 usage 就是 None，不许补默认值");
+        // 正文照常可用 —— usage 缺失不该影响对话本身。
+        assert_eq!(r.into_content().unwrap(), "ok");
+    }
+
+    /// 用例 5：上游返回 `"usage": null` → 同样落到 `None`。
+    ///
+    /// 这条与上一条是**不同的解析路径**：`null` 会命中 `Option` 的
+    /// `Deserialize` 而不是字段缺失的 `default`。两条都得覆盖。
+    #[test]
+    fn usage_null_is_none() {
+        let r = parse(
+            r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage":null}"#,
+        );
+        assert!(r.usage.is_none(), "显式 null 也要当成「没有」");
+        assert_eq!(r.into_content().unwrap(), "ok");
+    }
+
+    /// 上游只给部分字段（缺 total、缺明细）也要能解析。
+    ///
+    /// 有些网关只报 `prompt_tokens` / `completion_tokens`，
+    /// 不报 `total_tokens` 也不报明细 —— 缺的部分按 0 处理，
+    /// 由我们自己用分项算 `total()`。
+    #[test]
+    fn usage_partial_fields_default_to_zero() {
+        let r = parse(
+            r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+        );
+        let u = r.usage.expect("给了部分字段就算有 usage");
+        assert_eq!(u.prompt_tokens, 10);
+        assert_eq!(u.completion_tokens, 5);
+        assert_eq!(u.total_tokens, 0, "上游没报 total，如实是 0");
+        assert!(
+            u.completion_tokens_details.is_none(),
+            "没有明细子对象就是 None，不是 Some(0)"
+        );
+        assert!(u.prompt_tokens_details.is_none());
+    }
+
+    /// `usage` 里出现未知字段必须被忽略（前向兼容）。
+    ///
+    /// 上游会不断加字段（比如 `audio_tokens`、`accepted_prediction_tokens`）。
+    /// 一个 `deny_unknown_fields` 就够让整轮对话失败，而失败的原因
+    /// 只是「上游多了个我们不认识的键」。
+    #[test]
+    fn usage_unknown_fields_are_ignored() {
+        let r = parse(
+            r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3,
+                         "audio_tokens":99,
+                         "prompt_tokens_details":{"cached_tokens":1,"audio_tokens":7}}}"#,
+        );
+        let u = r.usage.expect("未知字段不该让解析失败");
+        assert_eq!(u.prompt_tokens, 1);
+        assert_eq!(u.prompt_tokens_details.map(|d| d.cached_tokens), Some(1));
     }
 }

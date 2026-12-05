@@ -47,6 +47,7 @@ from .media import MediaProcessor
 from .message import IncomingMessage
 from .pipeline import PipelineBinder
 from .plugin import AdapterPlugin
+from .registrar import AdapterRegistrar
 
 logger = logging.getLogger("jarvis_adapter")
 
@@ -227,11 +228,50 @@ async def _run(
         logger.error("所有插件都启动失败，退出")
         return
 
+    # 向 Nexus 报到 + 维持心跳。**放在 start_all 之后**：
+    #
+    # 1. 只有真的起来了的插件才该报「在线」—— 早于 start_all 注册，
+    #    会把「配置写错、起不来」的插件也报上去，界面上就是假的绿灯。
+    # 2. 注册失败不能让适配器起不来（模块头那条硬约束）：这里只 await
+    #    一次 `start()`，它内部把一切异常都收成了 warn。
+    #
+    # 用 `manager.loaded()` 的实例而不是 `loaded` 里的元组：前者只含
+    # 真正 start 成功的那些（框架内部按 started 记账）。
+    registrar = AdapterRegistrar(
+        brain,
+        active_sessions=_total_active_sessions(binder),
+    )
+    started_plugins = [p for name, p in manager.loaded().items() if name in manager.started_names]
+    await registrar.start(started_plugins)
+
     logger.info("已就绪，等待 SIGTERM/SIGINT（已启动: %s）", manager.started_names)
     await stop_event.wait()
 
     logger.info("收到停止信号，开始收尾")
+    # 先下线再停插件：反过来的话，插件已经不再处理消息、注册表却还显示
+    # 在线一小会儿 —— 那一小会儿正是「发消息没人回」的窗口。
+    await registrar.stop()
     await manager.stop_all()
+
+
+def _total_active_sessions(binder: PipelineBinder) -> int:
+    """所有插件当前会话数之和。
+
+    # 为什么从 binder 读而不是数消息
+
+    ``Pipeline.active_sessions`` 是「这把锁现在被几个 session 持有」——
+    它精确表达了「同时在处理几条对话」，而数消息只能得到「历史来过多少」。
+    后者会让界面显示一个只增不减的数字，比不显示更误导。
+
+    # 为什么是求和而不是取最大
+
+    一个适配器进程可能同时挂着 QQ 群和私聊。界面问的是「这个进程现在忙不忙」，
+    那应该是总和。取最大会漏掉「两个频道各跑一条」这种真实负载。
+    """
+    total = 0
+    for pipeline in binder.pipelines():
+        total += pipeline.active_sessions
+    return total
 
 
 def _rebind_emit(plugin: AdapterPlugin, manager: PluginManager, pipeline: Any) -> None:

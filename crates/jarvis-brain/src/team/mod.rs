@@ -295,6 +295,21 @@ pub struct DelegationResult {
     pub elapsed_ms: u64,
     /// 失败时的原因（成功为 None）
     pub error: Option<String>,
+    /// 这个智能体这一轮自己消耗的 token。
+    ///
+    /// # 为什么委派结果要自带用量
+    ///
+    /// 每个被委派的智能体是一个独立的 `Orchestrator`，它内部
+    /// `decide + summarize` 各调一次 LLM，用量记在**它自己**的
+    /// `TurnOutcome.usage` 里。主代理的 `TurnOutcome` 只包含主代理自己那两次，
+    /// 不含子智能体的。
+    ///
+    /// 所以要在委派出口把子智能体的用量带回来，让主管累加 ——
+    /// 否则 OpenAI 响应的 `usage` 会系统性少报「团队路径」那一部分，
+    /// 而团队路径往往正是最贵的那条。
+    ///
+    /// 失败 / 超时的委派如实记 0（那时确实没拿到可用的上游响应）。
+    pub usage: crate::stats::LlmUsage,
 }
 
 impl DelegationResult {
@@ -313,6 +328,29 @@ impl DelegationResult {
             executed,
             elapsed_ms,
             error: None,
+            // 不带用量的构造函数把用量记 0：它给的是「调用方不关心 token」
+            // 的场景（测试、诊断）。真正要报账的路径用 `ok_with_usage`。
+            usage: crate::stats::LlmUsage::default(),
+        }
+    }
+
+    /// 成功，并且带上这个智能体实际消耗的 token。
+    pub fn ok_with_usage(
+        agent_id: impl Into<String>,
+        task: impl Into<String>,
+        output: impl Into<String>,
+        executed: bool,
+        elapsed_ms: u64,
+        usage: crate::stats::LlmUsage,
+    ) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            task: task.into(),
+            output: output.into(),
+            executed,
+            elapsed_ms,
+            error: None,
+            usage,
         }
     }
 
@@ -331,6 +369,8 @@ impl DelegationResult {
             executed: false,
             elapsed_ms,
             error: Some(error.into()),
+            // 失败 = 没有可用的上游响应 = 没有真实计数。如实记 0。
+            usage: crate::stats::LlmUsage::default(),
         }
     }
 

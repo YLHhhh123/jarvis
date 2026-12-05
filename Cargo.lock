@@ -829,6 +829,7 @@ dependencies = [
 name = "jarvis-brain"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "jarvis-core",
  "jarvis-proto",

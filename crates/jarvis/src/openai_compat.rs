@@ -664,6 +664,32 @@ struct ChatCompletionRequest {
     /// 是真实场景，文本在前、语音在后拼接（见 `TurnInput` 的注释）。
     #[serde(default)]
     audio: Option<InlineAudio>,
+    /// 流式选项。目前只认 `include_usage`。
+    ///
+    /// # 为什么必须支持它
+    ///
+    /// OpenAI 的流式响应默认**不带** `usage`。要用量就必须显式请求。
+    /// 官方 SDK（openai-python / openai-node）在用户传
+    /// `stream_options={"include_usage": True}` 时会自动发送这个字段，
+    /// 并在收到 `choices: []` 的那一帧里读 `usage`。
+    ///
+    /// 不认这个字段的后果：客户端明明按官方方式请求了用量，
+    /// 却永远拿不到 —— 而它自己的计费/显示会因此一直是 0。
+    ///
+    /// 反过来，不请求时我们**不主动塞** `usage` 帧：
+    /// 那会让严格按规范解析的客户端在 `finish_reason` 之后
+    /// 又收到一帧非预期数据。
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+    #[serde(flatten)]
+    _extra: Map<String, Value>,
+}
+
+/// `stream_options`：目前只取 `include_usage`，其余字段忽略（前向兼容）。
+#[derive(Debug, Clone, Default, Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
     #[serde(flatten)]
     _extra: Map<String, Value>,
 }
@@ -988,6 +1014,13 @@ async fn handle_chat_completions(
         Ok(r) => {
             let outcome = r.outcome;
             if req.stream {
+                // 只有客户端显式请求 `stream_options.include_usage` 时才发 usage 帧，
+                // 与 OpenAI 的流式语义逐字一致（默认不带）。
+                let include_usage = req
+                    .stream_options
+                    .as_ref()
+                    .map(|o| o.include_usage)
+                    .unwrap_or(false);
                 stream_chat_completion(
                     &chat_model,
                     &outcome.reply,
@@ -998,13 +1031,15 @@ async fn handle_chat_completions(
                         &session_id,
                         &r.delegations,
                     ),
+                    include_usage,
+                    &outcome.usage,
                 )
                 .into_response()
             } else {
                 // 非流式与流式共用 `stream_meta` 构造 `jarvis` 扩展：
                 // 两条路的键集合必须一致，否则前端要写两套解析，
                 // 而「一个接口有阶段、另一个没有」这种分叉最难排查。
-                let mut jarvis = stream_meta(
+                let jarvis = stream_meta(
                     &outcome,
                     elapsed_ms,
                     &session_id,
@@ -1020,9 +1055,12 @@ async fn handle_chat_completions(
                         "message": {"role": "assistant", "content": outcome.reply},
                         "finish_reason": "stop"
                     }],
-                    // usage 全 0：jarvis 拿不到上游的 token 计数（决策部只留 reply），
-                    // 编一个数字比留 0 更容易误导按 token 计费的客户端。
-                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    // 真实用量：`TurnOutcome.usage` 是「这一整轮」的累计值
+                    // （decide + summarize，团队路径再加每个子智能体）。
+                    // 数据全部来自上游响应的 `usage` 字段，逐层累加；
+                    // 上游不给就如实是 0，**这里不做任何字符数估算** ——
+                    // 客户端可能按 usage 计费，估算值会直接算错钱。
+                    "usage": usage_json(&outcome.usage),
                     // 私有扩展字段：客户端可以忽略，排查时很有用。
                     "jarvis": jarvis,
                 }))
@@ -1142,6 +1180,40 @@ fn sse_frame(payload: &Value) -> String {
     format!("data: {}\n\n", payload)
 }
 
+/// 把一轮的累计用量渲染成 OpenAI 的 `usage` 对象。
+///
+/// # 字段与 OpenAI 规范的对齐
+///
+/// 必备三件：`prompt_tokens` / `completion_tokens` / `total_tokens`。
+/// `total_tokens` 用 [`jarvis_brain::LlmUsage::total`] 现算，
+/// 不读上游的 `total_tokens` —— 因为一轮里调了多次 LLM，
+/// 每次的 `total_tokens` 加起来不一定等于「各分项之和」（有的网关会四舍五入），
+/// 而客户端做校验时看的是分项，所以这里以分项为准。
+///
+/// # 明细字段只在有值时才出现
+///
+/// `prompt_tokens_details.cached_tokens` 与
+/// `completion_tokens_details.reasoning_tokens` 都是**可选**扩展。
+/// 上游没给时整键不出现，而不是给一个 `0`：
+/// 「不知道」和「确实是 0」在语义上不同，给 0 会让客户端以为
+/// 「这次没有任何缓存命中」，而事实可能是「这个网关根本不报缓存」。
+fn usage_json(usage: &jarvis_brain::LlmUsage) -> Value {
+    let mut out = json!({
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total(),
+    });
+    // 缓存命中：是 `prompt_tokens` 的子集，单独出现便于按缓存计费的客户端算钱。
+    if usage.cache_hit_tokens > 0 {
+        out["prompt_tokens_details"] = json!({"cached_tokens": usage.cache_hit_tokens});
+    }
+    // 推理 token：是 `completion_tokens` 的子集。
+    if usage.reasoning_tokens > 0 {
+        out["completion_tokens_details"] = json!({"reasoning_tokens": usage.reasoning_tokens});
+    }
+    out
+}
+
 /// 一轮对话的 `jarvis` 私有扩展。**非流式与流式共用这一份构造**，
 /// 两条路的键集合必须一致 —— 否则前端要写两套解析，
 /// 而「一个接口有阶段、另一个没有」这种分叉最难排查。
@@ -1227,11 +1299,29 @@ fn stage_status_str(s: jarvis_proto::StageStatus) -> &'static str {
 /// 构造伪流式的响应。
 ///
 /// 真正的「流」只有节奏，内容早就全在手里了 —— 见模块文档。
+///
+/// # `usage` 放在哪一帧
+///
+/// 按 OpenAI 的规范，流式默认**不带** `usage`；只有请求里显式给了
+/// `stream_options: {"include_usage": true}` 时，才在
+/// `finish_reason` 已经送达之后**追加一帧**，该帧 `choices: []`，
+/// 只带 `usage`。
+///
+/// 为什么追加而不是挂在 `finish_reason` 那一帧：官方 SDK 的流式解析器
+/// 把「有 `choices[0].finish_reason`」的帧当作本 choices 的结束，
+/// 同一帧里塞 `usage` 会被部分客户端忽略；而 `choices` 为空的独立帧
+/// 是所有客户端都按「元数据帧」处理的。这与官方行为逐字一致。
+///
+/// 同时仍然在收尾帧的 `jarvis` 扩展里带一份 `usage`：
+/// 不看 `stream_options` 的老客户端也能从私有字段里读到，
+/// 而按规范解析的客户端不会受影响（它在 `[DONE]` 前已经拿到独立帧）。
 fn stream_chat_completion(
     model: &str,
     reply: &str,
     delay: Duration,
     jarvis: Value,
+    include_usage: bool,
+    usage: &jarvis_brain::LlmUsage,
 ) -> Response {
     let id = completion_id();
     let created = now_secs();
@@ -1257,6 +1347,17 @@ fn stream_chat_completion(
         // 收尾帧挂真实事实：是否下发了任务、真实耗时、执行部上报的阶段序列。
         "jarvis": jarvis,
     })));
+    // 规范要求的独立 usage 帧：只在这一帧，`choices` 是空数组。
+    if include_usage {
+        frames.push(sse_frame(&json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [],
+            "usage": usage_json(usage),
+        })));
+    }
     frames.push("data: [DONE]\n\n".to_string());
 
     let stream = futures_util::stream::iter(frames).then(move |frame| async move {
@@ -1537,6 +1638,20 @@ mod tests {
 
     impl MockLlm {
         async fn start(reply: &str) -> Self {
+            Self::start_with_usage(reply, None).await
+        }
+
+        /// 同上，但每次上游响应都带一份固定 `usage`。
+        ///
+        /// # 为什么 HTTP 层用例必须走这个变体
+        ///
+        /// 「`/v1/chat/completions` 的 `usage` 是真的」这条断言，
+        /// 只有在**上游真的回一个 usage** 时才有意义。用固定值是为了
+        /// 能一眼看出是「两次调用之和」还是「只报了最后一次」。
+        async fn start_with_usage(
+            reply: &str,
+            usage: Option<jarvis_brain::LlmUsage>,
+        ) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("绑定回环端口");
@@ -1555,6 +1670,7 @@ mod tests {
                     let sink = sink.clone();
                     let counter = counter.clone();
                     let reply = reply.clone();
+                    let usage = usage;
                     tokio::spawn(async move {
                         use tokio::io::AsyncWriteExt;
                         let req = read_http_request(&mut sock).await;
@@ -1572,13 +1688,31 @@ mod tests {
                             "tool_calls": []
                         })
                         .to_string();
-                        let body = serde_json::json!({
+                        let mut body = serde_json::json!({
                             "choices": [{
                                 "message": {"role": "assistant", "content": content},
                                 "finish_reason": "stop"
                             }]
-                        })
-                        .to_string();
+                        });
+                        // 只有显式给了 usage 才写这个键 —— `start` 因此仍覆盖
+                        // 「上游不返回 usage」那条路径。
+                        if let Some(u) = usage {
+                            let mut obj = serde_json::json!({
+                                "prompt_tokens": u.prompt_tokens,
+                                "completion_tokens": u.completion_tokens,
+                                "total_tokens": u.total(),
+                            });
+                            if u.reasoning_tokens > 0 {
+                                obj["completion_tokens_details"] =
+                                    serde_json::json!({"reasoning_tokens": u.reasoning_tokens});
+                            }
+                            if u.cache_hit_tokens > 0 {
+                                obj["prompt_tokens_details"] =
+                                    serde_json::json!({"cached_tokens": u.cache_hit_tokens});
+                            }
+                            body["usage"] = obj;
+                        }
+                        let body = body.to_string();
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                              Content-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2132,6 +2266,8 @@ mod tests {
             user: None,
             metadata: None,
             audio: None,
+            // 未请求 usage 帧的默认请求（与官方默认一致）。
+            stream_options: None,
             _extra: Map::new(),
         }), format!("openai-{kid}"));
     }
@@ -2309,6 +2445,7 @@ mod tests {
                 tool_calls: Vec::new(),
             },
             transcription: None,
+            usage: jarvis_brain::LlmUsage::default(),
         };
 
         let m = stream_meta(&outcome, 1234, "k:s1", &[]);
@@ -3151,5 +3288,207 @@ model = "paraformer-v2"
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         let v = body_json(resp).await;
         assert!(v["error"]["message"].as_str().unwrap().contains("转写"));
+    }
+
+    // -----------------------------------------------------------------------
+    // 20. usage 透传（用例 8 / 9 / 10）
+    //
+    // 这三条钉的是「响应里那三个数字是真的」。上游桩每次回固定用量，
+    // 所以断言能直接区分「真的透传了」与「还是硬编码的 0」。
+    // -----------------------------------------------------------------------
+
+    /// 上游固定回这份用量：`prompt=1234 / completion=567`，另带明细。
+    fn fixed_usage() -> jarvis_brain::LlmUsage {
+        jarvis_brain::LlmUsage {
+            prompt_tokens: 1234,
+            completion_tokens: 567,
+            reasoning_tokens: 89,
+            cache_hit_tokens: 1000,
+        }
+    }
+
+    /// 用例 8：`/v1/chat/completions` 非流式响应带真实 usage。
+    ///
+    /// 这一轮只调一次 LLM（decide 直接给 `direct_reply`），
+    /// 所以响应里的 `usage` 必须与上游逐字一致 —— 没有任何累加能掩盖解析错误。
+    #[tokio::test]
+    async fn chat_completions_reports_real_usage() {
+        let llm = MockLlm::start_with_usage("好的", Some(fixed_usage())).await;
+        let app = app(&llm, compat_with(&["sk-test-1"], Arc::new(NoAudio)));
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                Some(("authorization", "Bearer sk-test-1")),
+                r#"{"model":"jarvis","messages":[{"role":"user","content":"你好"}]}"#,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+
+        let u = &v["usage"];
+        assert_eq!(u["prompt_tokens"], 1234, "必须是上游的真实值，不是 0");
+        assert_eq!(u["completion_tokens"], 567);
+        assert_eq!(
+            u["total_tokens"], 1801,
+            "total = prompt + completion（reasoning / cached 是子集，不许加）"
+        );
+        // 明细透传：缓存命中与推理量都要能被按明细计费的客户端看到。
+        assert_eq!(
+            u["prompt_tokens_details"]["cached_tokens"], 1000,
+            "缓存命中量要透传"
+        );
+        assert_eq!(
+            u["completion_tokens_details"]["reasoning_tokens"], 89,
+            "推理 token 要透传"
+        );
+    }
+
+    /// 用例 9：`/v1/chat/completions` 流式响应按 OpenAI 规范带 usage。
+    ///
+    /// 规范行为：默认**不带**；客户端显式给
+    /// `stream_options: {"include_usage": true}` 时，
+    /// 在 `finish_reason` 之后追加一帧 `choices: []` + `usage`。
+    ///
+    /// 两条分支都验：不给就不该出现 usage 帧（否则严格解析的客户端会多一帧）；
+    /// 给了就必须出现且数值正确。
+    #[tokio::test]
+    async fn chat_completions_stream_carries_usage_when_requested() {
+        // --- 分支 A：不请求 include_usage → 不该有独立 usage 帧 ---
+        let llm = MockLlm::start_with_usage("好的", Some(fixed_usage())).await;
+        let app_a = app(&llm, compat_with(&["sk-test-1"], Arc::new(NoAudio)));
+        let resp = app_a
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                Some(("authorization", "Bearer sk-test-1")),
+                r#"{"model":"jarvis","stream":true,
+                    "messages":[{"role":"user","content":"你好"}]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(body_bytes(resp).await).unwrap();
+        let frames = parse_sse_frames(&text);
+        assert!(
+            frames.iter().all(|f| f.get("usage").is_none()),
+            "没请求 include_usage 就不该出现 usage 帧: {frames:?}"
+        );
+        // 收尾帧的私有扩展里仍带一份，供不看 stream_options 的老客户端读。
+        let last = frames
+            .iter()
+            .rev()
+            .find(|f| f.get("jarvis").is_some())
+            .expect("应有带 jarvis 的收尾帧");
+        assert_eq!(last["jarvis"]["executed"], false);
+
+        // --- 分支 B：请求 include_usage → 必须有一帧 choices: [] + usage ---
+        let llm2 = MockLlm::start_with_usage("好的", Some(fixed_usage())).await;
+        let app_b = app(&llm2, compat_with(&["sk-test-1"], Arc::new(NoAudio)));
+        let resp2 = app_b
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                Some(("authorization", "Bearer sk-test-1")),
+                r#"{"model":"jarvis","stream":true,
+                    "stream_options":{"include_usage":true},
+                    "messages":[{"role":"user","content":"你好"}]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let text2 = String::from_utf8(body_bytes(resp2).await).unwrap();
+        let frames2 = parse_sse_frames(&text2);
+
+        let usage_frame = frames2
+            .iter()
+            .find(|f| f.get("usage").is_some())
+            .expect("请求了 include_usage 就必须有 usage 帧");
+
+        // 规范要求：独立帧，`choices` 是空数组（不是含 delta 的帧）。
+        assert_eq!(
+            usage_frame["choices"],
+            serde_json::json!([]),
+            "usage 帧的 choices 必须是空数组（官方规范）"
+        );
+        let u = &usage_frame["usage"];
+        assert_eq!(u["prompt_tokens"], 1234);
+        assert_eq!(u["completion_tokens"], 567);
+        assert_eq!(u["total_tokens"], 1801);
+
+        // 顺序：usage 帧必须在 `[DONE]` 之前（客户端按到达顺序读）。
+        let done_at = text2.find("data: [DONE]").expect("应有 [DONE]");
+        let usage_at = text2.find("\"usage\"").expect("应有 usage 键");
+        assert!(usage_at < done_at, "usage 帧必须在 [DONE] 之前");
+    }
+
+    /// 用例 10：`/v1/chat` 自定义端点也带 usage。
+    ///
+    /// 两个入口共用同一份 `run_turn`，所以成本是同一个东西。
+    /// 只在一个端点报、另一个不报，会让按入口分别统计的适配器侧对不上账。
+    #[tokio::test]
+    async fn v1_chat_reports_usage() {
+        let llm = MockLlm::start_with_usage("好的", Some(fixed_usage())).await;
+        let app = app(&llm, compat_with(&[], Arc::new(NoAudio)));
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/chat",
+                None,
+                r#"{"session_id":"s-usage","text":"你好"}"#,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        let u = &v["usage"];
+        assert_eq!(u["prompt_tokens"], 1234, "/v1/chat 也必须报真实用量");
+        assert_eq!(u["completion_tokens"], 567);
+        assert_eq!(u["total_tokens"], 1801);
+        assert_eq!(u["prompt_tokens_details"]["cached_tokens"], 1000);
+        assert_eq!(u["completion_tokens_details"]["reasoning_tokens"], 89);
+    }
+
+    /// 上游不返回 usage → 响应里 `usage` 存在但全 0，且请求本身成功。
+    ///
+    /// 「拿不到就回 0」的可执行证据：键**必须存在**（计量契约的一部分），
+    /// 值是 0（明确的「我不知道」，而不是估算）。
+    #[tokio::test]
+    async fn missing_upstream_usage_reports_zero_but_keeps_key() {
+        let llm = MockLlm::start("好的").await; // 不带 usage
+        let app = app(&llm, compat_with(&["sk-test-1"], Arc::new(NoAudio)));
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                Some(("authorization", "Bearer sk-test-1")),
+                r#"{"model":"jarvis","messages":[{"role":"user","content":"你好"}]}"#,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK, "上游不给 usage 不该让请求失败");
+        let v = body_json(resp).await;
+        assert_eq!(v["choices"][0]["message"]["content"], "好的", "回复照常");
+        assert_eq!(v["usage"]["prompt_tokens"], 0, "拿不到就如实 0，不许估算");
+        assert_eq!(v["usage"]["completion_tokens"], 0);
+        assert_eq!(v["usage"]["total_tokens"], 0);
+        assert!(
+            v["usage"]["prompt_tokens_details"].is_null(),
+            "没有明细时该键不该出现（区别于报了 0）"
+        );
+    }
+
+    /// 把 SSE 响应体解析成帧数组（跳过 `[DONE]`）。
+    ///
+    /// 不用第三方 SSE 库：这里只要「每帧是一条 `data: {json}`」这一条规则，
+    /// 引入一个库反而会掩盖我们自己帧格式的错误。
+    fn parse_sse_frames(text: &str) -> Vec<Value> {
+        text.lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).expect("每一帧都应是合法 JSON"))
+            .collect()
     }
 }

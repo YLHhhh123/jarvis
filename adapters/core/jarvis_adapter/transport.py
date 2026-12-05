@@ -517,9 +517,17 @@ class HttpTransport(BrainTransport):
             session_id = path[len("/v1/session/") :]
             cleared = await self._clear_session(session_id)
             return {"ok": True, "cleared": cleared}
+        if path == "/v1/adapter/register":
+            return await self._adapter_request("POST", path, payload)
+        if path == "/v1/adapters":
+            return await self._adapter_request("GET", path, None)
+        if path.startswith("/v1/adapter/"):
+            return await self._adapter_request("DELETE", path, None)
         raise BrainBadRequest(
             f"HTTP 传输不认识的路径: {path}（可用: POST /v1/chat、"
-            f"GET /v1/health、DELETE /v1/session/{{id}}）"
+            f"GET /v1/health、DELETE /v1/session/{{id}}、"
+            f"POST /v1/adapter/register、GET /v1/adapters、"
+            f"DELETE /v1/adapter/{{id}}）"
         )
 
     # -- /v1/chat ---------------------------------------------------------- #
@@ -630,6 +638,32 @@ class HttpTransport(BrainTransport):
                 return HealthResult.from_payload(_parse_json(body, url))
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise BrainUnavailable(f"探活失败 {url}: {exc}") from exc
+
+    # -- 适配器注册表（/v1/adapter*）---------------------------------------- #
+    #
+    # 三条路径单独分派，不走 `_request_with_retry`：那个循环的返回类型是
+    # `ChatResult`，而这里要的是原始 dict。注册的失败语义也与对话不同 ——
+    # 它**不该重试**（见 `registrar.AdapterRegistrar` 的文档：失败只 warn，
+    # 下一个心跳周期自然会再试一次，那本身就是重试）。
+
+    async def _adapter_request(
+        self, method: str, path: str, payload: Mapping[str, Any] | None
+    ) -> dict:
+        """发一条注册表请求，把三类错误归一化成 ``Brain*`` 子类。"""
+        session = self._get_session()
+        url = f"{self._base_url}{path}"
+        try:
+            async with session.request(
+                method, url, json=payload, timeout=self._timeout
+            ) as resp:
+                body = await resp.text()
+                if resp.status >= 500:
+                    raise BrainServerError(f"{method} {path} 失败 HTTP {resp.status}: {body[:200]}")
+                if resp.status >= 400:
+                    raise BrainBadRequest(f"{method} {path} 失败 HTTP {resp.status}: {body[:200]}")
+                return dict(_parse_json(body, url))
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise BrainUnavailable(f"{method} {path} 失败 {url}: {exc}") from exc
 
     # -- DELETE /v1/session/{id} ------------------------------------------- #
 
@@ -1007,6 +1041,18 @@ class StdioTransport(BrainTransport):
         if path.startswith("/v1/session/"):
             session_id = path[len("/v1/session/") :]
             return await self._cancel(session_id)
+        if path.startswith("/v1/adapter"):
+            # stdio 没有注册表：注册是 HTTP 层的能力。
+            #
+            # # 为什么这里不「静默成功」
+            # ``stdio`` 传输下根本不存在「Nexus 服务端」这个东西 —— 大脑是
+            # 本进程的子进程，没有 HTTP 路由表。此时若返回一个假的成功，
+            # 注册表就永远显示「在线」，而那条路根本没人在看。
+            # 抛出来，让上层按「注册不可用」处理（只 warn，见 registrar）。
+            raise BrainBadRequest(
+                f"stdio 传输不支持适配器注册（{path}）：注册表是 Nexus "
+                f"HTTP 层的能力，请改用 transport = \"http\""
+            )
         raise BrainBadRequest(
             f"stdio 传输不认识的路径: {path}（可用: POST /v1/chat、"
             f"GET /v1/health、DELETE /v1/session/{{id}}）"

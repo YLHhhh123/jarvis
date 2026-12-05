@@ -89,7 +89,7 @@ impl ChatProvider for OpenAiChatProvider {
             .await
     }
 
-    fn model(&self) -> &str {
+    fn model(&self) -> String {
         self.inner.model()
     }
 
@@ -97,7 +97,7 @@ impl ChatProvider for OpenAiChatProvider {
         &self.name
     }
 
-    fn base_url(&self) -> Option<&str> {
+    fn base_url(&self) -> Option<String> {
         Some(self.inner.base_url())
     }
 }

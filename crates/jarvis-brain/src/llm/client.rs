@@ -12,8 +12,11 @@
 //! 所以解析器做成梯级降级，每一级失败都保留原因，最后一级失败必须报错
 //! （绝不返回 `None`/空串 —— 那会让调用方以为「模型说了空」而不是「模型说胡话」）。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use serde::de::DeserializeOwned;
 use tokio::time::sleep;
 use tracing::{debug, warn};
@@ -34,18 +37,121 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// 默认重试次数。只针对网络抖动与 429/5xx，见 [`BrainError::is_retryable`]。
 const DEFAULT_MAX_RETRIES: u32 = 1;
 
+/// `LlmClient` 的可热换部分。
+///
+/// # 为什么要单独抽出来
+///
+/// `model` / `base_url` / `api_key` / 超时 / 重试次数都是**运维时会改**的东西，
+/// 而连接池（`reqwest::Client`）重建代价很大 —— 它内部有 DNS 缓存与
+/// keep-alive 连接池，重建会让所有在途请求失败。
+///
+/// 拆开之后，换配置只是换这几个字符串（外加一个 `Duration` 和一个 `u32`），
+/// 连接池原地不动。读路径走 `ArcSwap::load_full`，无锁、无原子 RMW 争用。
+///
+/// # 为什么用 `Arc` 而不是裸结构体
+///
+/// `ArcSwap` 的语义就是「原子地换一个 `Arc<T>`」。调用方拿到 `Arc<LlmSettings>`
+/// 之后，即使中途有人换了新值，手里这份仍然是**一致**的一整套设置 ——
+/// 不会出现「新 model + 旧 base_url」这种撕裂组合。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmSettings {
+    /// OpenAI 兼容端点。已去掉尾部 `'/'`。
+    pub base_url: String,
+    /// 凭据。空串 = 不带 `Authorization` 头（部分内网网关不校验）。
+    pub api_key: String,
+    /// 模型名。
+    pub model: String,
+    /// 单次请求超时。
+    pub timeout: Duration,
+    /// 可重试错误（网络抖动 / 429 / 5xx）的重试次数。
+    pub max_retries: u32,
+}
+
+impl LlmSettings {
+    /// 构造一份设置，顺带做与 [`LlmClient::new`] 相同的规范化。
+    ///
+    /// `base_url` 去尾部 `'/'` 只在这里做一次：拼端点时再 `trim_end_matches`
+    /// 会让「设置了什么」与「用了什么」变成两件事，热换之后就说不清了。
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+            model: model.into(),
+            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            max_retries: DEFAULT_MAX_RETRIES,
+        }
+    }
+
+    /// 拼出 chat completions 端点。
+    ///
+    /// 兼容两种写法：`http://host/v1` 和 `http://host/v1/chat/completions`。
+    /// 用户配错是常态，与其在文档里写一句「必须包含 /v1」，不如这里容错。
+    pub fn endpoint(&self) -> String {
+        if self.base_url.ends_with("/chat/completions") {
+            self.base_url.clone()
+        } else {
+            format!("{}/chat/completions", self.base_url)
+        }
+    }
+}
+
 /// OpenAI 兼容客户端。
-#[derive(Debug, Clone)]
+///
+/// # 可变与不可变的边界
+///
+/// 不可变：`client`（连接池）、`temperature`、`max_tokens`。
+/// 其中 `temperature` / `max_tokens` 目前仍标 `restart` —— 它们不是运维
+/// 高频修改项，且塞进 `LlmSettings` 会让「热换」这件事的语义扩散到不该扩散的地方。
+///
+/// 可变：`settings`。见 [`LlmSettings`]。
+///
+/// # 克隆语义：**共享**设置，不复制
+///
+/// `settings` 与 `swap_generation` 各自套一层 `Arc`，`Clone` 只加引用计数。
+/// 这是必须的：装配里 `llm.clone()` 出现好几次（主编排器、团队工厂、
+/// 每个智能体），如果克隆时深拷贝一份设置，`update_settings` 只会改到
+/// 其中一个副本 —— 表现是「配置改了，健康检查报新模型，但请求还在用旧模型」，
+/// 也就是热重载**静默失效**。这条语义由
+/// `clone_shares_settings_so_hot_reload_reaches_every_copy` 钉住。
+#[derive(Clone)]
 pub struct LlmClient {
-    base_url: String,
-    api_key: String,
-    model: String,
+    /// 连接池。构造一次，**永不重建**。`reqwest::Client` 的 `Clone`
+    /// 本身就是共享同一个池（内部 `Arc`），所以克隆不会新增连接。
     client: reqwest::Client,
-    timeout: Duration,
+    /// 可热换的设置。读是无锁的。
+    ///
+    /// 外层 `Arc` 让克隆共享同一份 `ArcSwap`；内层 `ArcSwap` 提供
+    /// 无锁读 + 原子替换。
+    settings: Arc<ArcSwap<LlmSettings>>,
+    /// 换设置的次数。同样共享 —— 否则「多字段一次 swap」在副本上没法断言。
+    ///
+    /// 这个计数器存在的唯一理由是让「多字段一起改只 swap 一次」这件事
+    /// **可断言**：只比对最终值证明不了「没有中间态」，比对代数才行。
+    swap_generation: Arc<AtomicU64>,
     /// 采样温度。决策部多数场景要确定性，默认 0.2 而不是 0.7。
     temperature: f32,
     max_tokens: Option<u32>,
-    max_retries: u32,
+}
+
+impl std::fmt::Debug for LlmClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = self.current();
+        f.debug_struct("LlmClient")
+            .field("base_url", &s.base_url)
+            // key 不进日志：它会被 tracing 打到文件里，那是一份长期留存物。
+            .field("api_key_set", &!s.api_key.trim().is_empty())
+            .field("model", &s.model)
+            .field("timeout", &s.timeout)
+            .field("max_retries", &s.max_retries)
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .field("swap_generation", &self.swap_generation())
+            .finish()
+    }
 }
 
 impl LlmClient {
@@ -58,38 +164,74 @@ impl LlmClient {
         api_key: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<Self> {
-        let base_url = base_url.into();
-        let model = model.into();
+        let settings = LlmSettings::new(base_url, api_key, model);
 
-        if base_url.trim().is_empty() {
+        if settings.base_url.trim().is_empty() {
             return Err(BrainError::Config("base_url 不能为空".into()));
         }
-        if model.trim().is_empty() {
+        if settings.model.trim().is_empty() {
             return Err(BrainError::Config("model 不能为空".into()));
         }
 
-        let timeout = Duration::from_secs(DEFAULT_TIMEOUT_SECS);
         let client = reqwest::Client::builder()
-            .timeout(timeout)
-            // 连接超时单独设短一点：连不上就别等满 120s
+            // 连不上就别等满整轮超时。单次请求的超时在 `send_once` 里
+            // 按当时生效的 `LlmSettings::timeout` 逐次设置 —— 超时是
+            // 可热换字段，钉死在 builder 上就换不掉了。
             .connect_timeout(Duration::from_secs(10))
             .build()?;
 
         Ok(Self {
-            // 去掉尾部的 '/'，避免拼出 `//chat/completions`
-            base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: api_key.into(),
-            model,
             client,
-            timeout,
+            settings: Arc::new(ArcSwap::from_pointee(settings)),
+            swap_generation: Arc::new(AtomicU64::new(0)),
             temperature: 0.2,
             max_tokens: None,
-            max_retries: DEFAULT_MAX_RETRIES,
         })
     }
 
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+    /// 热换设置。返回**旧**设置，便于失败回滚。
+    ///
+    /// # 为什么不重建连接池
+    ///
+    /// `reqwest::Client` 内部有 DNS 缓存与 keep-alive 连接池。重建会让
+    /// 所有在途请求失败 —— 换模型不该表现为「正在回答的那条消息断掉」。
+    ///
+    /// 另外它也是「一次 swap 承担多个字段」的落点：调用方把所有 hot 字段
+    /// 收集到**一个** `LlmSettings` 里再调这里，中间态就不会出现。
+    pub fn update_settings(&self, next: LlmSettings) -> Arc<LlmSettings> {
+        self.swap_generation.fetch_add(1, Ordering::SeqCst);
+        self.settings.swap(Arc::new(next))
+    }
+
+    /// 读当前设置（每请求都调一次）。
+    ///
+    /// `load_full` 返回 `Arc<LlmSettings>`：clone 一次引用计数，换来的是
+    /// 调用方手里那份在整轮调用期间不会被换掉。
+    pub fn current(&self) -> Arc<LlmSettings> {
+        self.settings.load_full()
+    }
+
+    /// 已经换过几次设置。测试与 `Debug` 用。
+    pub fn swap_generation(&self) -> u64 {
+        self.swap_generation.load(Ordering::SeqCst)
+    }
+
+    /// 构造期的设置替换：**不**计代数。
+    ///
+    /// # 为什么要区分构造期与运行期
+    ///
+    /// `with_timeout` / `with_max_retries` 是装配期的 builder，它们发生在
+    /// `Orchestrator::new` 之前，没有任何读者能看到中间值。若它们也计数，
+    /// `swap_generation()` 就不再是「热重载发生了几次」的可断言指标 ——
+    /// 而 `config_api` 的「多字段一次 swap」测试正是靠它断言的。
+    fn set_settings_quietly(&self, next: LlmSettings) {
+        self.settings.store(Arc::new(next));
+    }
+
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        let mut s = (*self.current()).clone();
+        s.timeout = timeout;
+        self.set_settings_quietly(s);
         self
     }
 
@@ -103,29 +245,27 @@ impl LlmClient {
         self
     }
 
-    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
-        self.max_retries = max_retries;
+    pub fn with_max_retries(self, max_retries: u32) -> Self {
+        let mut s = (*self.current()).clone();
+        s.max_retries = max_retries;
+        self.set_settings_quietly(s);
         self
     }
 
-    pub fn model(&self) -> &str {
-        &self.model
-    }
-
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
-    /// 拼出 chat completions 端点。
+    /// 当前模型名。
     ///
-    /// 兼容两种写法：`http://host/v1` 和 `http://host/v1/chat/completions`。
-    /// 用户配错是常态，与其在文档里写一句「必须包含 /v1」，不如这里容错。
-    fn endpoint(&self) -> String {
-        if self.base_url.ends_with("/chat/completions") {
-            self.base_url.clone()
-        } else {
-            format!("{}/chat/completions", self.base_url)
-        }
+    /// # 为什么返回 `String` 而不是 `&str`
+    ///
+    /// 值现在住在 `ArcSwap` 里，`&str` 活不过这次调用（`Arc` 会在函数末尾
+    /// 掉引用计数）。返回 `String` 的人体工学损失很小 —— 调用点都是
+    /// 日志、`Debug`、拼提示词，本来就要一份自有的拷贝。
+    pub fn model(&self) -> String {
+        self.current().model.clone()
+    }
+
+    /// 当前端点（规范化后的）。
+    pub fn base_url(&self) -> String {
+        self.current().base_url.clone()
     }
 
     /// 发一次对话，拿回纯文本。
@@ -157,28 +297,42 @@ impl LlmClient {
     }
 
     /// 核心实现：带重试、带 format 降级、返回用量。
+    ///
+    /// # 为什么在入口快照一次 `LlmSettings`
+    ///
+    /// 一次逻辑调用（含它的重试）必须用**同一份**设置。若每次重试都重读，
+    /// 正好在两次重试之间有人换了 `base_url`，这一轮就会「第一次请求打到 A、
+    /// 第二次打到 B」—— 排障时看到的是两台主机的日志，归因成本极高。
+    ///
+    /// 所以热换的生效粒度是「下一次调用」，这正是「换模型不该重启服务」
+    /// 需要的东西，也是最不容易出错的那个粒度。
     async fn chat_raw_with_usage(
         &self,
         messages: &[Message],
         format: Option<ResponseFormat>,
     ) -> Result<(String, crate::stats::LlmUsage)> {
+        let settings = self.current();
         let mut attempt_format = format.clone();
         let mut last_err: Option<BrainError> = None;
         // 重试时用量会累加 —— 失败的请求也计费，不能只记最后一次的
         let mut total = crate::stats::LlmUsage::default();
 
-        for attempt in 0..=self.max_retries {
+        for attempt in 0..=settings.max_retries {
             if attempt > 0 {
                 let backoff = Duration::from_millis(400u64.saturating_mul(1 << (attempt - 1)));
                 debug!(attempt, ?backoff, "LLM 请求重试");
                 sleep(backoff).await;
             }
 
-            match self.send_once(messages, attempt_format.clone()).await {
+            match self
+                .send_once(&settings, messages, attempt_format.clone())
+                .await
+            {
                 Ok((text, usage)) => {
-                    total.prompt_tokens += usage.prompt_tokens;
-                    total.completion_tokens += usage.completion_tokens;
-                    total.reasoning_tokens += usage.reasoning_tokens;
+                    // 用 `add` 而不是逐字段手写：新加 cache_hit_tokens 时
+                    // 手写的那四行最容易漏掉一个，而漏掉的表现是
+                    // 「缓存命中量悄悄少了一半」这种没人会立刻发现的错。
+                    total.add(&usage);
                     return Ok((text, total));
                 }
                 Err(e) => {
@@ -190,7 +344,7 @@ impl LlmClient {
                             continue;
                         }
                     }
-                    if e.is_retryable() && attempt < self.max_retries {
+                    if e.is_retryable() && attempt < settings.max_retries {
                         last_err = Some(e);
                         continue;
                     }
@@ -220,12 +374,14 @@ impl LlmClient {
         messages: &[Message],
         format: Option<ResponseFormat>,
     ) -> Result<String> {
+        // 与 `chat_raw_with_usage` 同样的理由：整轮（含重试）用一份设置。
+        let settings = self.current();
         // 第一轮按要求的 format 走；如果服务端 400（说明它不认这个字段），
         // 第二轮去掉 format 再来 —— 这是「带上但不依赖」的具体实现。
         let mut attempt_format = format.clone();
         let mut last_err: Option<BrainError> = None;
 
-        for attempt in 0..=self.max_retries {
+        for attempt in 0..=settings.max_retries {
             if attempt > 0 {
                 // 指数退避，但决策是交互场景，最多等 2s，不能让用户干等着
                 let backoff = Duration::from_millis(400u64.saturating_mul(1 << (attempt - 1)));
@@ -233,7 +389,10 @@ impl LlmClient {
                 sleep(backoff).await;
             }
 
-            match self.send_once(messages, attempt_format.clone()).await {
+            match self
+                .send_once(&settings, messages, attempt_format.clone())
+                .await
+            {
                 Ok((text, _usage)) => return Ok(text),
                 Err(e) => {
                     // 400 且带了 response_format：大概率是这个字段不被支持
@@ -246,7 +405,7 @@ impl LlmClient {
                         }
                     }
 
-                    if !e.is_retryable() || attempt == self.max_retries {
+                    if !e.is_retryable() || attempt == settings.max_retries {
                         return Err(e);
                     }
                     warn!(error = %e, "LLM 请求失败，判定可重试");
@@ -258,22 +417,32 @@ impl LlmClient {
         Err(last_err.unwrap_or_else(|| BrainError::Orchestration("重试循环异常退出".into())))
     }
 
+    /// 发一次 HTTP 请求。
+    ///
+    /// `settings` 由调用方传入而不是这里 `self.current()`：一轮调用里的
+    /// 所有重试必须打同一个端点、用同一个 model —— 见 `chat_raw_with_usage`。
     async fn send_once(
         &self,
+        settings: &LlmSettings,
         messages: &[Message],
         format: Option<ResponseFormat>,
     ) -> Result<(String, crate::stats::LlmUsage)> {
         let body = ChatRequest {
-            model: self.model.clone(),
+            model: settings.model.clone(),
             messages: messages.to_vec(),
             temperature: Some(self.temperature),
             max_tokens: self.max_tokens,
             response_format: format,
         };
 
-        let mut req = self.client.post(self.endpoint()).json(&body);
-        if !self.api_key.trim().is_empty() {
-            req = req.bearer_auth(&self.api_key);
+        let mut req = self
+            .client
+            .post(settings.endpoint())
+            // 超时可热换，所以在每次请求上设，而不是钉死在连接池 builder 上。
+            .timeout(settings.timeout)
+            .json(&body);
+        if !settings.api_key.trim().is_empty() {
+            req = req.bearer_auth(&settings.api_key);
         }
 
         let resp = req.send().await?;
@@ -303,6 +472,16 @@ impl LlmClient {
             debug!(
                 prompt = usage.prompt_tokens,
                 completion = usage.completion_tokens,
+                reasoning = usage
+                    .completion_tokens_details
+                    .as_ref()
+                    .map(|d| d.reasoning_tokens)
+                    .unwrap_or(0),
+                cached = usage
+                    .prompt_tokens_details
+                    .as_ref()
+                    .map(|d| d.cached_tokens)
+                    .unwrap_or(0),
                 "LLM 用量"
             );
         }
@@ -313,18 +492,38 @@ impl LlmClient {
         // 让它持有统计状态会让「同一个 client 被多个会话共用」时算不清账。
         // 统计归编排器（它知道这次调用属于哪一轮）。
         //
-        // reasoning_tokens 目前恒为 0：`Usage` 里没有这个字段。
-        // sensenova 这类带思维链的模型会在响应里给 `completion_tokens_details`，
-        // 但把它加进类型定义要改 `types.rs`，而那块是「只保留必要字段」的。
-        // 需要统计推理 token 时再扩展，现在先如实记 0（不编数字）。
+        // # 三个「没有就是 0」的分支，逐条写出来
+        //
+        // * 整个 `usage` 字段缺失 —— 有些自建网关、部分本地模型不返回。
+        // * 字段存在但值为 `null` —— serde 的 `Option` 会接成 `None`，落到同一条路。
+        // * 明细子对象缺失（`completion_tokens_details` / `prompt_tokens_details`）
+        //   —— 只有部分模型给，缺失时对应分量如实记 0。
+        //
+        // 三条都不做任何估算。字符数 ÷ 4 之类的近似绝对不写进来：
+        // 客户端可能按 `usage` 计费，估算值会直接算错钱。
         let usage = crate::stats::LlmUsage {
-            prompt_tokens: parsed.usage.as_ref().map(|x| x.prompt_tokens as u64).unwrap_or(0),
+            prompt_tokens: parsed
+                .usage
+                .as_ref()
+                .map(|x| x.prompt_tokens as u64)
+                .unwrap_or(0),
             completion_tokens: parsed
                 .usage
                 .as_ref()
                 .map(|x| x.completion_tokens as u64)
                 .unwrap_or(0),
-            reasoning_tokens: 0,
+            reasoning_tokens: parsed
+                .usage
+                .as_ref()
+                .and_then(|x| x.completion_tokens_details.as_ref())
+                .map(|d| d.reasoning_tokens as u64)
+                .unwrap_or(0),
+            cache_hit_tokens: parsed
+                .usage
+                .as_ref()
+                .and_then(|x| x.prompt_tokens_details.as_ref())
+                .map(|d| d.cached_tokens as u64)
+                .unwrap_or(0),
         };
 
         let content = parsed.into_content()?;
@@ -604,15 +803,312 @@ mod tests {
         assert!(LlmClient::new("http://x/v1", "k", "").is_err());
     }
 
+    // -----------------------------------------------------------------------
+    // LlmSettings + ArcSwap 热换
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn settings_construct_and_normalize() {
+        let s = LlmSettings::new("http://10.0.0.1:3000/v1/", "sk-x", "m1");
+        // 尾部 '/' 在构造时就去掉：拼端点时再 trim 会让「设了什么」
+        // 与「用了什么」变成两件事，热换之后就说不清了。
+        assert_eq!(s.base_url, "http://10.0.0.1:3000/v1");
+        assert_eq!(s.api_key, "sk-x");
+        assert_eq!(s.model, "m1");
+        assert_eq!(s.timeout, Duration::from_secs(DEFAULT_TIMEOUT_SECS));
+        assert_eq!(s.max_retries, DEFAULT_MAX_RETRIES);
+        assert_eq!(
+            s.endpoint(),
+            "http://10.0.0.1:3000/v1/chat/completions"
+        );
+
+        // 已经是完整路径的写法也要能用（同一套容错）。
+        let s2 = LlmSettings::new("http://h/v1/chat/completions", "", "m");
+        assert_eq!(s2.endpoint(), "http://h/v1/chat/completions");
+    }
+
+    #[test]
+    fn update_settings_swaps_and_returns_old() {
+        let c = LlmClient::new("http://a/v1", "k-old", "old-model").unwrap();
+        assert_eq!(c.model(), "old-model");
+        assert_eq!(c.swap_generation(), 0, "构造期不该计数");
+
+        let next = LlmSettings {
+            model: "new-model".into(),
+            base_url: "http://b/v1".into(),
+            ..(*c.current()).clone()
+        };
+        let old = c.update_settings(next);
+
+        assert_eq!(old.model, "old-model", "必须返回旧值，便于回滚");
+        assert_eq!(c.model(), "new-model");
+        assert_eq!(c.base_url(), "http://b/v1");
+        assert_eq!(c.swap_generation(), 1);
+    }
+
+    #[test]
+    fn with_timeout_does_not_count_as_hot_swap() {
+        // builder 是构造期的：不计数，否则「热重载发生了几次」就没法断言。
+        let c = LlmClient::new("http://a/v1", "", "m")
+            .unwrap()
+            .with_timeout(Duration::from_secs(7))
+            .with_max_retries(4);
+        assert_eq!(c.swap_generation(), 0);
+        assert_eq!(c.current().timeout, Duration::from_secs(7));
+        assert_eq!(c.current().max_retries, 4);
+    }
+
+    #[test]
+    fn clone_shares_settings_so_hot_reload_reaches_every_copy() {
+        // 这条守的是装配里 `llm.clone()` 的语义：克隆必须共享同一份设置。
+        // 若 Clone 深拷贝，`update_settings` 只改到其中一个副本，
+        // 表现是「配置改了、健康检查报新模型、请求还在用旧模型」——
+        // 也就是热重载静默失效。
+        let a = LlmClient::new("http://a/v1", "k", "old-model").unwrap();
+        let b = a.clone();
+
+        let mut s = (*a.current()).clone();
+        s.model = "new-model".into();
+        a.update_settings(s);
+
+        assert_eq!(b.model(), "new-model", "克隆必须看到同一份新设置");
+        assert_eq!(b.swap_generation(), 1, "代数也必须共享");
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_are_consistent_under_swap() {
+        // 多线程读 + 中途换设置：每次 load 必须拿到**完整**的一套，
+        // 不允许出现「新 model + 旧 base_url」这种撕裂组合。
+        //
+        // 初始值刻意用 `m-0` / `http://a0/v1`：这样「第 N 代」的两个字段
+        // 带同一个编号，断言只需比对编号，不用为初值写特例。
+        let c = Arc::new(LlmClient::new("http://a0/v1", "k", "m-0").unwrap());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let c = c.clone();
+            let stop = stop.clone();
+            readers.push(tokio::task::spawn_blocking(move || {
+                let mut seen = 0usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let s = c.current();
+                    // 一致性判据：model 与 base_url 的后缀必须属于同一代。
+                    let from_model = s.model.trim_start_matches("m-");
+                    let from_url = s
+                        .base_url
+                        .trim_start_matches("http://a")
+                        .trim_end_matches("/v1");
+                    assert_eq!(from_model, from_url, "读到了撕裂的设置: {s:?}");
+                    seen += 1;
+                }
+                seen
+            }));
+        }
+
+        for i in 1..=50u32 {
+            let next = LlmSettings {
+                model: format!("m-{i}"),
+                base_url: format!("http://a{i}/v1"),
+                ..(*c.current()).clone()
+            };
+            c.update_settings(next);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let mut total = 0;
+        for r in readers {
+            total += r.await.expect("读线程不该 panic");
+        }
+        assert!(total > 0, "读线程应该真的读过");
+        assert_eq!(c.swap_generation(), 50);
+    }
+
+    /// 起一个只回固定 JSON 的本地桩，记录收到的请求体。
+    ///
+    /// 为什么不用 `wiremock` 之类的库：这里只要「收到什么」，
+    /// 引一个 mock 框架会给决策部的依赖树加一坨只为测试存在的东西。
+    async fn mock_llm_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定回环端口");
+        let addr = listener.local_addr().expect("取地址");
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = bodies.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let mut header_end = None;
+                    loop {
+                        let n = match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(p + 4);
+                            break;
+                        }
+                    }
+                    let Some(header_end) = header_end else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let want = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + want {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let all = String::from_utf8_lossy(&buf).to_string();
+                    sink.lock().unwrap().push(all);
+
+                    let body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://{addr}/v1"), bodies)
+    }
+
+    #[tokio::test]
+    async fn model_change_reaches_actual_request() {
+        // 这条是「热重载真的生效」的核心证据。
+        //
+        // 只断言 `current().model` 变了，证明的是「内存里的值变了」，
+        // 不是「请求真的带了新模型」—— 中间隔着 ArcSwap → send_once 构造
+        // body 两层，任何一层读错字段都过。
+        let (base, bodies) = mock_llm_server().await;
+        let c = LlmClient::new(&base, "", "old-model")
+            .unwrap()
+            .with_max_retries(0);
+
+        c.chat(&[Message::user("第一句")]).await.expect("第一轮");
+        assert!(
+            bodies.lock().unwrap()[0].contains("\"model\":\"old-model\""),
+            "初始请求应带 old-model: {}",
+            bodies.lock().unwrap()[0]
+        );
+
+        let mut s = (*c.current()).clone();
+        s.model = "new-model".into();
+        c.update_settings(s);
+
+        c.chat(&[Message::user("第二句")]).await.expect("第二轮");
+        let second = &bodies.lock().unwrap()[1];
+        assert!(
+            second.contains("\"model\":\"new-model\""),
+            "换 model 后请求必须带新值: {second}"
+        );
+        assert!(
+            !second.contains("\"model\":\"old-model\""),
+            "旧模型名不该再出现: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_key_change_reaches_actual_request() {
+        let (base, bodies) = mock_llm_server().await;
+        let c = LlmClient::new(&base, "sk-old-key", "m")
+            .unwrap()
+            .with_max_retries(0);
+
+        c.chat(&[Message::user("一")]).await.expect("第一轮");
+        assert!(
+            bodies.lock().unwrap()[0].contains("Bearer sk-old-key"),
+            "初始请求应带旧 key: {}",
+            bodies.lock().unwrap()[0]
+        );
+
+        let mut s = (*c.current()).clone();
+        s.api_key = "sk-new-key".into();
+        c.update_settings(s);
+
+        c.chat(&[Message::user("二")]).await.expect("第二轮");
+        let second = &bodies.lock().unwrap()[1];
+        assert!(
+            second.contains("Bearer sk-new-key"),
+            "换 key 后请求必须带新 key: {second}"
+        );
+        assert!(
+            !second.contains("sk-old-key"),
+            "旧 key 不该再出现: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn base_url_change_reaches_actual_request() {
+        // 换端点的判据不是「请求带了什么」，而是**请求打到哪**：
+        // 于是起两个桩，各自记录收到了几次。
+        let (base_a, bodies_a) = mock_llm_server().await;
+        let (base_b, bodies_b) = mock_llm_server().await;
+
+        let c = LlmClient::new(&base_a, "", "m")
+            .unwrap()
+            .with_max_retries(0);
+
+        c.chat(&[Message::user("一")]).await.expect("第一轮打到 A");
+        assert_eq!(bodies_a.lock().unwrap().len(), 1);
+        assert_eq!(bodies_b.lock().unwrap().len(), 0, "B 还没被用过");
+
+        let mut s = (*c.current()).clone();
+        s.base_url = base_b.clone();
+        c.update_settings(s);
+
+        c.chat(&[Message::user("二")]).await.expect("第二轮打到 B");
+        assert_eq!(
+            bodies_a.lock().unwrap().len(),
+            1,
+            "换端点后不该再打到旧地址"
+        );
+        assert_eq!(bodies_b.lock().unwrap().len(), 1, "新地址必须收到请求");
+    }
+
     #[test]
     fn endpoint_is_normalized() {
+        // 端点拼装在 `LlmSettings` 上：`LlmClient` 不再自己算一遍，
+        // 否则「设置里存什么」与「请求打到哪」会是两处实现。
         let c = LlmClient::new("http://10.0.0.1:3000/v1/", "", "m").unwrap();
-        assert_eq!(c.endpoint(), "http://10.0.0.1:3000/v1/chat/completions");
+        assert_eq!(
+            c.current().endpoint(),
+            "http://10.0.0.1:3000/v1/chat/completions"
+        );
 
         // 用户直接把完整路径填进来也要能用
-        let c2 =
-            LlmClient::new("http://10.0.0.1:3000/v1/chat/completions", "", "m").unwrap();
-        assert_eq!(c2.endpoint(), "http://10.0.0.1:3000/v1/chat/completions");
+        let c2 = LlmClient::new("http://10.0.0.1:3000/v1/chat/completions", "", "m").unwrap();
+        assert_eq!(
+            c2.current().endpoint(),
+            "http://10.0.0.1:3000/v1/chat/completions"
+        );
     }
 }
 

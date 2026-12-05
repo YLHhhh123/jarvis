@@ -605,8 +605,8 @@ mod tests {
             Ok(serde_json::json!({ "echo": self.chat(messages).await? }))
         }
 
-        fn model(&self) -> &str {
-            &self.model
+        fn model(&self) -> String {
+            self.model.clone()
         }
     }
 

@@ -9,7 +9,7 @@
 pub mod client;
 pub mod types;
 
-pub use client::{parse_json_payload, LlmClient, JSON_ONLY_INSTRUCTION};
+pub use client::{parse_json_payload, LlmClient, LlmSettings, JSON_ONLY_INSTRUCTION};
 pub use types::{
     ChatRequest, ChatResponse, Choice, Message, ResponseFormat, ResponseMessage, Usage,
 };

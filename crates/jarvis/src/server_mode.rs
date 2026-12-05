@@ -402,11 +402,75 @@ struct ChatResponse {
     executed: bool,
     task_id: Option<String>,
     elapsed_ms: u64,
+    /// 本轮累计的 LLM 用量。
+    ///
+    /// # 为什么 `/v1/chat` 也要带
+    ///
+    /// 这个端点与 `/v1/chat/completions` 共用同一份 `run_turn`，
+    /// 也就是说「一轮对话」的成本是同一个东西。只在一个端点报、
+    /// 另一个不报，会让按入口分别统计的适配器侧算出的账对不上。
+    ///
+    /// 字段名与 OpenAI 的 `usage` 一致（`prompt_tokens` /
+    /// `completion_tokens` / `total_tokens`），并在有明细时附带
+    /// `prompt_tokens_details` / `completion_tokens_details` ——
+    /// 适配器不需要为两个端点写两套解析。
+    ///
+    /// **这个键始终存在**（哪怕全 0）：它是计量契约的一部分，
+    /// 不是「可选扩展」。客户端读不到它时会以为服务端不支持计量，
+    /// 而实际上只是这一轮没拿到计数。「全 0 存在」= 明确的「我不知道」。
+    usage: UsageWire,
     /// 本轮委派记录。**没有委派时整键不出现**（不是空数组）——
     /// 与 `jarvis.transcription` 同一条约定：向后兼容靠的是「键不存在」，
     /// 不是「键存在但为空」。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     delegations: Vec<DelegationWire>,
+}
+
+/// `usage` 在 `/v1/chat` 响应里的形状。
+///
+/// 与 `/v1/chat/completions` 的 `usage` **逐字段一致**，
+/// 只是这里是强类型而不是 `serde_json::Value`。
+#[derive(Debug, Serialize)]
+struct UsageWire {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    /// 与 OpenAI 一致：`prompt + completion`（不含 reasoning / cached，
+    /// 那两个是子集，加进来就是重复计数）。
+    total_tokens: u64,
+    /// 缓存命中量。上游没报时整键不出现（区别于「报了 0」）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_tokens_details: Option<CachedTokensWire>,
+    /// 推理 token。上游没报时整键不出现。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completion_tokens_details: Option<ReasoningTokensWire>,
+}
+
+#[derive(Debug, Serialize)]
+struct CachedTokensWire {
+    cached_tokens: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ReasoningTokensWire {
+    reasoning_tokens: u64,
+}
+
+impl From<&jarvis_brain::LlmUsage> for UsageWire {
+    fn from(u: &jarvis_brain::LlmUsage) -> Self {
+        Self {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.total(),
+            // 0 表示「上游没给」。给 `None` 让整键消失，
+            // 客户端因此能区分「这个网关不报缓存」与「这次没命中缓存」。
+            prompt_tokens_details: (u.cache_hit_tokens > 0).then_some(CachedTokensWire {
+                cached_tokens: u.cache_hit_tokens,
+            }),
+            completion_tokens_details: (u.reasoning_tokens > 0).then_some(ReasoningTokensWire {
+                reasoning_tokens: u.reasoning_tokens,
+            }),
+        }
+    }
 }
 
 /// 委派记录在响应里的形状。
@@ -466,6 +530,19 @@ struct HealthResponse {
     /// 而「团队开了没有、有哪几个智能体」是排查「为什么它没有分诊」的第一问。
     #[serde(skip_serializing_if = "Option::is_none")]
     team: Option<String>,
+    /// 已注册且在线的适配器。
+    ///
+    /// # 为什么是 `Option` 而不是空数组
+    ///
+    /// `None`（键不出现）= **一个适配器都没注册过**，与 `Some(vec![])`
+    /// 是同一件事，但前者让「这个版本的后端根本不支持注册表」与
+    /// 「支持但没人接」在响应形状上区分得开 —— 前端判断版本时不必
+    /// 去嗅探别的字段。
+    ///
+    /// 空数组也照发：它表达「注册表在，但此刻一个都不在线」，
+    /// 这比「键不存在」更有信息量（后者会被误读成「后端太旧」）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapters: Option<Vec<crate::adapter_registry::AdapterSummary>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -699,6 +776,20 @@ pub(crate) struct AppState {
     /// 配置文件路径。`None` = 这个进程没从文件读配置（全默认），
     /// 此时 `PATCH` 会拒绝而不是凭空造一个文件。
     pub(crate) config_path: Option<PathBuf>,
+    /// 适配器注册表（进程级一份，所有请求共享）。
+    ///
+    /// # 为什么放在 `AppState` 而不是 `Deps`
+    ///
+    /// `Deps` 的契约是「不含任何可变状态」—— 那是它可以被所有请求
+    /// 无锁共享的前提。注册表**每 30 秒都在变**，塞进去就打破那条约定。
+    /// 放这里与 `sessions` 同级：两者都是「这个进程的运行时状态」。
+    ///
+    /// # 为什么不是 `Option`
+    ///
+    /// 「没有注册表」不是一个合法状态：注册表本身零成本（一张空
+    /// HashMap），给它加 `Option` 只会让每个 handler 多一层
+    /// 「没有就跳过」的分支，而那个分支永远不该执行。
+    pub(crate) adapters: Arc<crate::adapter_registry::AdapterRegistry>,
 }
 
 impl AppState {
@@ -715,6 +806,7 @@ impl AppState {
                 AppConfig::default(),
             )),
             config_path: None,
+            adapters: Arc::new(crate::adapter_registry::AdapterRegistry::new()),
         }
     }
 
@@ -729,7 +821,12 @@ impl AppState {
     /// 里，且 handler 每请求只调一次）。`BrainHandle` 不持有任何独有状态，
     /// 所以这样包出来的句柄与入口层的那个是**同一份**依赖与会话表。
     pub(crate) fn brain(&self) -> crate::ingress::BrainHandle {
+        // 必须把 `state` / `adapters` 换成本进程的那一份：`new()` 造的是
+        // `AppConfig::default()` + 空注册表，与 `AppState` 里的（`PATCH`
+        // 改的、适配器报到的）是两个游标。不换的后果是「页面上改完配置，
+        // 对话那条路还在用默认值」—— 见 `with_shared_state` 的文档。
         crate::ingress::BrainHandle::new(self.deps.clone(), self.sessions.clone())
+            .with_shared_state(self.state.clone(), self.adapters.clone())
     }
 }
 
@@ -753,6 +850,17 @@ pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/chat", post(handle_chat))
         .route("/v1/health", get(handle_health))
+        // 适配器注册表：报到（带心跳）/ 下线 / 列表。
+        //
+        // 三条路径刻意不在 `/v1/config` 的鉴权口径下：适配器注册是
+        // 「自己人报到」，而 `[server.api_keys]` 是给**调用方**用的
+        // 模型 key。让 Python 适配器为了报个心跳去配一个 key，
+        // 只会有两种结果：没人配（于是状态永远是 0）或所有人共用一把
+        // （于是 key 泄漏面从「调模型」扩大到「报在线」）。
+        // 真正的访问控制应该在外层反代上，与 chat 端点同一套。
+        .route("/v1/adapter/register", post(handle_adapter_register))
+        .route("/v1/adapters", get(handle_adapter_list))
+        .route("/v1/adapter/{adapter_id}", axum::routing::delete(handle_adapter_unregister))
         // 配置管理：读 / 元数据 / 局部更新 / 从盘重载。
         //
         // 四个端点共用一份鉴权口径（`authorize_config`）：`[server.api_keys]`
@@ -961,7 +1069,166 @@ async fn handle_health(State(st): State<AppState>) -> Json<HealthResponse> {
         exec_max_concurrent: h.exec_max_concurrent,
         exec_shells: h.exec_shells,
         team: h.team,
+        // 只有**在线**的进 health：过期的条目在界面上等于不存在，
+        // 报出来会让前端重新画一个「幽灵节点」。
+        adapters: Some(
+            st.adapters
+                .list_live()
+                .iter()
+                .map(crate::adapter_registry::AdapterSummary::from)
+                .collect(),
+        ),
     })
+}
+
+// ---------------------------------------------------------------------------
+// 适配器注册表端点
+// ---------------------------------------------------------------------------
+
+/// `POST /v1/adapter/register` 的请求体。
+///
+/// 时间戳**不在请求里**：由服务端填。让适配器报自己的时钟会引入
+/// 「两台机器差 30 秒」这种无解问题，而服务端本来就掌握唯一权威时间。
+#[derive(Debug, Deserialize)]
+struct AdapterRegisterRequest {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    platform: String,
+    /// 显示名。省略时用 `platform` 兜底 —— 适配器漏填不该让它注册失败。
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    voice_input: bool,
+    #[serde(default)]
+    voice_output: bool,
+    #[serde(default)]
+    active_sessions: usize,
+}
+
+/// 一条已上线适配器的信息。
+#[derive(Debug, Serialize)]
+struct AdapterInfoResponse {
+    ok: bool,
+    adapter: crate::adapter_registry::AdapterRegistration,
+    /// 建议的心跳间隔（秒）。服务端说了算，适配器照着发就永远不会过期。
+    ///
+    /// 为什么在响应里回这个值：阈值与间隔必须是**一份**知识。
+    /// 让适配器把 30 秒写死在自己代码里，某天服务端把阈值调到 60 秒，
+    /// 所有适配器都还在按老节奏发 —— 不会坏，但也没人知道该改什么。
+    heartbeat_interval_secs: u64,
+    /// 过期阈值（毫秒）。诊断「为什么我一直被判下线」时第一眼看它。
+    liveness_ttl_ms: i64,
+}
+
+/// `POST /v1/adapter/register`
+///
+/// 幂等：同一个 id 反复调用就是心跳。这是刻意的 —— 适配器不需要区分
+/// 「首次注册」与「续命」，两条路径合成一条，重试逻辑就不用写了。
+async fn handle_adapter_register(
+    State(st): State<AppState>,
+    payload: Result<Json<AdapterRegisterRequest>, JsonRejection>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let Json(req) = match payload {
+        Ok(v) => v,
+        Err(rej) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("请求体不是合法 JSON: {rej}"),
+                "bad_request",
+            )
+            .into_response();
+        }
+    };
+
+    // 校验顺序固定：id → platform → version。
+    // 为什么 id 先：它是主键，缺了它整条记录没有意义；
+    // 而 platform 缺了还能用 id 推，version 缺了只是显示空。
+    if let Err(msg) = crate::adapter_registry::validate_adapter_id(&req.id) {
+        return error_response(StatusCode::BAD_REQUEST, msg, "bad_request").into_response();
+    }
+    if req.platform.trim().is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "platform 不能为空", "bad_request")
+            .into_response();
+    }
+    // version 缺省填 "unknown" 而不是拒绝：一个版本号写错的适配器
+    // 仍然能收消息，为它拒绝注册等于「因为看不到版本所以不显示在线」。
+    let version = if req.version.trim().is_empty() {
+        "unknown".to_string()
+    } else {
+        req.version.trim().to_string()
+    };
+    let display_name = if req.display_name.trim().is_empty() {
+        req.platform.trim().to_string()
+    } else {
+        req.display_name.trim().to_string()
+    };
+
+    let mut reg = crate::adapter_registry::AdapterRegistration::new(
+        req.id.trim(),
+        req.platform.trim(),
+        display_name,
+        version,
+    );
+    reg.voice_input = req.voice_input;
+    reg.voice_output = req.voice_output;
+    reg.active_sessions = req.active_sessions;
+
+    let saved = st.adapters.register(reg);
+    tracing::debug!(
+        adapter = %saved.id,
+        platform = %saved.platform,
+        sessions = saved.active_sessions,
+        "适配器心跳"
+    );
+
+    Json(AdapterInfoResponse {
+        ok: true,
+        adapter: saved,
+        heartbeat_interval_secs: crate::adapter_registry::DEFAULT_HEARTBEAT_SECS,
+        liveness_ttl_ms: crate::adapter_registry::LIVENESS_TTL_MS,
+    })
+    .into_response()
+}
+
+/// `DELETE /v1/adapter/{id}`
+///
+/// 不存在的 id 回 `200 + removed:false`（不是 404）：与
+/// `DELETE /v1/session/{id}` 的 `cleared: 0` 同一条口径 —— 下线是幂等的，
+/// 适配器重启后重放一次不该收到错误。
+async fn handle_adapter_unregister(
+    State(st): State<AppState>,
+    Path(adapter_id): Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let removed = st.adapters.unregister(&adapter_id);
+    info!(adapter = %adapter_id, removed, "适配器下线");
+    Json(serde_json::json!({ "ok": true, "id": adapter_id, "removed": removed }))
+        .into_response()
+}
+
+/// `GET /v1/adapters`：列出所有**在线**适配器（带完整字段）。
+///
+/// 与 health 的差别只在「详略」：这里是给连线图节点用的，
+/// 所以要 `last_seen_ms` / `active_sessions` / `registered_at_ms`；
+/// health 是每 10 秒轮询一次的探活，只要身份卡。
+///
+/// 响应里同时回 `ttl_ms` 与 `heartbeat_interval_secs`：前端据此告诉用户
+/// 「这个适配器还有 N 秒不发心跳就会变灰」，比干巴巴一个列表有用。
+async fn handle_adapter_list(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let live = st.adapters.list_live();
+    Json(serde_json::json!({
+        "ok": true,
+        "count": live.len(),
+        "adapters": live,
+        "liveness_ttl_ms": crate::adapter_registry::LIVENESS_TTL_MS,
+        "heartbeat_interval_secs": crate::adapter_registry::DEFAULT_HEARTBEAT_SECS,
+    }))
 }
 
 async fn handle_clear(
@@ -1092,6 +1359,9 @@ async fn handle_chat(
             executed: r.outcome.executed,
             task_id: r.outcome.task_id,
             elapsed_ms,
+            // 与 `/v1/chat/completions` 同一个来源：`TurnOutcome.usage`，
+            // 都是上游真实计数逐层累加的结果。上游不给就如实全 0，不估算。
+            usage: UsageWire::from(&r.outcome.usage),
             delegations: r.delegations.iter().map(DelegationWire::from).collect(),
         })
         .into_response(),
@@ -1266,11 +1536,40 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK);
         let fields = v["fields"].as_array().expect("fields 必须是数组");
         assert!(!fields.is_empty());
+
+        // 逐字段断言 reload 级别，而不是只挑一个看。
+        //
+        // 为什么：`llm.model` 现在是真的 hot（`ArcSwap<LlmSettings>`），
+        // 而 `llm.temperature` 仍是 restart。只断言一个字段的话，
+        // 「把某个字段误标成 hot」这类回归永远抓不到 —— 线上表现是
+        // 运维改完配置，页面报绿色，实际请求还在用旧值。
+        let want = [
+            ("llm.model", "hot"),
+            ("llm.base_url", "hot"),
+            ("llm.api_key", "hot"),
+            ("llm.timeout_seconds", "hot"),
+            ("llm.max_retries", "hot"),
+            ("llm.temperature", "restart"),
+            ("llm.max_tokens", "restart"),
+            ("team.max_delegations", "hot"),
+            ("server.bind", "restart"),
+        ];
+        for (p, expected) in want {
+            let f = fields
+                .iter()
+                .find(|f| f["path"] == serde_json::json!(p))
+                .unwrap_or_else(|| panic!("schema 缺字段 {p}"));
+            assert_eq!(
+                f["reload"],
+                serde_json::json!(expected),
+                "{p} 的 reload 标注不符"
+            );
+        }
+
         let model = fields
             .iter()
             .find(|f| f["path"] == "llm.model")
             .expect("schema 必须含 llm.model");
-        assert_eq!(model["reload"], "restart");
         assert_eq!(model["current"], "file-model");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1470,6 +1769,7 @@ pub(crate) mod tests {
             sessions: handle.sessions().clone(),
             state: handle.state().clone(),
             config_path: handle.config_path().cloned(),
+            adapters: handle.adapters().clone(),
         };
         let app = router(state);
 
@@ -1654,6 +1954,14 @@ pub(crate) mod tests {
 
         pub(crate) fn request_bodies(&self) -> Vec<String> {
             self.bodies.lock().unwrap().clone()
+        }
+
+        /// 桩的端点（`http://127.0.0.1:PORT/v1`）。
+        ///
+        /// 热重载的夹具要用它构造一份「与客户端一致」的配置，
+        /// 否则配置与 `LlmClient` 初值分叉，就造出了装配不会产生的状态。
+        pub(crate) fn base_url(&self) -> &str {
+            &self.base_url
         }
 
         fn client(&self) -> Arc<jarvis_brain::LlmClient> {
@@ -2586,5 +2894,610 @@ pub(crate) mod tests {
         // 串行执行 → 两次请求里必有一次带上了「第一句」作为历史
         let with_history = bodies.iter().filter(|b| b.contains("第一句")).count();
         assert!(with_history >= 1, "同会话的两轮不该互相覆盖");
+    }
+
+    // -----------------------------------------------------------------------
+    // 适配器注册表端点
+    // -----------------------------------------------------------------------
+
+    /// 造一个「时钟可拨」的 `AppState` —— 过期测试不能真等 90 秒。
+    fn adapter_state() -> (AppState, Arc<crate::adapter_registry::ManualClock>) {
+        use crate::adapter_registry::Clock;
+        let clock = Arc::new(crate::adapter_registry::ManualClock::default());
+        let mut state = AppState::for_test(cfg_deps(), Arc::new(Sessions::new(8, IDLE_TTL_MS)));
+        state.adapters = Arc::new(crate::adapter_registry::AdapterRegistry::with_clock(
+            clock.clone(),
+        ));
+        (state, clock)
+    }
+
+    /// 直接读时钟（`Clock` trait 只在模块内 import 一次）。
+    fn now_of(clock: &crate::adapter_registry::ManualClock) -> i64 {
+        use crate::adapter_registry::Clock;
+        clock.now_ms()
+    }
+
+    fn post_json(uri: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn delete_req(uri: &str) -> Request<Body> {
+        Request::builder()
+            .method("DELETE")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// 一条合法的注册体（字段名与 Python 侧 `registrar.py` 完全一致）。
+    const QQ_REG: &str = r#"{
+        "id":"qq-main","platform":"qq","display_name":"QQ 主号",
+        "version":"2.0.0","voice_input":true,"voice_output":true,
+        "active_sessions":4
+    }"#;
+
+    /// 7. `POST /v1/adapter/register` 回 200，并带回服务端时间戳与阈值。
+    #[tokio::test]
+    async fn adapter_register_returns_200_with_timestamps() {
+        let (state, clock) = adapter_state();
+        let app = router(state);
+
+        let resp = app
+            .oneshot(post_json("/v1/adapter/register", QQ_REG))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["adapter"]["id"], "qq-main");
+        assert_eq!(v["adapter"]["platform"], "qq");
+        assert_eq!(v["adapter"]["display_name"], "QQ 主号");
+        assert_eq!(v["adapter"]["version"], "2.0.0");
+        assert_eq!(v["adapter"]["voice_input"], true);
+        assert_eq!(v["adapter"]["voice_output"], true);
+        assert_eq!(v["adapter"]["active_sessions"], 4);
+        // 时间戳由服务端填（请求里没给）。
+        assert_eq!(
+            v["adapter"]["last_seen_ms"],
+            serde_json::json!(now_of(&clock))
+        );
+        assert_eq!(
+            v["adapter"]["registered_at_ms"],
+            serde_json::json!(now_of(&clock))
+        );
+        // 阈值与间隔必须回给适配器，否则它会自己写死一个值。
+        assert_eq!(v["heartbeat_interval_secs"], 30);
+        assert_eq!(v["liveness_ttl_ms"], 90_000);
+    }
+
+    /// 8. 缺必填字段（id / platform）回 400，且带契约形状的错误码。
+    #[tokio::test]
+    async fn adapter_register_missing_fields_is_400() {
+        let (state, _clock) = adapter_state();
+        let app = router(state);
+
+        // 缺 id
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/adapter/register",
+                r#"{"platform":"qq"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(resp).await;
+        assert_eq!(v["code"], "bad_request");
+        assert!(v["error"].as_str().unwrap().contains("id"));
+
+        // 缺 platform
+        let resp = app
+            .clone()
+            .oneshot(post_json("/v1/adapter/register", r#"{"id":"x"}"#))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(resp).await["code"], "bad_request");
+
+        // 非法 id（带斜杠会污染 URL 路径）
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/adapter/register",
+                r#"{"id":"a/b","platform":"qq"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // body 根本不是 JSON
+        let resp = app
+            .oneshot(post_json("/v1/adapter/register", "not json"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// 9. `GET /v1/adapters` 返回在线列表 + 计数。
+    #[tokio::test]
+    async fn adapter_list_returns_registered_adapters() {
+        let (state, _clock) = adapter_state();
+        let app = router(state);
+
+        let _ = app
+            .clone()
+            .oneshot(post_json("/v1/adapter/register", QQ_REG))
+            .await
+            .unwrap();
+        let _ = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/adapter/register",
+                r#"{"id":"tg-bot","platform":"telegram","version":"1.0.0"}"#,
+            ))
+            .await
+            .unwrap();
+
+        let (status, v) = get_json(app, "/v1/adapters", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["count"], 2);
+        let arr = v["adapters"].as_array().expect("adapters 应是数组");
+        // 按 id 排序：`qq-main` < `tg-bot`。
+        assert_eq!(arr[0]["id"], "qq-main");
+        assert_eq!(arr[1]["id"], "tg-bot");
+        // 精简字段之外的完整字段也要在（这是给连线图节点用的）。
+        assert!(arr[1]["last_seen_ms"].is_number());
+        assert!(arr[1]["registered_at_ms"].is_number());
+        // display_name 缺省时用 platform 兜底，而不是空串。
+        assert_eq!(arr[1]["display_name"], "telegram");
+        // version 缺省时不是空串。
+        assert_eq!(arr[1]["version"], "1.0.0");
+    }
+
+    /// 10. DELETE 之后列表少一个；重复 DELETE 仍 200 且 `removed:false`。
+    #[tokio::test]
+    async fn adapter_delete_removes_from_list() {
+        let (state, _clock) = adapter_state();
+        let app = router(state);
+
+        let _ = app
+            .clone()
+            .oneshot(post_json("/v1/adapter/register", QQ_REG))
+            .await
+            .unwrap();
+        let (_, v) = get_json(app.clone(), "/v1/adapters", None).await;
+        assert_eq!(v["count"], 1);
+
+        let resp = app
+            .clone()
+            .oneshot(delete_req("/v1/adapter/qq-main"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["removed"], true);
+        assert_eq!(v["id"], "qq-main");
+
+        let (_, v) = get_json(app.clone(), "/v1/adapters", None).await;
+        assert_eq!(v["count"], 0, "下线后列表应少一个");
+
+        // 幂等：再删一次不是 404。
+        let resp = app
+            .oneshot(delete_req("/v1/adapter/qq-main"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["removed"], false);
+    }
+
+    /// 11. `health.adapters` 反映真实注册（且只带精简字段）。
+    #[tokio::test]
+    async fn health_adapters_reflect_registry() {
+        let (state, _clock) = adapter_state();
+        let app = router(state);
+
+        // 没注册时是**空数组**而不是缺键：空数组表达「注册表在，但没人接」，
+        // 比缺键（会被误读成「后端太旧」）更有信息量。
+        let (_, v) = get_json(app.clone(), "/v1/health", None).await;
+        assert_eq!(v["adapters"], serde_json::json!([]));
+
+        let _ = app
+            .clone()
+            .oneshot(post_json("/v1/adapter/register", QQ_REG))
+            .await
+            .unwrap();
+
+        let (status, v) = get_json(app, "/v1/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let arr = v["adapters"].as_array().expect("adapters 应是数组");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], "qq-main");
+        assert_eq!(arr[0]["voice_output"], true);
+        // 精简：不要把时间戳与会话数塞进每 10 秒一轮的探活里。
+        assert!(arr[0].get("last_seen_ms").is_none());
+        assert!(arr[0].get("active_sessions").is_none());
+    }
+
+    /// 12. 心跳刷新；拨过 90 秒之后 health 与列表都不再报它。
+    #[tokio::test]
+    async fn adapters_expire_after_ttl_without_heartbeat() {
+        let (state, clock) = adapter_state();
+        let app = router(state);
+
+        let _ = app
+            .clone()
+            .oneshot(post_json("/v1/adapter/register", QQ_REG))
+            .await
+            .unwrap();
+
+        // 89.999 秒：还活着。
+        clock.advance(crate::adapter_registry::LIVENESS_TTL_MS - 1);
+        let (_, v) = get_json(app.clone(), "/v1/health", None).await;
+        assert_eq!(v["adapters"].as_array().unwrap().len(), 1);
+
+        // 再过 2 毫秒：越过 90 秒阈值，两个端点同时不再报它。
+        clock.advance(2);
+        let (_, v) = get_json(app.clone(), "/v1/health", None).await;
+        assert_eq!(v["adapters"].as_array().unwrap().len(), 0, "过期后 health 不该再报");
+        let (_, v) = get_json(app.clone(), "/v1/adapters", None).await;
+        assert_eq!(v["count"], 0, "过期后列表不该再报");
+
+        // 补一次心跳就回来了 —— 这正是「崩溃后重启会自动恢复」的路径。
+        let _ = app
+            .clone()
+            .oneshot(post_json("/v1/adapter/register", QQ_REG))
+            .await
+            .unwrap();
+        let (_, v) = get_json(app, "/v1/adapters", None).await;
+        assert_eq!(v["count"], 1, "心跳应让它重新上线");
+    }
+
+    /// 额外：注册表是**进程级一份**，HTTP 请求之间共享。
+    #[tokio::test]
+    async fn registry_is_shared_across_requests() {
+        let (state, _clock) = adapter_state();
+        let registry = state.adapters.clone();
+        let app = router(state);
+
+        let _ = app
+            .oneshot(post_json("/v1/adapter/register", QQ_REG))
+            .await
+            .unwrap();
+        // 绕过 HTTP 直接查同一张表：说明 handler 用的就是 `AppState` 那份，
+        // 而不是每次请求新建一个。
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.list_live()[0].id, "qq-main");
+    }
+
+    // -----------------------------------------------------------------------
+    // llm.* 热重载的端到端验证
+    //
+    // 这一组守的是「配置真的生效」，而不是「字段变了」。
+    // 只断言 `GET /v1/config` 返回新值，证明的是文件/快照层面；
+    // 中间还隔着 ConfigApi → ArcSwap<LlmSettings> → send_once 构造请求体
+    // 三层，任何一层读错字段都过。所以这里断言的是**桩服务器收到的请求体**。
+    // -----------------------------------------------------------------------
+
+    /// 造一个「PATCH 能真改到运行时」的 `AppState`。
+    ///
+    /// 与 `test_deps` 的差别只有两点，其余逐字相同：
+    /// 1. 把 `LlmClient` 的 `Arc` 留一份出来（热重载的改写目标）；
+    /// 2. 配置快照与客户端初值**一致**，并把 llm 钩子挂上。
+    ///
+    /// 第 2 点是硬要求：`apply_llm_hot` 从「合并后的配置」取全部五个字段
+    /// （保证一次 swap 内同源、无竞态），前提就是「配置即事实来源」——
+    /// 与 `assemble` 的构造方式一致。夹具若让两者分叉，就会造出装配
+    /// 永远不会产生的状态。
+    fn llm_hot_state(
+        llm: &MockLlm,
+    ) -> (AppState, PathBuf, Arc<jarvis_brain::LlmClient>) {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-llm-hot-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("jarvis.toml");
+
+        // `MockLlm::client()` 自带 model="mock" / 空 key，配置照抄它。
+        let client = llm.client();
+        let endpoint = llm.base_url();
+        let cfg = crate::config_file::from_toml_str(&format!(
+            "[llm]\nbase_url = \"{endpoint}\"\napi_key = \"\"\nmodel = \"mock\"\n"
+        ))
+        .expect("测试配置应合法");
+        std::fs::write(
+            &path,
+            format!(
+                "[llm]\nbase_url = \"{endpoint}\"\napi_key = \"\"\nmodel = \"mock\"\n"
+            ),
+        )
+        .expect("写初始配置");
+
+        let executor: Arc<dyn TaskExecutor> = MockExec::new();
+        let orch = Orchestrator::new(client.clone(), executor, OrchestratorConfig::default());
+
+        // 与 `test_deps` 逐字段相同，只把 `orch` 换成挂在同一个 `LlmClient`
+        // 上的那一份。不直接改 `test_deps` 的产物：`Deps` 不是 `Clone`，
+        // 而且那些字段本来就是「启动期定死的只读约定」，复制一份语义更清楚。
+        let deps = Deps {
+            orch: Arc::new(orch),
+            exec: None,
+            persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
+            evolve_cfg: jarvis_brain::EvolveConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            guard: jarvis_brain::Guard::default(),
+            reflector: None,
+            model: "mock-model".to_string(),
+            persona_id: "main".to_string(),
+            applied: crate::config_file::AppliedFacts::default(),
+            openai: Arc::new(crate::openai_compat::CompatState {
+                api_keys: Vec::new(),
+                chat_model: "mock-model".to_string(),
+                stt_model: String::new(),
+                tts_model: String::new(),
+                tts_voice: String::new(),
+                audio: Arc::new(crate::openai_compat::NoAudio),
+                stt_router: None,
+                stream_delay: std::time::Duration::ZERO,
+            }),
+            team: None,
+            team_summary: None,
+        };
+
+        let state = Arc::new(crate::config_api::ReloadableState::new(cfg));
+        state.attach_llm(client.clone());
+
+        let mut st = AppState::for_test(Arc::new(deps), Arc::new(Sessions::new(8, IDLE_TTL_MS)));
+        st.state = state;
+        st.config_path = Some(path.clone());
+        (st, path, client)
+    }
+
+    /// 改 model → 下一次真实请求带新 model。
+    #[tokio::test]
+    async fn model_change_reaches_actual_request() {
+        let llm = MockLlm::start().await;
+        let (state, path, _client) = llm_hot_state(&llm);
+        let app = router(state);
+
+        // 第一轮：用初始 model。
+        let resp = app
+            .clone()
+            .oneshot(post_chat(
+                "/v1/chat",
+                r#"{"session_id":"hot-1","text":"第一句","user_id":"1","platform":"qq"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let bodies = llm.request_bodies();
+            assert_eq!(bodies.len(), 1, "应恰好调用一次模型");
+            assert!(
+                bodies[0].contains("\"model\":\"mock\""),
+                "初始请求应带初始 model: {}",
+                bodies[0]
+            );
+        }
+
+        // PATCH llm.model。
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"llm.model":"brand-new-model"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert!(
+            v["applied"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x == "llm.model"),
+            "llm.model 必须进 applied（有活的客户端时它就是 hot）: {v}"
+        );
+        assert!(
+            !v["needs_restart"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x == "llm.model"),
+            "有活的客户端时不该要求重启: {v}"
+        );
+
+        // 第二轮：请求体里必须是新 model —— 这是「真的生效」的唯一证据。
+        let resp = app
+            .oneshot(post_chat(
+                "/v1/chat",
+                r#"{"session_id":"hot-2","text":"第二句","user_id":"1","platform":"qq"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let bodies = llm.request_bodies();
+        assert_eq!(bodies.len(), 2, "第二轮也要真的发请求");
+        assert!(
+            bodies[1].contains("\"model\":\"brand-new-model\""),
+            "换 model 后真实请求必须带新值: {}",
+            bodies[1]
+        );
+        assert!(
+            !bodies[1].contains("\"model\":\"mock\""),
+            "旧 model 不该再出现在请求里: {}",
+            bodies[1]
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 改 api_key → 下一次真实请求带新 Authorization。
+    #[tokio::test]
+    async fn api_key_change_reaches_actual_request() {
+        let llm = MockLlm::start().await;
+        let (state, path, _client) = llm_hot_state(&llm);
+        let app = router(state);
+
+        app.clone()
+            .oneshot(post_chat(
+                "/v1/chat",
+                r#"{"session_id":"k1","text":"一","user_id":"1","platform":"qq"}"#,
+            ))
+            .await
+            .unwrap();
+        {
+            let bodies = llm.request_bodies();
+            assert!(
+                !bodies[0].contains("Authorization:"),
+                "初始空 key 不该带 Authorization 头: {}",
+                bodies[0]
+            );
+        }
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"llm.api_key":"sk-hot-reloaded"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        app.oneshot(post_chat(
+            "/v1/chat",
+            r#"{"session_id":"k2","text":"二","user_id":"1","platform":"qq"}"#,
+        ))
+        .await
+        .unwrap();
+
+        let bodies = llm.request_bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(
+            bodies[1].contains("Bearer sk-hot-reloaded"),
+            "换 key 后请求必须带新 key: {}",
+            bodies[1]
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 多字段一起 PATCH → 只 swap 一次，且第二轮请求同时带新 model 与新 key。
+    #[tokio::test]
+    async fn multi_field_patch_swaps_once_and_all_take_effect() {
+        let llm = MockLlm::start().await;
+        let (state, path, client) = llm_hot_state(&llm);
+        let app = router(state);
+        let before = client.swap_generation();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"llm.model":"combo-model","llm.api_key":"sk-combo"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+
+        assert_eq!(
+            client.swap_generation(),
+            before + 1,
+            "两个字段必须合并成一次 swap，否则读者会看到中间态"
+        );
+        assert_eq!(
+            v["applied"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|x| x.as_str().unwrap().starts_with("llm."))
+                .count(),
+            2,
+            "两个字段都要逐个进 applied: {v}"
+        );
+
+        app.oneshot(post_chat(
+            "/v1/chat",
+            r#"{"session_id":"c1","text":"组合","user_id":"1","platform":"qq"}"#,
+        ))
+        .await
+        .unwrap();
+
+        let bodies = llm.request_bodies();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("\"model\":\"combo-model\""),
+            "新 model 必须进请求: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[0].contains("Bearer sk-combo"),
+            "新 key 必须进请求: {}",
+            bodies[0]
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `GET /v1/health` 报的模型名也必须跟着变。
+    ///
+    /// `/v1/health` 读的是 `Deps.model`（启动期写死的字符串），而热重载
+    /// 改的是 `LlmClient`。这条测试刻意**不**要求 health 跟着变 ——
+    /// 它就是把「health 报的是启动值」这件事钉住，避免有人误以为那里
+    /// 是实时口径。真正的实时口径是请求体，由上面三条覆盖。
+    #[tokio::test]
+    async fn health_still_reports_startup_model_after_hot_swap() {
+        let llm = MockLlm::start().await;
+        let (state, path, _client) = llm_hot_state(&llm);
+        let app = router(state);
+
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"llm.model":"after-swap"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let (status, v) = get_json(app, "/v1/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            v["model"], "mock-model",
+            "health 报的是 Deps 里的启动值，不是 LlmClient 的实时值"
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

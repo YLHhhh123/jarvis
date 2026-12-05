@@ -12,27 +12,48 @@
 //! 本模块对外暴露的 `reload` 标注（`hot` / `restart`）是**实测结论**，
 //! 不是设计愿望。判定标准只有一条：改完之后，**下一次请求是否真的用新值**。
 //!
-//! 这条标准把大部分字段挡在了 `restart` 里，原因是本仓库的运行时结构：
+//! 两类字段真的能热换：
 //!
-//! - `LlmClient` 的 `base_url` / `api_key` / `model` 是构造时的不可变字段，
-//!   它被 `Arc` 装进 `Orchestrator.chat`（`Arc<dyn ChatProvider>`），
-//!   `Orchestrator` 没有任何 setter。改配置换不掉已经在跑的那个客户端。
-//! - `OrchestratorConfig`（`[brain.fallback]` 的去处）同理：装配时按值拷进去，
+//! - **`llm.*` 的五个字段**（`base_url` / `model` / `api_key` /
+//!   `timeout_seconds` / `max_retries`）。它们的去处是
+//!   [`jarvis_brain::llm::LlmSettings`]，住在 `LlmClient` 内部的
+//!   `ArcSwap` 上 —— 读路径无锁，写路径是一次原子指针替换。
+//!   `reqwest::Client`（连接池）**不重建**：它内部有 DNS 缓存与
+//!   keep-alive 连接，重建会让所有在途请求失败，而「换模型」不该
+//!   表现为「正在回答的那条消息断掉」。
+//! - **`team.max_delegations`**：它落在
+//!   [`jarvis_brain::team::DelegationBudget`] 的 `AtomicUsize` 上，
+//!   `Supervisor::budget()` 暴露出 `&Arc<DelegationBudget>`，`set_max` 是
+//!   `&self` 方法。
+//!
+//! 剩下的字段仍是 `restart`，原因各不相同：
+//!
+//! - `llm.temperature` / `llm.max_tokens`：它们也在 `LlmClient` 上，但住在
+//!   不可变字段里（不在 `LlmSettings` 内）。把它们挪进设置包是可行的，
+//!   但那会扩大「热换」的语义边界 —— 采样参数变更通常是**为了复现**
+//!   一个行为，重启本来就是想要的隔离手段。
+//! - `embedding.*`：`EmbeddingClient` 没有对应的可变载体。
+//! - `OrchestratorConfig`（`[brain.fallback]` 的去处）：装配时按值拷进去，
 //!   只有 `config()` 只读访问器。
 //! - `exec.allowed_commands` / `exec.max_concurrent` 变成了 `jarvis exec`
 //!   **子进程的命令行参数**，子进程不重启就换不掉。
 //! - `memory.db_path` / `memory.index_path` 对应的 SQLite 连接与向量索引
 //!   已经打开，换路径等于要求它们支持热迁移。
 //!
-//! 唯一真正能热换的是 `team.max_delegations`：它落在
-//! [`jarvis_brain::team::DelegationBudget`] 的 `AtomicUsize` 上，
-//! `Supervisor::budget()` 暴露出 `&Arc<DelegationBudget>`，`set_max` 是
-//! `&self` 方法。所以这一项被标成 `hot`，并且 `apply_live` 里真的去 `store`。
-//!
 //! 换句话说：**表里写 `hot` 的字段，`apply_live` 一定动过运行时对象；
 //! 没动过的一律老实写 `restart`。** 宁可让前端看到一个「需要重启」的灰条，
 //! 也不要在 `applied` 里报一个实际没生效的字段 —— 那种谎言的代价是
 //! 用户改完配置以为生效了，然后花两小时排查「为什么模型没变」。
+//!
+//! # 多字段一起改：一次 swap，不留中间态
+//!
+//! `PATCH {"llm.model":"x","llm.base_url":"y"}` 如果按字段逐个应用，中间会
+//! 出现「新 model + 旧 base_url」—— 那一刻发出的请求会打到旧端点却报新模型名，
+//! 排障时几乎无法归因（日志里两条记录都对，只是不属于同一次配置）。
+//!
+//! 所以 [`apply_live`] 先**收集**全部 hot 字段，再由
+//! [`apply_hot_fields`] 组装成**一个** `LlmSettings` 并只 `swap` 一次。
+//! `LlmClient::swap_generation` 让这件事可断言：多字段改一次的代数只 +1。
 //!
 //! # 写回会丢注释
 //!
@@ -51,7 +72,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use arc_swap::ArcSwap;
 use serde_json::{json, Value};
 
@@ -85,14 +106,23 @@ pub struct ReloadableState {
     /// 没有锁、没有原子 RMW 争用，热路径上开销接近一次指针读。
     config: ArcSwap<AppConfig>,
     /// 运行时钩子。`None` = 没有长驻服务可通知。
-    live: Mutex<Option<Arc<LiveTargets>>>,
+    ///
+    /// # 为什么不是 `Arc<LiveTargets>`
+    ///
+    /// 钩子是**逐步挂上**的：`serve` 装配完先挂预算，拿到 `LlmClient` 之后
+    /// 再挂 LLM。若内部是 `Arc<LiveTargets>`，后挂的那一项要么需要
+    /// `Arc::get_mut`（要求唯一持有，实际不可能），要么得整体替换 ——
+    /// 整体替换意味着先挂的会被覆盖掉，于是「改预算」在某次 `attach_llm`
+    /// 之后突然变成需要重启。用可变的 `Option<LiveTargets>` + 每次读取
+    /// 克隆一份，就没有这个问题（克隆的是几个 `Arc`，代价可以忽略）。
+    live: Mutex<Option<LiveTargets>>,
 }
 
 /// 能够被「就地改写」的运行时对象。
 ///
 /// 这里只放**确实有 `&self` 改写方法**的东西。写进来的每一行都意味着
 /// 对应的配置项可以标 `hot`；写不进来就说明它只能 `restart`。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct LiveTargets {
     /// 委派预算。`[team] max_delegations` 的去处。
     ///
@@ -100,12 +130,27 @@ pub struct LiveTargets {
     /// 见 `Supervisor::budget()` 的文档：handler 记到 A、响应从 B 读
     /// 是「委派发生了但响应里没有」的根因。我们必须改同一份。
     pub delegation_budget: Option<Arc<jarvis_brain::team::DelegationBudget>>,
+    /// 主对话的 LLM 客户端。`[llm]` 那五个 hot 字段的去处。
+    ///
+    /// # 为什么是 `Arc<LlmClient>` 而不是 `Arc<dyn ChatProvider>`
+    ///
+    /// `update_settings` 是 `LlmClient` 自己的方法（连接池是它的私有字段），
+    /// trait 上没有 —— 也不该有：`ChatProvider` 是「能对话」这条能力契约，
+    /// 「换端点」是 OpenAI 兼容实现特有的运维动作。让 mock / 本地模型也去
+    /// 实现一个 `update_settings` 只会让它们多一个永远报错的空方法。
+    ///
+    /// `Orchestrator` 内部拿的是 `Arc<dyn ChatProvider>`，但它与这里这份
+    /// `Arc<LlmClient>` 指向**同一个对象**（`Orchestrator::new` 里做的是
+    /// unsize 转换，不复制）。所以改这里的设置，编排器下一次请求就看到新值 ——
+    /// 这正是「换模型不重启」的落点。
+    pub llm: Option<Arc<jarvis_brain::LlmClient>>,
 }
 
 impl std::fmt::Debug for LiveTargets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveTargets")
             .field("delegation_budget", &self.delegation_budget.is_some())
+            .field("llm", &self.llm.is_some())
             .finish()
     }
 }
@@ -135,14 +180,49 @@ impl ReloadableState {
 
     /// 挂上运行时钩子。`serve` 装配完成后调一次。
     pub fn attach_live(&self, targets: LiveTargets) {
-        *self.live.lock().expect("live 钩子锁未中毒") = Some(Arc::new(targets));
+        *self.live.lock().expect("live 钩子锁未中毒") = Some(targets);
     }
 
-    /// 取运行时钩子（克隆一份 `Arc`，不持锁调用）。
+    /// 只挂 LLM 客户端，保留已挂的其它钩子。
     ///
-    /// 为什么要克隆出来再放锁：`apply_live` 里要调 `set_max`，那是外部
-    /// 代码；持着锁调外部代码是死锁的经典配方。
-    fn live(&self) -> Option<Arc<LiveTargets>> {
+    /// # 为什么需要单独的入口
+    ///
+    /// 装配顺序是「先建 `Deps`（里面有团队/预算）→ 再拿 `LlmClient` 句柄」。
+    /// 两个时点不同，而 [`Self::attach_live`] 是整体替换 —— 用它挂第二次
+    /// 会把预算钩子清掉，表现是「改 `team.max_delegations` 忽然要重启了」。
+    /// 这个方法是那种回归的解药：只动 `llm` 一项。
+    pub fn attach_llm(&self, llm: Arc<jarvis_brain::LlmClient>) {
+        let mut g = self.live.lock().expect("live 钩子锁未中毒");
+        match g.as_mut() {
+            Some(t) => t.llm = Some(llm),
+            None => {
+                *g = Some(LiveTargets {
+                    llm: Some(llm),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    /// 自报钩子状态（测试与 doctor 用）。
+    ///
+    /// `(有预算钩子, 有 llm 钩子)`。运维排查「为什么改了配置要重启」时，
+    /// 第一问就是「这个进程到底有没有可改的对象」—— 没有实现细节可看，
+    /// 只能靠这一对布尔值。
+    pub fn live_targets_state(&self) -> (bool, bool) {
+        let g = self.live.lock().expect("live 钩子锁未中毒");
+        match g.as_ref() {
+            Some(t) => (t.delegation_budget.is_some(), t.llm.is_some()),
+            None => (false, false),
+        }
+    }
+
+    /// 取运行时钩子（克隆一份，不持锁调用）。
+    ///
+    /// 为什么要克隆出来再放锁：`apply_live` 里要调 `update_settings` /
+    /// `set_max`，那是外部代码；持着锁调外部代码是死锁的经典配方。
+    /// 克隆的只是几个 `Arc`，代价可以忽略。
+    fn live(&self) -> Option<LiveTargets> {
         self.live.lock().expect("live 钩子锁未中毒").clone()
     }
 }
@@ -151,6 +231,14 @@ impl std::fmt::Debug for ReloadableState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReloadableState")
             .field("model", &self.config().llm.model)
+            // 挂没挂钩子直接决定「改配置要不要重启」，是排障第一问。
+            .field(
+                "live_targets",
+                &{
+                    let (budget, llm) = self.live_targets_state();
+                    format!("budget={budget} llm={llm}")
+                },
+            )
             .finish()
     }
 }
@@ -264,12 +352,13 @@ struct FieldSpec {
 /// 同样装配期定死。允许改它们只会造出「文件变了、行为没变」的错觉。
 const FIELDS: &[FieldSpec] = &[
     // ---- 主对话模型 ----
-    // 全部 restart：LlmClient 的这三个字段构造后不可变（见模块文档）。
-    FieldSpec { path: "llm.base_url", ty: "string", label: "对话端点", secret: false, kind: ReloadKind::Restart },
-    FieldSpec { path: "llm.model", ty: "string", label: "模型名", secret: false, kind: ReloadKind::Restart },
-    FieldSpec { path: "llm.api_key", ty: "string", label: "对话 API Key", secret: true, kind: ReloadKind::Restart },
-    FieldSpec { path: "llm.timeout_seconds", ty: "integer", label: "请求超时（秒）", secret: false, kind: ReloadKind::Restart },
-    FieldSpec { path: "llm.max_retries", ty: "integer", label: "重试次数", secret: false, kind: ReloadKind::Restart },
+    // 前五项 hot：去处是 `LlmClient` 内部的 `ArcSwap<LlmSettings>`（见模块文档）。
+    FieldSpec { path: "llm.base_url", ty: "string", label: "对话端点", secret: false, kind: ReloadKind::Hot },
+    FieldSpec { path: "llm.model", ty: "string", label: "模型名", secret: false, kind: ReloadKind::Hot },
+    FieldSpec { path: "llm.api_key", ty: "string", label: "对话 API Key", secret: true, kind: ReloadKind::Hot },
+    FieldSpec { path: "llm.timeout_seconds", ty: "integer", label: "请求超时（秒）", secret: false, kind: ReloadKind::Hot },
+    FieldSpec { path: "llm.max_retries", ty: "integer", label: "重试次数", secret: false, kind: ReloadKind::Hot },
+    // 这两项仍在 `LlmClient` 的不可变字段上，见模块文档的取舍说明。
     FieldSpec { path: "llm.temperature", ty: "number", label: "采样温度", secret: false, kind: ReloadKind::Restart },
     FieldSpec { path: "llm.max_tokens", ty: "integer", label: "单次输出上限", secret: false, kind: ReloadKind::Restart },
     // ---- 向量模型 ----
@@ -662,10 +751,16 @@ fn changed_paths(a: &AppConfig, b: &AppConfig) -> Vec<String> {
 ///
 /// # 这里的「诚实」具体长什么样
 ///
-/// * `kind == Hot` 且 `live` 钩子在 → 执行改写，成功进 `applied`；
-/// * `kind == Hot` 但 `live` 不在（比如 `jarvis chat` 没挂钩子）→
+/// * `kind == Hot` 且运行时有对应对象 → 执行改写，成功进 `applied`；
+/// * `kind == Hot` 但没有可改的对象（比如 `jarvis chat` 没挂钩子）→
 ///   进 `needs_restart`，**不撒谎**说生效了；
 /// * `kind == Restart` → 进 `needs_restart`。
+///
+/// # 为什么两趟而不是一趟
+///
+/// 第一趟只做分类与收集，第二趟才把 `llm.*` 的一组字段合并成**一次** swap。
+/// 单趟做不到：`llm.model` 和 `llm.base_url` 只有一起写进同一个
+/// `LlmSettings` 时，读者才不会看到「新 model + 旧 base_url」的中间态。
 fn apply_live<'a>(
     state: &ReloadableState,
     _old: &AppConfig,
@@ -673,7 +768,13 @@ fn apply_live<'a>(
     changed: impl Iterator<Item = &'a String>,
     report: &mut ReloadReport,
 ) {
+    // `live()` 返回拥有所有权的 `Option<LiveTargets>`（内部只是几个 `Arc`），
+    // 所以这里借一份出来即可 —— 不持锁跑外部代码。
     let live = state.live();
+    let live = live.as_ref();
+
+    // 第一趟：分类，同时把 llm 的 hot 改动攒起来。
+    let mut llm_paths: Vec<String> = Vec::new();
     for path in changed {
         let Some(spec) = spec_of(path) else {
             // 不在白名单里（可能来自 `changed_paths` 之外的调用）→ 忽略。
@@ -682,19 +783,95 @@ fn apply_live<'a>(
         match spec.kind {
             ReloadKind::Restart => report.needs_restart.push(path.clone()),
             ReloadKind::Hot => {
-                match apply_one_hot(live.as_deref(), path, next) {
-                    Ok(true) => report.applied.push(path.clone()),
-                    // 钩子没挂：值在文件里了，但要重启。诚实地说需要重启。
-                    Ok(false) => report.needs_restart.push(path.clone()),
-                    Err(e) => report.failed.push((path.clone(), e)),
+                if is_llm_hot_path(path) {
+                    llm_paths.push(path.clone());
+                } else {
+                    match apply_one_hot(live, path, next) {
+                        Ok(true) => report.applied.push(path.clone()),
+                        Ok(false) => report.needs_restart.push(path.clone()),
+                        Err(e) => report.failed.push((path.clone(), e)),
+                    }
                 }
             }
         }
     }
+
+    // 第二趟：llm 的那一组字段合成一次 swap。
+    if !llm_paths.is_empty() {
+        match apply_llm_hot(live, next) {
+            // 每个字段都要单独记进 `applied`：前端按字段名对色，
+            // 报一句「llm 改了」它没法知道该把哪几行刷成绿色。
+            Ok(()) => report.applied.extend(llm_paths),
+            // 没有活的客户端：值在文件里，但要重启。逐个字段如实上报。
+            Err(None) => report.needs_restart.extend(llm_paths),
+            Err(Some(e)) => {
+                for p in llm_paths {
+                    report.failed.push((p, e.clone()));
+                }
+            }
+        }
+    }
+
     // 保持输出稳定：按路径排序，前端渲染不会每次顺序不同。
     report.applied.sort();
     report.needs_restart.sort();
     report.failed.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+/// 这个 hot 字段是不是走 `LlmSettings` 那条路。
+///
+/// 单独成函数而不是在 `match` 里写五个分支：`FIELDS` 表里的 `kind`
+/// 与这里的归属必须一致，而这层映射只在两处出现（写和读）。
+fn is_llm_hot_path(path: &str) -> bool {
+    matches!(
+        path,
+        "llm.model"
+            | "llm.base_url"
+            | "llm.api_key"
+            | "llm.timeout_seconds"
+            | "llm.max_retries"
+    )
+}
+
+/// 把一组 `llm.*` 改动合并成**一次** `update_settings`。
+///
+/// # 为什么所有字段读的是 `next` 而不是逐个累加
+///
+/// `next` 已经是「当前配置 + 本次 patch 全部改动」的合并结果（见 [`patch`]
+/// 第 5 步）。所以从 `next` 取五个值、组装一次，天然就是一致的：
+/// 不存在「先写了 model、再读 base_url 时被别的线程改了」这类竞态。
+///
+/// # 返回值的三种情况
+///
+/// * `Ok(())` —— 真的 swap 了；
+/// * `Err(None)` —— 没有活的 `LlmClient`（`Ok(false)` 语义），归 `needs_restart`；
+/// * `Err(Some(msg))` —— 新值本身不合法，归 `failed`。
+fn apply_llm_hot(live: Option<&LiveTargets>, next: &AppConfig) -> Result<(), Option<String>> {
+    let Some(llm) = live.and_then(|l| l.llm.as_ref()) else {
+        return Err(None);
+    };
+
+    // 从**当前设置**出发而不是从零构造：`temperature` / `max_tokens` 不在
+    // `LlmSettings` 里，但将来若有人加进去，这里也不会把它们悄悄清成默认值。
+    let mut settings = (*llm.current()).clone();
+    settings.base_url = next.llm.base_url.trim_end_matches('/').to_string();
+    settings.api_key = next.llm.api_key.clone();
+    settings.model = next.llm.model.clone();
+    settings.timeout = std::time::Duration::from_secs(next.llm.timeout_seconds);
+    settings.max_retries = next.llm.max_retries;
+
+    // 与 `LlmClient::new` 同一套前置条件。放到这里拦住，是因为
+    // `patch` 的 `validate()` 只检查「非空」，而 `LlmClient` 的构造
+    // 还要求 base_url 去掉尾部斜杠后仍非空（`"///"` 这种）。
+    if settings.base_url.trim().is_empty() {
+        return Err(Some("base_url 不能为空".to_string()));
+    }
+    if settings.model.trim().is_empty() {
+        return Err(Some("model 不能为空".to_string()));
+    }
+
+    llm.update_settings(settings);
+    Ok(())
 }
 
 /// 执行单个 hot 字段的运行时改写。`Ok(false)` = 没有可改写的目标。
@@ -712,6 +889,11 @@ fn apply_one_hot(live: Option<&LiveTargets>, path: &str, next: &AppConfig) -> Re
             budget.set_max(next.team.max_delegations);
             Ok(true)
         }
+        // `llm.*` 不走这里：它们是**成组** swap 的（见 `apply_llm_hot`），
+        // 单个字段各自 swap 会造出中间态。
+        other if is_llm_hot_path(other) => Err(format!(
+            "内部错误：字段 {other} 必须走 apply_llm_hot，不应单个应用"
+        )),
         // 白名单里标了 hot 却没有实现 —— 这是代码 bug，报出来而不是静默。
         other => Err(format!("内部错误：字段 {other} 标了 hot 但缺少应用逻辑")),
     }
@@ -1050,23 +1232,73 @@ mod tests {
 
     /// 4. reload 标注符合**实测**表。
     ///
-    /// 这张表就是 [`FIELDS`]，测试把它逐条钉死：任何人把某个字段改成 `hot`
-    /// 而不实现 `apply_one_hot`，这条测试不会红 —— 但 `apply_one_hot` 的
-    /// `other => Err(..)` 会在运行期把 `failed` 填出来。两者配合才挡住
-    /// 「标了 hot 其实没生效」。
+    /// # 为什么按字段逐条断言，而不是比「hot 集合」整体
+    ///
+    /// 比集合的写法每加一个 hot 字段就要改一次断言，而且改的时候最省事的
+    /// 做法是把期望值改成实际值 —— 那条测试就此失去意义（它变成
+    /// 「代码写什么就是什么」）。逐条列出来，加字段的人必须显式声明
+    /// 「我期望它是 hot」，并在这里留下一条可 review 的 diff。
+    ///
+    /// 这张表本身就是 [`FIELDS`]，测试把它逐条钉死：任何人把某个字段改成
+    /// `hot` 而不实现 `apply_one_hot` / `apply_llm_hot`，这条测试不会红 ——
+    /// 但 `apply_one_hot` 的 `other => Err(..)` 会在运行期把 `failed`
+    /// 填出来。两者配合才挡住「标了 hot 其实没生效」。
     #[test]
     fn reload_annotations_match_reality() {
         let cfg = cfg_without_key();
         let s = schema(&cfg);
         let fields = s["fields"].as_array().unwrap();
 
-        let hot: Vec<&str> = fields
+        // 逐字段的期望值。左列是路径，右列是**实测**的生效方式。
+        let want = [
+            // llm 的五个字段真的换得掉：去处是 `ArcSwap<LlmSettings>`。
+            ("llm.base_url", "hot"),
+            ("llm.model", "hot"),
+            ("llm.api_key", "hot"),
+            ("llm.timeout_seconds", "hot"),
+            ("llm.max_retries", "hot"),
+            // 采样参数仍在 `LlmClient` 的不可变字段上（见模块文档的取舍）。
+            ("llm.temperature", "restart"),
+            ("llm.max_tokens", "restart"),
+            // 委派预算落在 `AtomicUsize` 上。
+            ("team.max_delegations", "hot"),
+            // 一组反例：这几项必须仍是 restart，否则就是谎报。
+            ("server.bind", "restart"),
+            ("embedding.base_url", "restart"),
+            ("memory.db_path", "restart"),
+            ("logging.level", "restart"),
+        ];
+        for (path, expected) in want {
+            let f = fields
+                .iter()
+                .find(|f| f["path"] == json!(path))
+                .unwrap_or_else(|| panic!("schema 缺字段 {path}"));
+            assert_eq!(
+                f["reload"], json!(expected),
+                "{path} 的 reload 标注不符期望（期望 {expected}）"
+            );
+        }
+
+        // 反向约束：除上面声明的之外不许有别的 hot 字段。
+        // 这条守的是「新增 hot 必须显式登记」—— 漏登记时它会红，
+        // 而不是悄悄多出一个没人验证过的热字段。
+        let declared_hot: Vec<&str> = want
+            .iter()
+            .filter(|(_, k)| *k == "hot")
+            .map(|(p, _)| *p)
+            .collect();
+        let mut actual_hot: Vec<&str> = fields
             .iter()
             .filter(|f| f["reload"] == json!("hot"))
             .map(|f| f["path"].as_str().unwrap())
             .collect();
-        // 目前唯一能真热换的只有委派预算。
-        assert_eq!(hot, vec!["team.max_delegations"], "hot 字段集合变了: {hot:?}");
+        actual_hot.sort_unstable();
+        let mut declared_sorted = declared_hot.clone();
+        declared_sorted.sort_unstable();
+        assert_eq!(
+            actual_hot, declared_sorted,
+            "出现了未登记的 hot 字段（或声明的 hot 字段没生效）"
+        );
 
         // 敏感字段必须被标出来，否则前端会把预览当明文显示。
         for p in ["llm.api_key", "embedding.api_key"] {
@@ -1222,6 +1454,7 @@ mod tests {
         let budget = Arc::new(jarvis_brain::team::DelegationBudget::new(3));
         state.attach_live(LiveTargets {
             delegation_budget: Some(budget.clone()),
+            ..Default::default()
         });
 
         let report = patch(&state, &path, &json!({"team.max_delegations": 9}))
@@ -1283,5 +1516,227 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         // 2024-02-29 = 19782 天
         assert_eq!(civil_from_days(19782), (2024, 2, 29));
+    }
+
+    // -----------------------------------------------------------------------
+    // `llm.*` 热重载（阶段 4）
+    // -----------------------------------------------------------------------
+
+    /// 造一个挂了真 `LlmClient` 的状态。
+    ///
+    /// # 为什么配置快照必须与客户端初值一致
+    ///
+    /// `apply_llm_hot` 从 **`next`（合并后的配置）** 取五个字段组装设置，
+    /// 而不是从「客户端当前值」逐个累加 —— 那个选择保证了一次 swap 里
+    /// 五个字段同源、无竞态。它的前提是「配置就是事实来源」，即
+    /// 客户端初值必须等于配置初值（`assemble` 里正是这样构造的）。
+    ///
+    /// 这里若偷懒用 `AppConfig::default()` 配一个 `old-model` 客户端，
+    /// 两者一开始就分叉，于是「只改 base_url」会把 model 拉回配置值 ——
+    /// 那是测试在伪造一个装配不会产生的状态，不是代码 bug。
+    ///
+    /// `base` 用必然连不上的地址：这些用例只验「设置换没换」，
+    /// 不发请求。真正的「请求带新值」由 `jarvis-brain` 的
+    /// `model_change_reaches_actual_request` 钉住。
+    fn state_with_llm() -> (ReloadableState, Arc<jarvis_brain::LlmClient>) {
+        let cfg = crate::config_file::from_toml_str(
+            "[llm]\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key = \"sk-old\"\nmodel = \"old-model\"\n",
+        )
+        .expect("测试配置应合法");
+        let llm = Arc::new(
+            jarvis_brain::LlmClient::new(&cfg.llm.base_url, &cfg.llm.api_key, &cfg.llm.model)
+                .expect("配置合法"),
+        );
+        let state = ReloadableState::new(cfg);
+        state.attach_llm(llm.clone());
+        (state, llm)
+    }
+
+    /// `PATCH llm.model` → 进 `applied`，不进 `needs_restart`，且真的换了。
+    #[test]
+    fn patch_llm_model_is_hot() {
+        let path = temp_toml("hot-model");
+        std::fs::write(&path, "[llm]\nmodel = \"old-model\"\n").unwrap();
+        let (state, llm) = state_with_llm();
+
+        let report = patch(&state, &path, &json!({"llm.model": "new-model"})).expect("patch 应成功");
+
+        assert_eq!(report.applied, vec!["llm.model".to_string()]);
+        assert!(
+            report.needs_restart.is_empty(),
+            "不该要求重启: {report:?}"
+        );
+        assert!(report.fully_applied());
+        // 运行时对象真的变了 —— 这才是「hot」的证据。
+        assert_eq!(llm.model(), "new-model");
+    }
+
+    /// base_url / api_key / timeout / max_retries 各自单独改也能生效。
+    #[test]
+    fn patch_llm_scalars_are_hot() {
+        let path = temp_toml("hot-scalars");
+        std::fs::write(&path, "[llm]\nmodel = \"m\"\n").unwrap();
+        let (state, llm) = state_with_llm();
+
+        let cases: &[(&str, serde_json::Value)] = &[
+            ("llm.base_url", json!("http://127.0.0.1:2/v1")),
+            ("llm.api_key", json!("sk-new-key")),
+            ("llm.timeout_seconds", json!(7)),
+            ("llm.max_retries", json!(5)),
+        ];
+        for (field, value) in cases {
+            let report = patch(&state, &path, &json!({ *field: value.clone() }))
+                .unwrap_or_else(|e| panic!("{field} patch 应成功: {e}"));
+            assert_eq!(
+                report.applied,
+                vec![(*field).to_string()],
+                "{field} 应进 applied"
+            );
+            assert!(
+                report.needs_restart.is_empty(),
+                "{field} 不该要求重启: {report:?}"
+            );
+        }
+
+        // 四个值都落地了（累计验证，不只看最后一个）。
+        let s = llm.current();
+        assert_eq!(s.base_url, "http://127.0.0.1:2/v1");
+        assert_eq!(s.api_key, "sk-new-key");
+        assert_eq!(s.timeout, std::time::Duration::from_secs(7));
+        assert_eq!(s.max_retries, 5);
+        // 没碰的字段保持原值。
+        assert_eq!(s.model, "old-model", "未改的 model 不该被动过");
+    }
+
+    /// 多字段一起改 → **只 swap 一次**，不出现中间态。
+    ///
+    /// # 为什么断言 swap 代数
+    ///
+    /// 只比对最终值证明不了「没出现中间态」：逐个 swap 的话，最后一次
+    /// 写完后值也全对。代数才是「中间有没有别人看得见的中间状态」的判据 ——
+    /// 一次 swap = 代数 +1，读者要么看到全旧、要么看到全新。
+    #[test]
+    fn patch_multiple_llm_fields_swaps_once() {
+        let path = temp_toml("hot-multi");
+        std::fs::write(&path, "[llm]\nmodel = \"old-model\"\n").unwrap();
+        let (state, llm) = state_with_llm();
+        let before = llm.swap_generation();
+
+        let report = patch(
+            &state,
+            &path,
+            &json!({
+                "llm.model": "new-model",
+                "llm.base_url": "http://127.0.0.1:3/v1",
+                "llm.api_key": "sk-multi",
+            }),
+        )
+        .expect("patch 应成功");
+
+        assert_eq!(llm.swap_generation(), before + 1, "三个字段必须合并成一次 swap");
+        assert_eq!(
+            report.applied,
+            vec![
+                "llm.api_key".to_string(),
+                "llm.base_url".to_string(),
+                "llm.model".to_string(),
+            ],
+            "三个字段都要逐个上报"
+        );
+        assert!(report.needs_restart.is_empty(), "{report:?}");
+
+        let s = llm.current();
+        assert_eq!(s.model, "new-model");
+        assert_eq!(s.base_url, "http://127.0.0.1:3/v1");
+        assert_eq!(s.api_key, "sk-multi");
+    }
+
+    /// 没有活的 `LlmClient` 时，hot 字段如实降级成 `needs_restart`。
+    ///
+    /// 这条守的是「不撒谎」：`jarvis chat` / 纯配置命令没有网络客户端，
+    /// 那时报 `applied` 就等于告诉用户「生效了」，而实际上一次请求都不会变。
+    #[test]
+    fn llm_hot_without_client_reports_restart() {
+        let path = temp_toml("hot-nollm");
+        std::fs::write(&path, "[llm]\nmodel = \"old-model\"\n").unwrap();
+        // 挂一个只有预算的钩子：`llm` 是 `None`。
+        let state = ReloadableState::new(cfg_without_key());
+        state.attach_live(LiveTargets {
+            delegation_budget: Some(Arc::new(jarvis_brain::team::DelegationBudget::new(3))),
+            llm: None,
+        });
+
+        let report = patch(&state, &path, &json!({"llm.model": "new-model"})).expect("patch 应成功");
+
+        assert!(report.applied.is_empty(), "没有客户端不能报 applied: {report:?}");
+        assert_eq!(report.needs_restart, vec!["llm.model".to_string()]);
+    }
+
+    /// `attach_llm` 不能把已挂的预算钩子冲掉。
+    ///
+    /// 装配顺序是「先建 Deps（含团队预算）→ 再拿 LlmClient」，两次挂钩子。
+    /// 如果第二次是整体替换，`team.max_delegations` 会从 hot 悄悄退回 restart。
+    #[test]
+    fn attach_llm_keeps_existing_budget_hook() {
+        let path = temp_toml("attach-llm");
+        std::fs::write(&path, "[team]\nenable = true\nmax_delegations = 3\n").unwrap();
+        let state = ReloadableState::new(cfg_without_key());
+        assert_eq!(state.live_targets_state(), (false, false), "初始没有钩子");
+
+        let budget = Arc::new(jarvis_brain::team::DelegationBudget::new(3));
+        state.attach_live(LiveTargets {
+            delegation_budget: Some(budget.clone()),
+            llm: None,
+        });
+        assert_eq!(state.live_targets_state(), (true, false));
+
+        let llm = Arc::new(
+            jarvis_brain::LlmClient::new("http://127.0.0.1:1/v1", "", "m").expect("配置合法"),
+        );
+        state.attach_llm(llm.clone());
+        assert_eq!(
+            state.live_targets_state(),
+            (true, true),
+            "attach_llm 不能把预算钩子冲掉"
+        );
+
+        // 两个钩子都必须还在。
+        let report = patch(
+            &state,
+            &path,
+            &json!({"team.max_delegations": 9, "llm.model": "m2"}),
+        )
+        .expect("patch 应成功");
+        assert_eq!(budget.max(), 9, "预算钩子被 attach_llm 冲掉了");
+        assert_eq!(llm.model(), "m2", "llm 钩子没挂上");
+        assert!(report.needs_restart.is_empty(), "{report:?}");
+    }
+
+    /// `reload_from_file` 那条路也要走热应用，而不只是 `patch`。
+    #[test]
+    fn reload_from_file_also_hot_applies_llm() {
+        let path = temp_toml("reload-hot");
+        std::fs::write(&path, "[llm]\nmodel = \"disk-model\"\n").unwrap();
+        let (state, llm) = state_with_llm();
+
+        let report = reload_from_file(&state, &path).expect("reload 应成功");
+
+        assert!(report.applied.iter().any(|p| p == "llm.model"), "{report:?}");
+        assert_eq!(llm.model(), "disk-model");
+    }
+
+    /// 新值非法时进 `failed`，且运行时设置**不变**。
+    #[test]
+    fn invalid_llm_value_fails_without_touching_runtime() {
+        let path = temp_toml("hot-invalid");
+        // 空 model 会在 `AppConfig::validate` 里被拦下（400），
+        // 所以我们先确认那条路径：文件必须原样不动。
+        std::fs::write(&path, "[llm]\nmodel = \"keep\"\n").unwrap();
+        let (state, llm) = state_with_llm();
+        let before = (*llm.current()).clone();
+
+        let err = patch(&state, &path, &json!({"llm.model": ""})).expect_err("空 model 必须被拒");
+        assert!(matches!(err, PatchError::BadRequest(_)), "{err:?}");
+        assert_eq!(*llm.current(), before, "400 时运行时设置不该被改");
     }
 }

@@ -82,17 +82,77 @@ impl Timer {
 }
 
 /// 一次 LLM 调用的用量。
+///
+/// # 为什么这几个字段都是 `u64` 而不是 `u32`
+///
+/// 上游 schema 里是整数，`u32` 够用。但这一层是**累加器**：
+/// 一轮里 decide + summarize + N 次委派会加在一起，
+/// 长时间跑批量任务时理论上能越过 `u32` 上限。
+/// 用 `u64` 让「加到溢出」这件事在类型上就不成立。
+///
+/// # 关于「没有数据就是 0」
+///
+/// 这里的 0 **只表示上游没给**，绝不表示「我估出来是 0」。
+/// 任何按字符数除出来的近似值都不许写进这个结构 ——
+/// 客户端会拿 `usage` 计费，估算值等于给用户算错钱。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LlmUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     /// 推理 token（部分模型有，如 sensenova 的思维链）
     pub reasoning_tokens: u64,
+    /// 命中 prompt 缓存的 token 数（上游 `prompt_tokens_details.cached_tokens`）。
+    ///
+    /// 它是 `prompt_tokens` 的**子集**，不参与 `total()` ——
+    /// 否则同一个 token 会被算两遍。这里单独留一个字段，
+    /// 是因为按缓存计费的客户端需要知道「这部分便宜」。
+    /// 上游不给就保持 0。
+    pub cache_hit_tokens: u64,
 }
 
 impl LlmUsage {
+    /// 总量。
+    ///
+    /// 公式与 OpenAI 一致：`prompt + completion`。
+    /// `reasoning_tokens` **不加**：它已经包含在 `completion_tokens` 里
+    /// （上游的 `completion_tokens_details.reasoning_tokens` 是子集），
+    /// 加进来就是重复计数。`cache_hit_tokens` 同理。
     pub fn total(&self) -> u64 {
         self.prompt_tokens + self.completion_tokens
+    }
+
+    /// 累加到自身。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 一轮对话可能调多次 LLM（decide + summarize，团队路径还有 N 次委派）。
+    /// OpenAI 的 `usage` 语义是「整轮总量」，所以这里也累计 ——
+    /// 只报最后一次调用的量会让多步轮次严重低报。
+    ///
+    /// 注意这是**纯加法**：没有数据的那次贡献 0，不会被「平均」掉。
+    pub fn add(&mut self, other: &LlmUsage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.reasoning_tokens += other.reasoning_tokens;
+        self.cache_hit_tokens += other.cache_hit_tokens;
+    }
+
+    /// 累加并返回自身，便于链式写法。
+    pub fn plus(mut self, other: &LlmUsage) -> Self {
+        self.add(other);
+        self
+    }
+
+    /// 有没有拿到任何真实计数。
+    ///
+    /// 用来区分「上游一句话都没给」与「上游给了但确实是 0」——
+    /// 两者在响应里都写 0，但日志里要能分开，
+    /// 否则排查「用量面板全 0」时无法判断是上游不返回还是解析坏了。
+    pub fn is_empty(&self) -> bool {
+        self.prompt_tokens == 0
+            && self.completion_tokens == 0
+            && self.reasoning_tokens == 0
+            && self.cache_hit_tokens == 0
     }
 }
 
@@ -440,8 +500,116 @@ mod tests {
             prompt_tokens: 100,
             completion_tokens: 50,
             reasoning_tokens: 20,
+            cache_hit_tokens: 0,
         };
         assert_eq!(u.total(), 150, "total 不含 reasoning");
+    }
+
+    /// 用例 1：`add` 逐字段累加，一个都不许漏。
+    ///
+    /// 为什么这条要单独钉：`cache_hit_tokens` 是后加的字段，
+    /// 手写 `+=` 的时代最容易漏的正是「新加的那个」——
+    /// 而漏掉的表现是「缓存命中量悄悄少了一半」，没人会立刻发现。
+    #[test]
+    fn llm_usage_add_sums_every_field() {
+        let mut a = LlmUsage {
+            prompt_tokens: 100,
+            completion_tokens: 40,
+            reasoning_tokens: 10,
+            cache_hit_tokens: 30,
+        };
+        let b = LlmUsage {
+            prompt_tokens: 7,
+            completion_tokens: 3,
+            reasoning_tokens: 2,
+            cache_hit_tokens: 5,
+        };
+        a.add(&b);
+        assert_eq!(a.prompt_tokens, 107);
+        assert_eq!(a.completion_tokens, 43);
+        assert_eq!(a.reasoning_tokens, 12);
+        assert_eq!(a.cache_hit_tokens, 35, "缓存命中也要累加，不许漏");
+    }
+
+    /// 用例 2：`total()` 只算 prompt + completion。
+    ///
+    /// reasoning 与 cached 都是各自父项的子集，加进来就是重复计数，
+    /// 而客户端会按 `total_tokens` 做校验，重复计数的后果是「账对不上」。
+    #[test]
+    fn llm_usage_total_excludes_subset_fields() {
+        let u = LlmUsage {
+            prompt_tokens: 1000,
+            completion_tokens: 200,
+            reasoning_tokens: 150,
+            cache_hit_tokens: 800,
+        };
+        assert_eq!(u.total(), 1200);
+        assert_ne!(u.total(), 1200 + 150, "reasoning 不许加进去");
+        assert_ne!(u.total(), 1200 + 800, "cached 不许加进去");
+    }
+
+    /// 累加空用量不该改变任何东西：这是「上游某次没返回 usage」的核心语义。
+    #[test]
+    fn llm_usage_add_default_is_identity() {
+        let mut a = LlmUsage {
+            prompt_tokens: 5,
+            completion_tokens: 6,
+            reasoning_tokens: 1,
+            cache_hit_tokens: 2,
+        };
+        let before = a;
+        a.add(&LlmUsage::default());
+        assert_eq!(a, before, "加一个全 0 必须原样不变");
+        assert!(!a.is_empty());
+        assert!(LlmUsage::default().is_empty(), "全 0 才能叫 empty");
+    }
+
+    /// `plus` 与 `add` 等价（链式写法不能有独立的语义）。
+    #[test]
+    fn llm_usage_plus_matches_add() {
+        let a = LlmUsage {
+            prompt_tokens: 3,
+            completion_tokens: 4,
+            reasoning_tokens: 1,
+            cache_hit_tokens: 0,
+        };
+        let b = LlmUsage {
+            prompt_tokens: 10,
+            completion_tokens: 20,
+            reasoning_tokens: 5,
+            cache_hit_tokens: 6,
+        };
+        let mut via_add = a;
+        via_add.add(&b);
+        assert_eq!(a.plus(&b), via_add);
+    }
+
+    /// 只有 reasoning 有值的用量不能被当成「空」。
+    ///
+    /// 实测场景：sensenova 这类模型把 token 全花在思维链上，
+    /// `completion_tokens` 可能给 0 而 `reasoning_tokens` 有值。
+    /// 若 `is_empty` 只看 prompt/completion，就会误判成「上游没给」。
+    #[test]
+    fn llm_usage_reasoning_only_is_not_empty() {
+        let u = LlmUsage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            reasoning_tokens: 42,
+            cache_hit_tokens: 0,
+        };
+        assert!(!u.is_empty(), "只有 reasoning 也算拿到了真实计数");
+    }
+
+    /// 只有缓存命中量有值时同理。
+    #[test]
+    fn llm_usage_cache_only_is_not_empty() {
+        let u = LlmUsage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            cache_hit_tokens: 9,
+        };
+        assert!(!u.is_empty());
     }
 
     #[test]
@@ -451,6 +619,7 @@ mod tests {
             prompt_tokens: 100,
             completion_tokens: 50,
             reasoning_tokens: 10,
+            cache_hit_tokens: 0,
         });
         s.record_llm_failure();
         let snap = s.snapshot();
@@ -507,6 +676,7 @@ mod tests {
             prompt_tokens: 1_000_000,
             completion_tokens: 500_000,
             reasoning_tokens: 0,
+            cache_hit_tokens: 0,
         });
         let snap = s.snapshot();
         // 输入 $2/M，输出 $8/M
@@ -521,6 +691,7 @@ mod tests {
             prompt_tokens: 1234,
             completion_tokens: 567,
             reasoning_tokens: 89,
+            cache_hit_tokens: 0,
         });
         s.record_turn(true);
         s.record_decide_time(Duration::from_millis(120));
@@ -538,6 +709,7 @@ mod tests {
             prompt_tokens: 100,
             completion_tokens: 50,
             reasoning_tokens: 10,
+            cache_hit_tokens: 0,
         });
         s.record_turn(true);
         s.record_recall(3);
@@ -572,6 +744,7 @@ mod tests {
                             prompt_tokens: 1,
                             completion_tokens: 1,
                             reasoning_tokens: 0,
+                            cache_hit_tokens: 0,
                         });
                     }
                 })

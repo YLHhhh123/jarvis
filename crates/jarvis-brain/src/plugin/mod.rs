@@ -223,7 +223,16 @@ pub trait ChatProvider: Send + Sync {
     }
 
     /// 当前模型名。日志 / doctor / `Debug` 用。
-    fn model(&self) -> &str;
+    ///
+    /// # 为什么返回 `String` 而不是 `&str`
+    ///
+    /// 模型名现在是**可热换**的（住在 `ArcSwap<LlmSettings>` 里，见
+    /// `llm::LlmSettings`）。`&str` 活不过这次调用 —— 它指向的 `Arc`
+    /// 在函数返回时掉引用计数，之后可能被换掉甚至释放。
+    ///
+    /// 代价是每次读多一次字符串拷贝；调用点全是日志 / `Debug` / 拼提示词，
+    /// 本来就需要一份自有数据，可测的开销接近零。
+    fn model(&self) -> String;
 
     /// 实现标识（`openai` / `mock`）。
     fn name(&self) -> &str {
@@ -234,7 +243,9 @@ pub trait ChatProvider: Send + Sync {
     ///
     /// 放在 trait 上而不是让内核去 downcast 成 `LlmClient`：
     /// downcast 会让内核重新认识具体类型，等于前功尽弃。
-    fn base_url(&self) -> Option<&str> {
+    ///
+    /// 返回 `String` 的理由同 [`Self::model`]：端点也是可热换字段。
+    fn base_url(&self) -> Option<String> {
         None
     }
 }
@@ -340,7 +351,7 @@ impl ChatProvider for crate::llm::LlmClient {
         crate::llm::LlmClient::chat_json_with_usage::<serde_json::Value>(self, messages).await
     }
 
-    fn model(&self) -> &str {
+    fn model(&self) -> String {
         crate::llm::LlmClient::model(self)
     }
 
@@ -348,7 +359,7 @@ impl ChatProvider for crate::llm::LlmClient {
         "openai"
     }
 
-    fn base_url(&self) -> Option<&str> {
+    fn base_url(&self) -> Option<String> {
         Some(crate::llm::LlmClient::base_url(self))
     }
 }
@@ -650,8 +661,8 @@ mod tests {
             Ok(serde_json::json!({ "text": text }))
         }
 
-        fn model(&self) -> &str {
-            &self.model
+        fn model(&self) -> String {
+            self.model.clone()
         }
     }
 
@@ -777,7 +788,10 @@ mod tests {
             Arc::new(crate::llm::LlmClient::new("http://127.0.0.1:1/v1", "k", "m").unwrap());
         assert_eq!(as_dyn.model(), "m");
         assert_eq!(as_dyn.name(), "openai");
-        assert_eq!(as_dyn.base_url(), Some("http://127.0.0.1:1/v1"));
+        // `base_url()` 现在回 `Option<String>`（端点可热换，`&str` 活不过
+        // 这次调用）。比 `as_deref()` 而不是 `Some("..".to_string())`：
+        // 前者在失败时打印的是字符串本身，后者会多一层 `Some("...")` 噪音。
+        assert_eq!(as_dyn.base_url().as_deref(), Some("http://127.0.0.1:1/v1"));
     }
 
     #[test]

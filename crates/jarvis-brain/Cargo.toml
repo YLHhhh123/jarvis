@@ -20,6 +20,14 @@ jarvis-core = { path = "../jarvis-core", optional = true }
 # `Pin<Box<dyn Future>>` 少一大堆生命周期噪音。
 async-trait = "0.1"
 
+# LLM 设置热换。
+#
+# 为什么用 `ArcSwap<LlmSettings>` 而不是 `Mutex<..>` / `RwLock<..>`：
+# 读路径在**每一次 LLM 请求**上（`current()`），锁会让所有会话在同一个
+# 互斥量上排队 —— 换模型这个「一个月改一次」的操作不该给热路径加成本。
+# `ArcSwap` 的读是一次原子指针读 + 引用计数递增，写是原子指针替换。
+arc-swap = "1"
+
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

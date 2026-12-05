@@ -306,9 +306,20 @@ impl AgentFactory {
                     agent = %spec.id,
                     executed = o.executed,
                     reply_chars = o.reply.chars().count(),
+                    prompt_tokens = o.usage.prompt_tokens,
+                    completion_tokens = o.usage.completion_tokens,
                     "委派完成"
                 );
-                DelegationResult::ok(spec.id.clone(), task.to_string(), o.reply, o.executed, elapsed_ms)
+                // 把子智能体自己那一轮的用量带回去 —— 主管要在最后累加，
+                // 否则团队路径的 token 会整体漏报。
+                DelegationResult::ok_with_usage(
+                    spec.id.clone(),
+                    task.to_string(),
+                    o.reply,
+                    o.executed,
+                    elapsed_ms,
+                    o.usage,
+                )
             }
         }
     }
@@ -597,6 +608,8 @@ impl Supervisor {
                 task_id: outcome.task_id,
                 decision: outcome.decision,
                 transcription: outcome.transcription,
+                // 退化路径没有委派，总用量就是主代理自己那一轮。
+                usage: outcome.usage,
             });
         }
 
@@ -621,6 +634,16 @@ impl Supervisor {
             );
         }
 
+        // 总用量 = 主代理 + 每个子智能体。
+        //
+        // 顺序无关（都是加法），但这里的累加必须覆盖**全部**委派 ——
+        // 包括失败的：失败的那次如果是超时，上游可能已经跑了并计费，
+        // 只是我们没等到回复；但拿不到 `usage` 就只能记 0。
+        let mut usage = outcome.usage;
+        for d in &delegations {
+            usage.add(&d.usage);
+        }
+
         Ok(TeamOutcome {
             reply: outcome.reply,
             executed: outcome.executed,
@@ -630,6 +653,7 @@ impl Supervisor {
             task_id: outcome.task_id,
             decision: outcome.decision,
             transcription: outcome.transcription,
+            usage,
         })
     }
 
@@ -732,6 +756,18 @@ pub struct TeamOutcome {
     pub decision: crate::orchestrator::IntentDecision,
     /// 语音转写信息（纯文本轮为 `None`）。
     pub transcription: Option<crate::orchestrator::TranscriptionInfo>,
+    /// 本轮团队总用量 = 主代理自己那一轮 + 全部子智能体各自那一轮。
+    ///
+    /// # 为什么必须在主管这一层汇总
+    ///
+    /// 主代理的 `TurnOutcome.usage` 只含它自己 `decide + summarize` 的两次调用。
+    /// 每个被委派的智能体是独立的 `Orchestrator`，用量落在它自己的
+    /// `TurnOutcome` 里，随 `DelegationResult::usage` 回到主管手中。
+    /// 主管把两者相加，才是「这一轮团队对话真实花掉多少 token」。
+    ///
+    /// 漏掉这一步的后果：团队路径（最贵的那条）在 OpenAI 响应的 `usage`
+    /// 里只报主代理那一点点，客户端按此计费会严重少收。
+    pub usage: crate::stats::LlmUsage,
 }
 
 impl TeamOutcome {
@@ -748,6 +784,9 @@ impl TeamOutcome {
             trace: self.trace,
             decision: self.decision,
             transcription: self.transcription,
+            // 已经是「主代理 + 全部子智能体」的累计值（在 `handle_turn_with_items`
+            // 里加完），这里原样带走，不再二次累加。
+            usage: self.usage,
         }
     }
 
@@ -905,6 +944,18 @@ mod tests {
 
     impl MockLlm {
         async fn start(bodies: Vec<String>) -> Self {
+            Self::start_with_usage(bodies, None).await
+        }
+
+        /// 同上，但每次响应都带上固定的 `usage`。
+        ///
+        /// 用于验证「团队路径的总用量 = 主代理 + 每个子智能体」这条链路：
+        /// 每个智能体的一次调用都会带回这份固定用量，
+        /// 所以最终总数应当等于「固定值 × 实际调用次数」。
+        async fn start_with_usage(
+            bodies: Vec<String>,
+            usage: Option<crate::stats::LlmUsage>,
+        ) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("绑定回环端口");
@@ -926,6 +977,7 @@ mod tests {
                         .cloned()
                         .unwrap_or_default();
                     let recorder = recorder.clone();
+                    let usage = usage;
 
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -959,13 +1011,31 @@ mod tests {
                                 .push(String::from_utf8_lossy(&raw[pos + 4..]).to_string());
                         }
 
-                        let body = serde_json::json!({
+                        let mut body = serde_json::json!({
                             "choices": [{
                                 "message": {"role": "assistant", "content": content},
                                 "finish_reason": "stop"
                             }]
-                        })
-                        .to_string();
+                        });
+                        // 只有测试显式给了 usage 才写这个键 ——
+                        // `start` 因此仍然覆盖「上游不返回 usage」那条路径。
+                        if let Some(u) = usage {
+                            let mut obj = serde_json::json!({
+                                "prompt_tokens": u.prompt_tokens,
+                                "completion_tokens": u.completion_tokens,
+                                "total_tokens": u.total(),
+                            });
+                            if u.reasoning_tokens > 0 {
+                                obj["completion_tokens_details"] =
+                                    serde_json::json!({"reasoning_tokens": u.reasoning_tokens});
+                            }
+                            if u.cache_hit_tokens > 0 {
+                                obj["prompt_tokens_details"] =
+                                    serde_json::json!({"cached_tokens": u.cache_hit_tokens});
+                            }
+                            body["usage"] = obj;
+                        }
+                        let body = body.to_string();
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                              Content-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1297,6 +1367,156 @@ mod tests {
             out.reply
         );
         assert!(out.delegated());
+    }
+
+    // ------------------------------------------------------------------
+    // 12b) 用例 7：团队路径的总用量 = 主代理 + 每个子智能体
+    // ------------------------------------------------------------------
+
+    /// 委派路径下 `TeamOutcome.usage` 必须把子智能体的用量算进去。
+    ///
+    /// # 为什么这条是最容易漏的
+    ///
+    /// 每个被委派的智能体是一个**独立的 `Orchestrator`**，它自己调
+    /// `decide` / `summarize`，用量落在它自己的 `TurnOutcome.usage` 里。
+    /// 主代理的 `TurnOutcome.usage` 只含主代理那两次。
+    ///
+    /// 如果不在委派出口把子智能体的用量带回来累加，OpenAI 响应里的
+    /// `usage` 就只报主代理那一份 —— 而团队路径往往是最贵的，
+    /// 客户端按此计费会严重少收。
+    ///
+    /// 调用顺序（与上一条一致）：主代理 decide → coder decide → 主代理 summarize_internal。
+    /// 每次上游都回同一份固定用量，所以总数 = 固定值 × 3。
+    #[tokio::test]
+    async fn team_usage_sums_supervisor_and_agents() {
+        let per_call = crate::stats::LlmUsage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            reasoning_tokens: 0,
+            cache_hit_tokens: 0,
+        };
+        let llm = MockLlm::start_with_usage(
+            vec![
+                decision_json("", &delegation_call("coder", "修 bug")),
+                decision_json("改好了", "[]"),
+                "汇总：coder 已经修好了那个 bug".to_string(),
+            ],
+            Some(per_call),
+        )
+        .await;
+
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        let out = sup.handle_turn(&persona(), "帮我修那个 bug").await.unwrap();
+
+        assert_eq!(llm.calls(), 3, "主代理 decide + coder decide + 主代理汇总");
+        assert_eq!(out.delegations.len(), 1);
+        assert_eq!(
+            out.delegations[0].usage, per_call,
+            "子智能体自己那一轮的用量必须带回主管（否则团队路径整体漏报）"
+        );
+        assert_eq!(
+            out.usage.prompt_tokens, 30,
+            "3 次调用 × 10；只报主代理会得到 20"
+        );
+        assert_eq!(out.usage.completion_tokens, 15, "3 次 × 5");
+        assert_eq!(out.usage.total(), 45);
+    }
+
+    /// 退化路径（关掉委派）的总用量就是主代理自己那一轮，不许多加。
+    #[tokio::test]
+    async fn team_usage_in_degraded_path_is_supervisor_only() {
+        let per_call = crate::stats::LlmUsage {
+            prompt_tokens: 7,
+            completion_tokens: 3,
+            reasoning_tokens: 0,
+            cache_hit_tokens: 0,
+        };
+        let llm =
+            MockLlm::start_with_usage(vec![decision_json("直接答", "[]")], Some(per_call)).await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory))
+            .with_config(SupervisorConfig::disabled());
+
+        let out = sup.handle_turn(&persona(), "你好").await.unwrap();
+
+        assert_eq!(llm.calls(), 1);
+        assert!(out.delegations.is_empty());
+        assert_eq!(out.usage.prompt_tokens, 7, "退化路径只算主代理那一次");
+        assert_eq!(out.usage.completion_tokens, 3);
+    }
+
+    /// 失败的委派用量如实记 0（拿不到响应就没有真实计数）。
+    ///
+    /// 这条防的是「为了让总数看起来合理，给失败的那次补一个估算值」——
+    /// 那是编数字，比报 0 危险得多。
+    #[tokio::test]
+    async fn failed_delegation_contributes_zero_usage() {
+        let per_call = crate::stats::LlmUsage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            reasoning_tokens: 0,
+            cache_hit_tokens: 0,
+        };
+        let llm = MockLlm::start_with_usage(
+            vec![
+                decision_json("", &delegation_call("coder", "修 bug")),
+                // coder：说不用执行又不给回复 → 必失败
+                decision_json("", "[]"),
+                "汇总".to_string(),
+            ],
+            Some(per_call),
+        )
+        .await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        let out = sup.handle_turn(&persona(), "帮我修那个 bug").await.unwrap();
+
+        assert_eq!(out.delegations.len(), 1);
+        assert!(!out.delegations[0].is_ok(), "coder 应当失败");
+        assert_eq!(
+            out.delegations[0].usage,
+            crate::stats::LlmUsage::default(),
+            "失败委派的用量如实 0，不许估算"
+        );
+        // 主代理这一轮仍会有它自己的用量（decide 成功过），
+        // 但 coder 失败意味着那次 decide 没有可用响应。
+        // 这里只断言「失败方不贡献」，不锁死总数 —— 那属于主代理自己的事。
     }
 
     // ------------------------------------------------------------------
@@ -1752,6 +1972,7 @@ mod tests {
                 tool_calls: Vec::new(),
             },
             transcription: None,
+            usage: crate::stats::LlmUsage::default(),
         }
     }
 

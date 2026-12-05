@@ -3,7 +3,38 @@
 > 用途：把这个文件整段贴给新会话，让子代理继续做前端
 > 项目：`A:\DSH\nexus`
 > 前端位置：`A:\DSH\nexus\web\`
-> 最后更新：2026-12-05（第二轮：补完后端 3 个缺口 + 前端 P0/P1/P2）
+> 最后更新：2026-12-05（第三轮：适配器注册表 → 连线图显示真实在线状态）
+
+---
+
+## 〇之前、第三轮已做完的事（2026-12-05）
+
+### 后端（`crates/jarvis`）
+
+| 改动 | 位置 | 说明 |
+|---|---|---|
+| **`adapter_registry.rs`（新文件）** | `crates/jarvis/src/` | `AdapterRegistration` / `AdapterSummary` / `AdapterRegistry` / `Clock` trait。阈值 90 秒、建议心跳 30 秒、清理 15 秒，全部是 `pub const`。**时钟可注入**（`ManualClock`），所以「90 秒后过期」这条测试不需要真等。 |
+| **3 个端点** | `server_mode.rs` | `POST /v1/adapter/register`（幂等 upsert，就是心跳）/ `GET /v1/adapters`（完整字段）/ `DELETE /v1/adapter/{id}`（幂等，不存在回 `removed:false`）。 |
+| **`health.adapters`** | `server_mode.rs` | 恒为数组（空数组 = 注册表在但没人接）。只带精简字段，避免每 10 秒一轮的探活响应体膨胀。 |
+| **后台 reaper** | `ingress/mod.rs` | 独立 `tokio::spawn` + `interval(15s)`，与会话清理分开（两个 TTL 差一个数量级）。`list_live` 自己也过滤过期，所以 reaper 只负责「内存不攒死条目」。 |
+| `BrainHandle` 加注册表 | `ingress/mod.rs` | 与 `sessions` 同级：两个入口看**同一张表**，否则「HTTP 侧注册的、REPL 报健康时看不见」。 |
+
+新增测试 15 条（`adapter_registry::tests::*` 8 条 + `server_mode::tests::adapter_*` /
+`health_adapters_*` / `adapters_expire_*` / `registry_is_shared_*` 7 条）。
+**全量 `cargo test --workspace`：1266 既有 + 15 新增 = 1281 passed / 0 failed。**
+
+### Python（`adapters/core`）
+
+| 改动 | 位置 | 说明 |
+|---|---|---|
+| **`registrar.py`（新文件）** | `jarvis_adapter/` | `AdapterRegistrar`：报到 + 心跳 + 下线。**注册失败只 warn 不抛**（Nexus 可能没起）。间隔优先用服务端回的值。`sleep` / `retry_sleep` / `clock` 都可注入。 |
+| 传输层 | `transport.py` | `HttpTransport` 分派三条 `/v1/adapter*` 路径；`StdioTransport` 明确拒绝（stdio 没有注册表，不静默成功）。 |
+| `BrainClient` | `brain.py` | `register_adapter` / `unregister_adapter` / `list_adapters`。**不重试**（下一轮心跳就是重试）。 |
+| 接线 | `main.py` | `_run()` 在 `manager.start_all()` **之后**起 registrar —— 只有真的起来了的插件才该报「在线」。收尾时**先 unregister 再 stop_all**。`_total_active_sessions` 从各管线求和。 |
+| `PipelineBinder.pipelines()` | `pipeline.py` | 返回快照 list（视图在遍历期间被改会抛 `RuntimeError`）。 |
+
+新增测试 21 条（`tests/test_registrar.py`）。
+**全量 `pytest tests/`：1239 既有 + 21 新增 = 1260 passed。**
 
 ---
 
@@ -140,10 +171,10 @@ web/
 
 ---
 
-## 二、后端 API（只有这 8 个，已核实）
+## 二、后端 API（只有这 11 个，已核实）
 
 ```
-GET    /v1/health                  健康 + 生效值（含 exec_shells）
+GET    /v1/health                  健康 + 生效值（含 exec_shells / adapters）
 GET    /v1/models                  模型列表
 POST   /v1/chat                    自定义对话
 POST   /v1/chat/completions        OpenAI 兼容（SSE，收尾帧带 jarvis 扩展）
@@ -151,6 +182,9 @@ GET    /v1/session/{session_id}    查会话历史（第二轮新增）
 DELETE /v1/session/{session_id}    清会话
 POST   /v1/audio/transcriptions    语音转文字
 POST   /v1/audio/speech            文字转语音
+POST   /v1/adapter/register        适配器报到 / 心跳（第三轮新增）
+GET    /v1/adapters                在线适配器列表（第三轮新增）
+DELETE /v1/adapter/{adapter_id}    适配器下线（第三轮新增）
 ```
 
 ### `/v1/health` 真实字段（`server_mode.rs` 的 `HealthResponse`）
@@ -165,13 +199,28 @@ POST   /v1/audio/speech            文字转语音
   "recall_backend": "keyword",    // 可选
   "exec_max_concurrent": 4,       // 可选
   "exec_shells": ["sh", "bash"],  // 可选，执行部握手自报；没连上时不出现
-  "team": "..."                   // 可选，None = 团队未启用
+  "team": "...",                  // 可选，None = 团队未启用
+  "adapters": [                   // 第三轮新增。空数组 = 注册表在但没人接
+    {
+      "id": "qq-main",
+      "platform": "qq",
+      "display_name": "QQ 主号",
+      "voice_input": true,
+      "voice_output": true
+    }
+  ]
 }
 ```
 
 **注意**：`recall_limit` / `recall_backend` / `exec_max_concurrent` / `exec_shells` / `team`
 都是 `#[serde(skip_serializing_if = "Option::is_none")]`，**可能整键不出现**。
 前端必须处理「键不存在」，不能假设有值。
+
+`adapters` 是**例外**：它恒为数组。空数组表达「注册表在，但此刻一个适配器都不在线」
+（这与「键不存在 = 后端版本太旧、不支持注册表」是两件事，前端要分开处理）。
+里面的字段是**精简版** —— 只有身份与语音能力，**没有** `last_seen_ms` /
+`registered_at_ms` / `active_sessions`，因为 health 是每 10 秒一轮的探活，
+塞全字段会让响应体随适配器数量线性膨胀。要完整字段走 `GET /v1/adapters`。
 
 ### `GET /v1/session/{id}` 的响应
 
@@ -214,15 +263,11 @@ data: [DONE]
 
 见「〇、第二轮」。`exec_shells` 从执行部握手自报读，前端不再写死。
 
-### 缺口 3：`health` 不回报适配器状态 —— **仍未做**
+### 缺口 3：`health` 不回报适配器状态 —— **已修（第三轮，注册表方案）**
 
-适配器是独立 Python 进程，health 不知道它们。
-
-**两个思路**：
-- **A**：适配器启动时向 Nexus 注册（需要新端点 `POST /v1/adapter/register`）
-- **B**：前端单独探适配器的健康端点
-
-**建议 A**，但要后端配合。如果短期不做，前端保持「未接（0/5）」的诚实显示。
+见「三之一、适配器注册表」一节的完整说明。结论：按**思路 A** 落地，
+适配器启动时向 Nexus 报到并维持心跳，`/v1/health` 与 `/v1/adapters`
+都能读到真实清单。
 
 ### 缺口 4：阶段时间线是前端猜测 —— **已修（收尾帧方案）**
 
@@ -244,6 +289,111 @@ data: [DONE]
 拿不到上游的 token 计数。要真做，得让 `LlmClient` 把上游的 `usage` 带出来
 一路传到 `TurnOutcome`。编一个数字比留 0 更容易误导按 token 计费的客户端，
 所以现在保持 0。
+
+---
+
+## 三之一、适配器注册表：连线图节点怎么显示真实状态
+
+> 后端已交付（第三轮）。这一节是前端要照着做的部分。
+
+### 为什么需要心跳，而不是「注册一次永久有效」
+
+适配器是**独立 Python 进程**，会崩、会被 `kill -9`、会被 OOM killer 挑中。
+这些情况下它来不及调 `DELETE`，「注册后永久有效」的注册表就会永远显示
+「在线」—— 而**显示一个已经死掉的适配器比显示「未知」更有害**：用户会
+以为「发了没人回」是模型的问题，实际是进程根本不存在。
+
+所以后端定的是「心跳 + 过期」：适配器每 30 秒报到一次，**90 秒**
+没有心跳就从所有列表里消失。三个数字的关系：
+
+| 参数 | 值 | 在哪定 |
+|---|---|---|
+| 心跳间隔 | 30 秒 | `adapter_registry::DEFAULT_HEARTBEAT_SECS` |
+| 过期阈值 | 90 秒（= 3 个心跳周期，容忍连丢两次） | `adapter_registry::LIVENESS_TTL_MS` |
+| 后台清理间隔 | 15 秒 | `adapter_registry::REAP_INTERVAL_SECS` |
+
+两个参数都会在注册响应和 `GET /v1/adapters` 的响应里回给调用方
+（`heartbeat_interval_secs` / `liveness_ttl_ms`），前端**不该写死**这两个数字。
+
+### 前端要用的两个端点
+
+**`GET /v1/adapters`** —— 连线图节点的主数据源（每 15~30 秒一轮就够）：
+
+```json
+{
+  "ok": true,
+  "count": 2,
+  "liveness_ttl_ms": 90000,
+  "heartbeat_interval_secs": 30,
+  "adapters": [
+    {
+      "id": "qq-main",
+      "platform": "qq",
+      "display_name": "QQ 主号",
+      "version": "2.0.0",
+      "voice_input": true,
+      "voice_output": true,
+      "active_sessions": 3,
+      "last_seen_ms": 1796472185543,
+      "registered_at_ms": 1796470000000
+    }
+  ]
+}
+```
+
+**`GET /v1/health` 的 `adapters`** —— 只要身份卡的场景用它（已经在 health 里，
+不必多发一个请求）：
+
+```json
+"adapters": [{"id": "qq-main", "platform": "qq", "display_name": "QQ 主号",
+              "voice_input": true, "voice_output": true}]
+```
+
+### 连线图节点怎么画
+
+三层状态，**不要合并成一个布尔值**：
+
+| 后端事实 | 节点显示 | 为什么这么分 |
+|---|---|---|
+| `adapters` 是空数组 `[]` | **「未接（0）」**，灰点 | 注册表在，但一个适配器都没报到。这是「配置写了 enabled 但进程没起」的典型形态。 |
+| `adapters` 里有 N 条 | **「已接（N）」**，绿点；每个适配器一行 | 真实在线数，不是配置里写了几条。 |
+| `adapters` 键**不存在** | **「未知 · 后端不支持注册表」**，空心圈 | 这是「后端版本旧」而不是「没接适配器」。两者对用户的意义完全不同：前者要升级，后者要启动进程。 |
+
+**关键**：`[]` 与「键不存在」必须分开处理。混成一种，用户就分不清
+「我忘了启适配器」和「我该升级后端」—— 那是两条完全不同的修复动作。
+
+### 每个适配器那一行显示什么
+
+- **主标签** `display_name`，副标签 `platform · v{version}`
+- **语音能力**用两个小图标：`voice_input` → 收语音，`voice_output` → 发语音。
+  两个字段是独立的 —— QQ 能发能收，某些平台只能收。
+- **活跃会话** `active_sessions`：大于 0 时显示「N 个会话处理中」。
+  它是**当前并发**，不是历史累计（历史累计只增不减，比不显示更误导）。
+- **心跳年龄** `now_ms - last_seen_ms`：超过 `liveness_ttl_ms * 2/3`（即 60 秒）
+  可以把点改成黄色并提示「心跳即将超时」。后端那边 90 秒就会把它从列表里删掉，
+  所以这个黄点只是提前量，不是另一个状态。
+
+**不要**用 `registered_at_ms` 画「在线时长」以外的任何东西 ——
+它是**首次**注册时间，心跳不刷新它（`last_seen_ms` 才是心跳时间）。
+两者混用会出现「在线时长一直不增长」或「每次心跳都重置」这种明显错误。
+
+### 什么时候刷新
+
+- **连线图可见时**：15~30 秒轮询 `GET /v1/adapters`。适配器的状态变化本来
+  就以「90 秒过期」为粒度，比这更勤没有信息增益。
+- **切到连线图 Tab 时**：立刻拉一次（用户刚看，要最新）。
+- **`/v1/health` 已经带着 `adapters`**：如果 health 轮询（10 秒）已经在跑，
+  直接用它的 `adapters` 画节点，**不必**再单独拉 `/v1/adapters`。
+  只在用户点开某个适配器要看 `last_seen_ms` / `active_sessions` 时补一次全量。
+
+### 明确不要做的
+
+- **不要**把「配置里 `[adapters.X] enabled = true`」当作在线证据。
+  那条配置只说明「启动时尝试过」，进程可能立刻崩了。
+- **不要**在前端推算过期（比如自己拿 `last_seen_ms` 加 90 秒判死）。
+  后端的 `list_live` 已经在过滤，前端再算一遍会出现两个不一致的真相。
+- **不要**把 `[]` 显示成「加载中」。`[]` 是一个**确定的结论**（没人接），
+  与「还没拉到数据」是两件事。
 
 ---
 

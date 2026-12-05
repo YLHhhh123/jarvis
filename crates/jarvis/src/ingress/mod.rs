@@ -109,6 +109,33 @@ pub struct BrainHandle {
     state: Arc<crate::config_api::ReloadableState>,
     /// 配置文件路径。`None` = 本进程从默认配置启动，没有可写回的目标。
     config_path: Option<std::path::PathBuf>,
+    /// 适配器注册表。
+    ///
+    /// # 为什么在 handle 里而不是 `Deps` 里
+    ///
+    /// `Deps` 是「启动期定死的只读依赖」；注册表每 30 秒变一次，性质与
+    /// `sessions` 相同。两个入口（http / repl）必须看到**同一张表** ——
+    /// 各造一份的后果是「在 HTTP 那侧注册的适配器，REPL 报健康时看不见」。
+    adapters: Arc<crate::adapter_registry::AdapterRegistry>,
+    /// 活的 LLM 客户端。`[llm]` 那五个 hot 字段的改写目标。
+    ///
+    /// # 为什么放在 handle 而不是 `Deps`
+    ///
+    /// 与 `state` 同一个理由：`Deps` 的契约是「不含任何可变状态」，而
+    /// `LlmClient` 内部有 `ArcSwap<LlmSettings>` —— 它是**会变**的。
+    /// 放这里，语义是「这个进程能被热改的运行时期柄」，与
+    /// 「启动期定死的依赖」界限清楚。
+    ///
+    /// # 为什么它与编排器里那份是同一个对象
+    ///
+    /// `Orchestrator::new` 收 `Arc<LlmClient>` 后做的是一次 unsize 转换
+    /// （`Arc<LlmClient>` → `Arc<dyn ChatProvider>`，零成本、不复制）。
+    /// 所以这里 `update_settings` 改到的那份设置，就是编排器下一次请求
+    /// 会读到的那份 —— **这是「热重载真的生效」的全部依据**。
+    ///
+    /// `None` = 本进程没有网络 LLM（纯 mock 装配）。那时 `llm.*` 会
+    /// 如实降级成 `needs_restart`，不谎报生效。
+    llm: Option<Arc<jarvis_brain::LlmClient>>,
 }
 
 impl BrainHandle {
@@ -125,13 +152,19 @@ impl BrainHandle {
                 AppConfig::default(),
             )),
             config_path: None,
+            adapters: Arc::new(crate::adapter_registry::AdapterRegistry::new()),
+            // 这条路径上拿不到 `LlmClient`：`Deps` 里只有 `Arc<dyn ChatProvider>`，
+            // 而 trait 上没有 `update_settings`（见 `LiveTargets::llm` 的文档）。
+            // 于是 `llm.*` 会如实报 `needs_restart` —— 这是测试与假装配的
+            // 正常形态，不是缺陷。
+            llm: None,
         }
     }
 
     /// 挂上真实的配置快照与路径。
     ///
-    /// `serve` 装配完成后调：它同时把 `[team] max_delegations` 的运行时
-    /// 钩子挂进 `ReloadableState`，于是 `PATCH` 那条路能真的热改预算。
+    /// `serve` 装配完成后调：它同时把运行时钩子（委派预算、LLM 客户端）
+    /// 挂进 `ReloadableState`，于是 `PATCH` 那条路能真的热改。
     pub fn with_config(
         mut self,
         cfg: &AppConfig,
@@ -149,21 +182,75 @@ impl BrainHandle {
         if let Some(sup) = self.deps.team.as_ref() {
             state.attach_live(crate::config_api::LiveTargets {
                 delegation_budget: Some(sup.factory().budget().clone()),
+                llm: None,
             });
+        }
+        // LLM 钩子单独挂：走 `attach_llm` 而不是把它塞进上面的 `attach_live`，
+        // 是因为两者可能只有其一（无团队 / 无网络客户端）。
+        if let Some(llm) = self.llm.as_ref() {
+            state.attach_llm(llm.clone());
         }
         self.state = Arc::new(state);
         self.config_path = config_path;
         self
     }
 
+    /// 挂上活的 LLM 客户端（`[llm]` 热换的目标）。
+    ///
+    /// # 为什么是独立的一步而不是 `new` 的参数
+    ///
+    /// `new` 的签名被 20+ 个测试与 `serve_with` 的旧路径用着，而这条路径上
+    /// 大多数场景没有网络客户端（mock / 纯配置命令）。加参数会逼所有调用点
+    /// 写一个 `None`，那是纯噪音。
+    ///
+    /// 顺序要求：必须在 [`Self::with_config`] **之前**调 —— `with_config`
+    /// 会按当时的 `self.llm` 组装 `LiveTargets`。调反了钩子就是空的，
+    /// 表现是「明明传了客户端，`llm.model` 还是报需要重启」。
+    pub fn with_llm(mut self, llm: Arc<jarvis_brain::LlmClient>) -> Self {
+        self.llm = Some(llm);
+        self
+    }
+
     /// 从装配结果直接构造（入口的常规路径）。
     pub fn from_assembled(assembled: crate::assemble::Assembled, cfg: &AppConfig) -> Self {
+        // 先取出 `llm` 再整体交给 `Deps`：`LlmClient` 与编排器内部那个
+        // `Arc<dyn ChatProvider>` 是同一个对象，我们只需要多持有一个句柄。
+        let llm = assembled.llm.clone();
         Self {
             deps: Arc::new(Deps::from_assembled(assembled, cfg)),
             sessions: Arc::new(Sessions::new(MAX_SESSIONS, IDLE_TTL_MS)),
             state: Arc::new(crate::config_api::ReloadableState::new(cfg.clone())),
             config_path: None,
+            adapters: Arc::new(crate::adapter_registry::AdapterRegistry::new()),
+            llm: Some(llm),
         }
+    }
+
+    /// 适配器注册表（HTTP 路由层的 `AppState` 需要它）。
+    pub(crate) fn adapters(&self) -> &Arc<crate::adapter_registry::AdapterRegistry> {
+        &self.adapters
+    }
+
+    /// 共用一份配置快照与适配器表（HTTP handler 包 handle 时用）。
+    ///
+    /// # 为什么必须共用
+    ///
+    /// `AppState::brain()` 每请求都会包一层 `BrainHandle`。若它拿到的是
+    /// `new()` 造出来的**新** `ReloadableState`，那个句柄看到的就是
+    /// `AppConfig::default()`，与 `AppState` 里那份（`PATCH` 改的那份）
+    /// 完全是两个游标。表现是「页面上改完，chat 那条路仍用默认配置」——
+    /// 正是本模块文档里点名的「两个 Arc 必须指向同一份」被违反。
+    ///
+    /// 同样要把 `adapters` 传进去：`/v1/health` 从 handle 读在线适配器，
+    /// 各造一份的话页面上永远是 0。
+    pub(crate) fn with_shared_state(
+        mut self,
+        state: Arc<crate::config_api::ReloadableState>,
+        adapters: Arc<crate::adapter_registry::AdapterRegistry>,
+    ) -> Self {
+        self.state = state;
+        self.adapters = adapters;
+        self
     }
 
     /// 只读依赖（入口需要打启动横幅时用）。
@@ -448,6 +535,31 @@ pub async fn run_all_with(
         }
     });
 
+    // 适配器过期清理。与上面的会话清理分开两个任务，理由不同：
+    //
+    // 1. **节奏差一个数量级**：会话 5 分钟扫一次够用（2 小时 TTL），
+    //    适配器要 15 秒扫一次（90 秒 TTL）。塞进同一个循环，要么会话表
+    //    被扫得太勤，要么淘汰延迟被拉到 5 分钟。
+    // 2. **失败互不影响**：注册表清理只是个 `retain`，不该有机会影响
+    //    正在进行的会话淘汰。两个 task 各自 panic 不会互相带走。
+    //
+    // `list_live` 自己也会过滤过期条目，所以这个任务只负责「内存不攒
+    // 死条目」；即使它被 abort，正确性也不受影响。
+    let adapter_janitor = brain.adapters().clone();
+    let adapter_reaper = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(
+            crate::adapter_registry::REAP_INTERVAL_SECS,
+        ));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let removed = adapter_janitor.reap();
+            if removed > 0 {
+                tracing::debug!(removed, "清理过期适配器");
+            }
+        }
+    });
+
     info!(
         ingress = ?ingresses.iter().map(|i| i.id().to_string()).collect::<Vec<_>>(),
         "入口已就绪"
@@ -456,6 +568,7 @@ pub async fn run_all_with(
     let result = serve_first(ingresses, brain.clone()).await;
 
     reaper.abort();
+    adapter_reaper.abort();
     brain.shutdown().await;
     result
 }

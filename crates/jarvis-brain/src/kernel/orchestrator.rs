@@ -39,6 +39,9 @@ use crate::persona::Persona;
 // `PluginRegistry` / `PluginCapability` 只在 `from_registry` 里出现，
 // 其余路径（`new` / 链式 `with_*`）完全不知道插件系统的存在。
 use crate::plugin::{ChatJsonExt, ChatProvider, PluginCapability, PluginRegistry};
+// `LlmUsage` 先本地别名进来：`TurnOutcome.usage` 与内部累加器都用它，
+// 写全路径会让字段声明的可读性明显变差。
+use crate::stats::LlmUsage;
 use crate::tools_exec::{ToolDispatcher, ToolOutcome};
 use jarvis_proto::{
     Ack, Cancelled, DoneReport, Frame, OutputChunk, ReportLevel, StageReport, StageStatus,
@@ -238,6 +241,29 @@ pub struct TurnOutcome {
     /// 以及「转写出错时用户以为自己在打字」这类误会的解释都靠它。
     /// 纯文本输入时为 `None`，语义与改造前完全一致。
     pub transcription: Option<TranscriptionInfo>,
+    /// 本轮累计的 LLM 用量。
+    ///
+    /// # 为什么是「累计」而不是「单次」
+    ///
+    /// 一轮对话可能调多次 LLM：
+    ///
+    /// * 基本盘是 `decide`（判断要不要执行）+ `summarize`（组织回复），两次；
+    /// * 只有内部工具的轮次要 `summarize_internal`，也是两次；
+    /// * 团队路径每次委派都让一个子智能体跑完整的一轮，
+    ///   每个子智能体自己又至少两次。
+    ///
+    /// OpenAI 的 `usage` 语义就是「这一整轮花了多少」，所以这里也累计 ——
+    /// 只带出最后一次调用的量会让多步轮次严重低报，
+    /// 而按 `usage` 计费的客户端会因此少收钱。
+    ///
+    /// # 数据来源与「不估算」约束
+    ///
+    /// 全部来自上游响应的 `usage` 字段，经 [`crate::stats::LlmUsage::add`]
+    /// 逐层累加。上游没给（网关不返回、模型不返回、字段为 `null`）时
+    /// 对应调用贡献 0，**不做任何字符数估算** —— 估算值会让计费算错钱，
+    /// 比报 0 危险得多。所以这里为 `Default`（全 0）是完全合法的状态，
+    /// 意思是「这一轮一个真实计数都没拿到」。
+    pub usage: LlmUsage,
 }
 
 /// 一轮输入的媒体。
@@ -621,7 +647,10 @@ impl Orchestrator {
     }
 
     /// 当前 chat provider 的模型名。日志 / doctor 用。
-    pub fn model(&self) -> &str {
+    ///
+    /// 返回 `String`：模型名可热换（见 `plugin::ChatProvider::model` 的文档），
+    /// `&str` 活不过这次调用。
+    pub fn model(&self) -> String {
         self.chat.model()
     }
 
@@ -957,7 +986,14 @@ impl Orchestrator {
         }
 
         // 1) 让 LLM 判断要不要执行（失败按配置降级）
-        let decision = self.decide(persona, memories, user_text).await?;
+        //
+        //    用量从这一步开始累计。为什么在 `handle_turn` 里攒而不是让每层
+        //    自己写回 `Stats`：`Stats` 是**进程级**观测量，它答不了
+        //    「这一轮花了多少」。OpenAI 兼容层要的正是后者 ——
+        //    每轮一个 `usage`，所以累加器必须活在一轮的作用域里。
+        let (decision, decide_usage) = self.decide(persona, memories, user_text).await?;
+        let mut usage = LlmUsage::default();
+        usage.add(&decide_usage);
 
         // 2) 先跑内部工具（查记忆 / 写记忆）。
         //
@@ -979,9 +1015,10 @@ impl Orchestrator {
                 failed = run.failed,
                 "本轮只有内部工具，不下发任务"
             );
-            let reply = self
+            let (reply, sum_usage) = self
                 .summarize_internal(persona, user_text, &decision, &run.results)
                 .await?;
+            usage.add(&sum_usage);
             self.stats.record_turn(false);
             return Ok(TurnOutcome {
                 reply,
@@ -991,6 +1028,8 @@ impl Orchestrator {
                 decision,
                 // 纯文本路径：没有转写发生。
                 transcription: None,
+                // decide + summarize_internal 两次调用的合计。
+                usage,
             });
         }
 
@@ -999,9 +1038,10 @@ impl Orchestrator {
             // 混着 Execute + Internal 但模型判定不用执行时，Internal 结果仍然
             // 值得用起来 —— 否则「查记忆然后告诉我要不要跑」这类请求会丢信息。
             if !run.results.is_empty() {
-                let reply = self
+                let (reply, sum_usage) = self
                     .summarize_internal(persona, user_text, &decision, &run.results)
                     .await?;
+                usage.add(&sum_usage);
                 self.stats.record_turn(false);
                 return Ok(TurnOutcome {
                     reply,
@@ -1011,6 +1051,8 @@ impl Orchestrator {
                     decision,
                     // 纯文本路径：没有转写发生。
                     transcription: None,
+                    // decide + summarize_internal 两次调用的合计。
+                    usage,
                 });
             }
 
@@ -1035,6 +1077,8 @@ impl Orchestrator {
                 decision,
                 // 纯文本路径：没有转写发生。
                 transcription: None,
+                // 这一轮只有 decide 一次 LLM 调用（direct_reply 直接来自判断结果）。
+                usage,
             });
         }
 
@@ -1066,7 +1110,8 @@ impl Orchestrator {
         let trace = self.collect(task_id.clone(), rx).await;
 
         // 8) 汇总
-        let reply = self.summarize(persona, user_text, &decision, &trace).await?;
+        let (reply, sum_usage) = self.summarize(persona, user_text, &decision, &trace).await?;
+        usage.add(&sum_usage);
 
         // 执行等待时间：从下发到收到终态
         if let Some(d) = trace.done.as_ref() {
@@ -1083,6 +1128,8 @@ impl Orchestrator {
             decision,
             // 纯文本路径：没有转写发生。
             transcription: None,
+            // decide + summarize 的合计。执行部本身不调 LLM，不贡献用量。
+            usage,
         })
     }
 
@@ -1220,7 +1267,7 @@ impl Orchestrator {
         user_text: &str,
         decision: &IntentDecision,
         internal: &[(String, String)],
-    ) -> Result<String> {
+    ) -> Result<(String, LlmUsage)> {
         let mut prompt = String::new();
         prompt.push_str(&persona.render());
         prompt.push('\n');
@@ -1243,15 +1290,29 @@ impl Orchestrator {
             Message::user(prompt),
         ];
 
-        match self.chat.chat(&messages).await {
-            Ok(text) if !text.trim().is_empty() => Ok(text.trim().to_string()),
-            Ok(_) => {
+        // 用 `chat_with_usage` 而不是 `chat`：这一路也是一次真实的 LLM 调用，
+        // 它的 token 同样是本轮成本的一部分。
+        // 以前这里走 `chat`（不带用量），导致「只有内部工具的轮次」
+        // 在 OpenAI 响应的 `usage` 里永远是 0 —— 即使上游明明返回了计数。
+        let t0 = std::time::Instant::now();
+        match self.chat.chat_with_usage(&messages).await {
+            Ok((text, usage)) if !text.trim().is_empty() => {
+                self.stats.record_llm_success(usage);
+                Ok((text.trim().to_string(), usage))
+            }
+            Ok((_, usage)) => {
                 // 与 summarize 同一条规则：空串不能当回复发给用户。
                 // 这里退到原始工具结果 —— 它至少是真的。
+                //
+                // 用量仍然保留：上游确实产出了（哪怕只有 reasoning）并计费了，
+                // 丢掉它等于少报成本。
+                self.stats.record_llm_success(usage);
                 warn!("LLM 组织内部工具结果时返回空串，降级为原始结果");
-                Ok(render_internal_results(internal))
+                Ok((render_internal_results(internal), usage))
             }
             Err(e) => {
+                self.stats.record_llm_failure();
+                // 失败分支的用量如实记 0：拿不到响应就没有真实计数。
                 warn!(
                     error = %e,
                     policy = ?self.config.on_summarize_failure,
@@ -1260,9 +1321,10 @@ impl Orchestrator {
                 match self.config.on_summarize_failure {
                     // 抛错在这里是安全的：什么都没执行，用户重试没有副作用。
                     FallbackPolicy::Fail => Err(e),
-                    FallbackPolicy::RuleBased | FallbackPolicy::Degrade => {
-                        Ok(render_internal_results(internal))
-                    }
+                    FallbackPolicy::RuleBased | FallbackPolicy::Degrade => Ok((
+                        render_internal_results(internal),
+                        LlmUsage::default(),
+                    )),
                 }
             }
         }
@@ -1277,7 +1339,7 @@ impl Orchestrator {
         persona: &Persona,
         memories: &[MemoryItem],
         user_text: &str,
-    ) -> Result<IntentDecision> {
+    ) -> Result<(IntentDecision, LlmUsage)> {
         let mut prompt = String::new();
         prompt.push_str(&persona.render());
         prompt.push('\n');
@@ -1320,26 +1382,31 @@ impl Orchestrator {
         ];
 
         let t0 = std::time::Instant::now();
-        let decision: IntentDecision = match self.chat.chat_json_with_usage(&messages).await {
-            Ok((d, usage)) => {
-                self.stats.record_llm_success(usage);
-                self.stats.record_decide_time(t0.elapsed());
-                d
-            }
-            Err(e) => {
-                self.stats.record_llm_failure();
-                self.stats.record_degradation();
-                self.stats.record_decide_time(t0.elapsed());
-                // 降级在这里而不是在 handle_turn：调用方不该关心
-                // 「判断失败」这件事发生在哪一层，它只该看到结果与策略一致。
-                warn!(
-                    error = %e,
-                    policy = ?self.config.on_decide_failure,
-                    "LLM 意图判断失败，按配置降级"
-                );
-                return self.decide_fallback(user_text, e);
-            }
-        };
+        let (decision, usage): (IntentDecision, LlmUsage) =
+            match self.chat.chat_json_with_usage(&messages).await {
+                Ok((d, usage)) => {
+                    self.stats.record_llm_success(usage);
+                    self.stats.record_decide_time(t0.elapsed());
+                    (d, usage)
+                }
+                Err(e) => {
+                    self.stats.record_llm_failure();
+                    self.stats.record_degradation();
+                    self.stats.record_decide_time(t0.elapsed());
+                    // 降级在这里而不是在 handle_turn：调用方不该关心
+                    // 「判断失败」这件事发生在哪一层，它只该看到结果与策略一致。
+                    warn!(
+                        error = %e,
+                        policy = ?self.config.on_decide_failure,
+                        "LLM 意图判断失败，按配置降级"
+                    );
+                    // 降级分支的用量如实记 0：这次请求确实没有可用响应，
+                    // 也就没有任何真实计数可报。不在这里「补」一个估计值。
+                    return self
+                        .decide_fallback(user_text, e)
+                        .map(|d| (d, LlmUsage::default()));
+                }
+            };
 
         // 基本一致性校验：说了要执行，却什么都没批注。
         //
@@ -1362,7 +1429,7 @@ impl Orchestrator {
             );
         }
 
-        Ok(decision)
+        Ok((decision, usage))
     }
 
     /// 渲染 `decide` 的额外系统段。
@@ -1441,7 +1508,7 @@ impl Orchestrator {
         user_text: &str,
         decision: &IntentDecision,
         trace: &ExecutionTrace,
-    ) -> Result<String> {
+    ) -> Result<(String, LlmUsage)> {
         let mut prompt = String::new();
         prompt.push_str(&persona.render());
         prompt.push('\n');
@@ -1478,9 +1545,10 @@ impl Orchestrator {
                 if trimmed.is_empty() {
                     warn!("LLM 汇总返回空串，降级到 trace 渲染");
                     self.stats.record_degradation();
-                    return Ok(Self::degraded_result_line(trace));
+                    // 空串也要把用量带出去：上游确实算了费。
+                    return Ok((Self::degraded_result_line(trace), usage));
                 }
-                Ok(trimmed.to_string())
+                Ok((trimmed.to_string(), usage))
             }
             Err(e) => {
                 self.stats.record_llm_failure();
@@ -1491,7 +1559,9 @@ impl Orchestrator {
                     policy = ?self.config.on_summarize_failure,
                     "LLM 汇总失败，按配置降级"
                 );
+                // 失败分支没有真实计数可报，如实 0。
                 self.summarize_fallback(trace, e)
+                    .map(|text| (text, LlmUsage::default()))
             }
         }
     }
@@ -1986,6 +2056,21 @@ mod tests {
     impl MockLlm {
         /// `bodies` 是按请求次序返回的 `content` 字符串，用完后重复最后一条。
         async fn start(bodies: Vec<String>) -> Self {
+            Self::start_with_usage(bodies, None).await
+        }
+
+        /// 同上，但每次响应都带上固定的 `usage`。
+        ///
+        /// # 为什么需要这个变体
+        ///
+        /// 「上游给了 usage 就透传」这条链路，只有在**真的发 HTTP 请求**时
+        /// 才覆盖得到：`LlmClient` 的解析、`add` 的累加、`TurnOutcome` 的
+        /// 携带，三处任何一处断了，这里的断言都会失败。
+        /// 用假的 `ChatProvider` 直接返回一个 `LlmUsage` 是测不到解析那一层的。
+        async fn start_with_usage(
+            bodies: Vec<String>,
+            usage: Option<crate::stats::LlmUsage>,
+        ) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("绑定回环端口");
@@ -2004,6 +2089,7 @@ mod tests {
                         .or_else(|| bodies.last())
                         .cloned()
                         .unwrap_or_default();
+                    let usage = usage;
 
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2011,13 +2097,31 @@ mod tests {
                         let mut buf = vec![0u8; 8192];
                         let _ = sock.read(&mut buf).await;
 
-                        let body = serde_json::json!({
+                        let mut body = serde_json::json!({
                             "choices": [{
                                 "message": {"role": "assistant", "content": content},
                                 "finish_reason": "stop"
                             }]
-                        })
-                        .to_string();
+                        });
+                        // 只有测试显式给了 usage 才写这个键。
+                        // `start`（不给 usage）因此仍然覆盖「上游不返回 usage」那条路。
+                        if let Some(u) = usage {
+                            let mut obj = serde_json::json!({
+                                "prompt_tokens": u.prompt_tokens,
+                                "completion_tokens": u.completion_tokens,
+                                "total_tokens": u.total(),
+                            });
+                            if u.reasoning_tokens > 0 {
+                                obj["completion_tokens_details"] =
+                                    serde_json::json!({"reasoning_tokens": u.reasoning_tokens});
+                            }
+                            if u.cache_hit_tokens > 0 {
+                                obj["prompt_tokens_details"] =
+                                    serde_json::json!({"cached_tokens": u.cache_hit_tokens});
+                            }
+                            body["usage"] = obj;
+                        }
+                        let body = body.to_string();
 
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -2845,7 +2949,7 @@ mod tests {
         let decision = exec_decision();
         let trace = trace_with_done(true);
 
-        let reply = orch
+        let (reply, _usage) = orch
             .summarize(&persona(), "执行构建", &decision, &trace)
             .await
             .expect("应降级为 trace 渲染");
@@ -2865,7 +2969,7 @@ mod tests {
         );
         let decision = exec_decision();
 
-        let ok_reply = orch
+        let (ok_reply, _u1) = orch
             .summarize(&persona(), "执行构建", &decision, &trace_with_done(true))
             .await
             .unwrap();
@@ -2875,7 +2979,7 @@ mod tests {
             "必须告诉用户活已经干了，否则他会重试: {ok_reply}"
         );
 
-        let fail_reply = orch
+        let (fail_reply, _u2) = orch
             .summarize(&persona(), "执行构建", &decision, &trace_with_done(false))
             .await
             .unwrap();
@@ -2892,7 +2996,7 @@ mod tests {
         );
         let decision = exec_decision();
         // 没有 done / cancelled：状态未知，不能编一个「已完成」出来
-        let reply = orch
+        let (reply, _usage) = orch
             .summarize(&persona(), "执行构建", &decision, &ExecutionTrace::default())
             .await
             .unwrap();
@@ -3235,7 +3339,7 @@ mod tests {
                 .to_string(),
         )];
 
-        let reply = orch
+        let (reply, _usage) = orch
             .summarize_internal(&persona(), "端口是多少", &decision, &results)
             .await
             .expect("RuleBased 下应降级为原始结果");
@@ -3871,6 +3975,198 @@ mod tests {
         assert_eq!(snap.llm_calls, 1, "应当记录了一次 LLM 调用");
         assert_eq!(snap.llm_failures, 0);
         assert_eq!(snap.turns, 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // usage 透传（用例 6 / 7 / 11）
+    //
+    // 这三条走的是**真的 HTTP**：`MockLlm` 起一个最小 OpenAI 兼容服务，
+    // 在响应体里带 `usage`。这样 `LlmClient` 的解析、`add` 的累加、
+    // `TurnOutcome` 的携带三处任何一处断了都会被抓到。
+    // 用一个假 `ChatProvider` 直接返回 `LlmUsage` 是测不到解析那一层的。
+    // -----------------------------------------------------------------------
+
+    /// 用例 6：一轮「decide + summarize」两次调用 → usage 是两次之和。
+    ///
+    /// 这条是整件事的核心断言。以前 `decide` 里的 usage 被就地丢弃，
+    /// 所以哪怕 `summarize` 带出来了，OpenAI 响应里也只是一半。
+    #[tokio::test]
+    async fn turn_usage_is_sum_of_decide_and_summarize() {
+        // 要走到 summarize：needs_execution = true + 有 annotation。
+        let decision = IntentDecision {
+            needs_execution: true,
+            direct_reply: String::new(),
+            annotation: "ls -la".into(),
+            constraints: Vec::new(),
+            context: String::new(),
+            estimated_seconds: 0,
+            reasoning: "要看目录".into(),
+            tool_calls: Vec::new(),
+        };
+        // 上游每次都给 11/7（固定值，便于按次数乘法验证）。
+        let per_call = LlmUsage {
+            prompt_tokens: 11,
+            completion_tokens: 7,
+            reasoning_tokens: 0,
+            cache_hit_tokens: 0,
+        };
+        let llm = MockLlm::start_with_usage(
+            vec![decision_json(&decision), "目录里有两个文件。".into()],
+            Some(per_call),
+        )
+        .await;
+        let ex = MockExecutor::accepting_auto_done();
+        let orch = Orchestrator::new(llm.client(), ex, OrchestratorConfig::default());
+
+        let out = orch
+            .handle_turn(&persona(), &[], "看看目录")
+            .await
+            .expect("这一轮应当正常结束");
+
+        assert!(out.executed, "needs_execution=true 时应当走执行部");
+        assert_eq!(llm.calls(), 2, "应为 decide + summarize 两次调用");
+        assert_eq!(
+            out.usage.prompt_tokens, 22,
+            "两次调用各 11，合计 22（只报最后一次会得到 11）"
+        );
+        assert_eq!(out.usage.completion_tokens, 14, "两次各 7，合计 14");
+        assert_eq!(out.usage.total(), 36, "total 应为 22 + 14");
+    }
+
+    /// 用例 11（编排器侧）：mock 上游返回固定 usage → 断言透传值逐字一致。
+    ///
+    /// 与用例 6 的区别：这里只走一次 LLM 调用（`direct_reply` 路径），
+    /// 所以断言的是「单次值原样透传」，没有任何累加掩盖解析错误。
+    /// 明细字段（reasoning / cached）也一起验，它们是子集，不许被加到 total。
+    #[tokio::test]
+    async fn upstream_usage_is_passed_through_verbatim() {
+        let decision = IntentDecision {
+            needs_execution: false,
+            direct_reply: "你好呀".into(),
+            annotation: String::new(),
+            constraints: Vec::new(),
+            context: String::new(),
+            estimated_seconds: 0,
+            reasoning: "闲聊".into(),
+            tool_calls: Vec::new(),
+        };
+        let fixed = LlmUsage {
+            prompt_tokens: 1234,
+            completion_tokens: 567,
+            reasoning_tokens: 89,
+            cache_hit_tokens: 1000,
+        };
+        let llm = MockLlm::start_with_usage(vec![decision_json(&decision)], Some(fixed)).await;
+        let ex = MockExecutor::accepting();
+        let orch = Orchestrator::new(llm.client(), ex, OrchestratorConfig::default());
+
+        let out = orch
+            .handle_turn(&persona(), &[], "你好")
+            .await
+            .expect("直接回复的一轮应当正常结束");
+
+        assert!(!out.executed);
+        assert_eq!(llm.calls(), 1, "只有 decide 一次调用");
+        assert_eq!(out.usage.prompt_tokens, 1234);
+        assert_eq!(out.usage.completion_tokens, 567);
+        assert_eq!(out.usage.reasoning_tokens, 89, "推理明细也要透传");
+        assert_eq!(out.usage.cache_hit_tokens, 1000, "缓存命中也要透传");
+        assert_eq!(out.usage.total(), 1801, "total 只算 prompt + completion");
+    }
+
+    /// 上游不返回 usage → `TurnOutcome.usage` 是全 0，且这一轮照常成功。
+    ///
+    /// 这是「拿不到就回 0，绝不估算」的可执行证据：
+    /// 响应里没有 usage 时，`LlmClient` 解析出 0，
+    /// 整条链路不许 panic、不许编数字、也不许让对话失败。
+    #[tokio::test]
+    async fn missing_upstream_usage_yields_zero_without_failing() {
+        let decision = IntentDecision {
+            needs_execution: false,
+            direct_reply: "好".into(),
+            annotation: String::new(),
+            constraints: Vec::new(),
+            context: String::new(),
+            estimated_seconds: 0,
+            reasoning: "闲聊".into(),
+            tool_calls: Vec::new(),
+        };
+        // `start`（不带 usage 参数）= 响应体里没有 `usage` 键。
+        let llm = MockLlm::start(vec![decision_json(&decision)]).await;
+        let ex = MockExecutor::accepting();
+        let orch = Orchestrator::new(llm.client(), ex, OrchestratorConfig::default());
+
+        let out = orch
+            .handle_turn(&persona(), &[], "你好")
+            .await
+            .expect("上游不给 usage 不该让这一轮失败");
+
+        assert_eq!(out.reply, "好", "回复必须照常返回");
+        assert_eq!(out.usage, LlmUsage::default(), "拿不到就如实全 0");
+        assert!(out.usage.is_empty());
+        assert_eq!(out.usage.total(), 0);
+    }
+
+    /// 上游把 usage 给成 `null` → 同样回 0，不 panic。
+    ///
+    /// 与上一条是**不同的解析路径**（`Option` 的 null 分支 vs 字段缺失），
+    /// 所以两条都要覆盖。
+    #[tokio::test]
+    async fn null_upstream_usage_yields_zero() {
+        let decision = IntentDecision {
+            needs_execution: false,
+            direct_reply: "好".into(),
+            annotation: String::new(),
+            constraints: Vec::new(),
+            context: String::new(),
+            estimated_seconds: 0,
+            reasoning: "闲聊".into(),
+            tool_calls: Vec::new(),
+        };
+        // 手搭一个专门回 `"usage": null` 的服务：`MockLlm` 的两种构造
+        // 只能表达「有」和「没有」，表达不了显式 null。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let content = decision_json(&decision);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let content = content.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": serde_json::Value::Null,
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = Arc::new(
+            LlmClient::new(&format!("http://{addr}/v1"), "", "mock")
+                .unwrap()
+                .with_max_retries(0),
+        );
+        let orch = Orchestrator::new(client, MockExecutor::accepting(), OrchestratorConfig::default());
+        let out = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+
+        assert_eq!(out.usage, LlmUsage::default(), "显式 null 也回 0");
     }
 }
 

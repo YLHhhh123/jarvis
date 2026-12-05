@@ -604,6 +604,16 @@ class PipelineBinder:
         self._pipelines[key] = pipeline
         return pipeline
 
+    def pipelines(self) -> list[Pipeline]:
+        """当前已绑定的所有管线（诊断 / 注册表心跳用）。
+
+        返回 list 而不是 dict.values() 的视图：调用方会遍历它并读
+        ``active_sessions``，而视图在遍历期间若有人 for_plugin 会抛
+        ``RuntimeError: dictionary changed size during iteration``。
+        复制一份的代价是几个指针，比一个偶发的运行时错误便宜得多。
+        """
+        return list(self._pipelines.values())
+
 
 def describe_decision(decision: Decision) -> str:
     """一行日志用的判定摘要。"""
