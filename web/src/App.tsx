@@ -3,21 +3,23 @@
  */
 
 import { useState } from 'react'
-import { MessageSquare, GitBranch, Terminal } from 'lucide-react'
+import { MessageSquare, GitBranch, Terminal, SlidersHorizontal } from 'lucide-react'
 import { JarvisProvider, useJarvis } from './state/JarvisContext'
 import { ChatPage } from './components/chat/ChatPage'
 import { FlowPage } from './components/flow/FlowPage'
 import { ConsolePage } from './components/console/ConsolePage'
+import { SettingsPage } from './components/settings/SettingsPage'
 import { OfflineGate } from './components/OfflineGate'
 import { BACKEND_URL } from './api/client'
 import { ago } from './lib/format'
 
-type Tab = 'chat' | 'flow' | 'console'
+type Tab = 'chat' | 'flow' | 'console' | 'settings'
 
 const TABS: Array<{ id: Tab; label: string; icon: typeof MessageSquare }> = [
   { id: 'chat', label: '对话', icon: MessageSquare },
   { id: 'flow', label: '连线图', icon: GitBranch },
   { id: 'console', label: '控制台', icon: Terminal },
+  { id: 'settings', label: '设置', icon: SlidersHorizontal },
 ]
 
 function Shell() {
@@ -114,8 +116,10 @@ function Shell() {
           <ChatPage />
         ) : tab === 'flow' ? (
           <FlowPage />
-        ) : (
+        ) : tab === 'console' ? (
           <ConsolePage />
+        ) : (
+          <SettingsPage />
         )}
       </main>
 

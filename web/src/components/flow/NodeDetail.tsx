@@ -6,7 +6,7 @@
  */
 
 import { X } from 'lucide-react'
-import type { Health } from '../../api/types'
+import type { AdapterInfo, Health } from '../../api/types'
 import { LAYERS, pluginsFor, statsFor, type NodeId, type PluginRow } from './layerData'
 
 const STATE_TEXT: Record<PluginRow['state'], { label: string; cls: string; dot: string }> = {
@@ -19,15 +19,19 @@ const STATE_TEXT: Record<PluginRow['state'], { label: string; cls: string; dot: 
 export function NodeDetail({
   node,
   health,
+  adapters,
   onClose,
 }: {
   node: NodeId
   health: Health | null
+  /** 在线适配器。
+ull = 还没读到。 */
+  adapters: AdapterInfo[] | null
   onClose: () => void
 }) {
   const layer = LAYERS[node]
-  const plugins = pluginsFor(node, health)
-  const stats = statsFor(node, health)
+  const plugins = pluginsFor(node, health, adapters)
+  const stats = statsFor(node, health, adapters)
 
   return (
     <aside className="flex h-full w-full flex-col border-t border-line bg-panel lg:w-[380px] lg:border-l lg:border-t-0">
@@ -96,7 +100,7 @@ export function NodeDetail({
       </div>
 
       <footer className="border-t border-line px-5 py-3 text-[10px] leading-relaxed text-dim">
-        后端没有管理 API，本面板只读。改配置要改 <span className="font-mono">jarvis.toml</span> 后重启。
+        本面板只读。要改配置去「设置」，热生效的字段立即生效，其余标了「需重启」。
       </footer>
     </aside>
   )

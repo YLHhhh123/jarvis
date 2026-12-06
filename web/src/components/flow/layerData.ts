@@ -8,7 +8,7 @@
  * 「配置值」在 serve 模式下前端拿不到，界面上一律标成「未上报」而不是编一个。
  */
 
-import type { Health } from '../../api/types'
+import type { AdapterInfo, Health } from '../../api/types'
 
 export type NodeId = 'adapter' | 'brain' | 'exec'
 export type EdgeId = 'adapter-brain' | 'brain-exec'
@@ -81,15 +81,64 @@ const EXEC_BACKENDS: Array<{ id: string; role: string }> = [
   { id: 'mcp', role: 'MCP 工具服务器' },
 ]
 
-/** 适配器层的插件行。适配器是**独立进程**，健康检查里没有任何它的信息。 */
-export function adapterPlugins(health: Health | null): PluginRow[] {
-  return ADAPTER_PLATFORMS.map((p) => ({
-    id: p.id,
-    role: p.role,
-    // 诚实的答案：后端查不到。写成「未接」而不是猜。
-    state: 'unknown' as const,
-    basis: '适配器是独立 Python 进程，/v1/health 不回报其状态',
-  }))
+/**
+ * 适配器层的插件行。
+ *
+ * 适配器是独立进程，但后端有 `/v1/adapters`（心跳注册表）：
+ * 注册了的平台显示真实状态，没注册的就是「未接」——
+ * 那个「未接」现在是**事实**（它真的没连上），不是「查不到」。
+ */
+export function adapterPlugins(adapters: AdapterInfo[] | null): PluginRow[] {
+  // 后端没起 / 还没拉到：诚实地说「查不到」，别把空数组当成「一个都没接」。
+  if (adapters === null) {
+    return ADAPTER_PLATFORMS.map((p) => ({
+      id: p.id,
+      role: p.role,
+      state: 'unknown' as const,
+      basis: '尚未读到 /v1/adapters',
+    }))
+  }
+
+  // 同一个平台可能起了多个实例（两个 QQ 号），按平台聚合但保留 id 列表。
+  const byPlatform = new Map<string, AdapterInfo[]>()
+  for (const a of adapters) {
+    const arr = byPlatform.get(a.platform) ?? []
+    arr.push(a)
+    byPlatform.set(a.platform, arr)
+  }
+
+  const rows: PluginRow[] = ADAPTER_PLATFORMS.map((p) => {
+    const live = byPlatform.get(p.id)
+    if (!live || live.length === 0) {
+      return {
+        id: p.id,
+        role: p.role,
+        state: 'off' as const,
+        basis: '未在注册表里（没起，或心跳已过期）',
+      }
+    }
+    const ids = live.map((a) => a.id).join('、')
+    const sessions = live.reduce((sum, a) => sum + a.active_sessions, 0)
+    return {
+      id: p.id,
+      role: p.role,
+      state: 'active' as const,
+      basis: `${live.length} 个实例（${ids}）· ${sessions} 个会话在跑`,
+    }
+  })
+
+  // 后端注册了但我们不认识的平台（将来新增的）—— 不能吞掉。
+  for (const [platform, live] of byPlatform) {
+    if (ADAPTER_PLATFORMS.some((p) => p.id === platform)) continue
+    rows.push({
+      id: platform,
+      role: '未在前端清单里的平台',
+      state: 'active' as const,
+      basis: `${live.length} 个实例 · ${live.map((a) => a.id).join('、')}`,
+    })
+  }
+
+  return rows
 }
 
 /** 决策部的插件行：拿 health 的生效值去认领。 */
@@ -175,8 +224,12 @@ export function execPlugins(health: Health | null): PluginRow[] {
   }))
 }
 
-export function pluginsFor(id: NodeId, health: Health | null): PluginRow[] {
-  if (id === 'adapter') return adapterPlugins(health)
+export function pluginsFor(
+  id: NodeId,
+  health: Health | null,
+  adapters: AdapterInfo[] | null = null,
+): PluginRow[] {
+  if (id === 'adapter') return adapterPlugins(adapters)
   if (id === 'brain') return brainPlugins(health)
   return execPlugins(health)
 }
@@ -192,11 +245,35 @@ export interface StatRow {
 /** 后端没起时，节点上该显示什么。 */
 const OFFLINE_ROWS: StatRow[] = [{ key: '状态', value: '未知 · 后端未连接', source: 'missing' }]
 
-export function statsFor(id: NodeId, health: Health | null): StatRow[] {
+export function statsFor(
+  id: NodeId,
+  health: Health | null,
+  adapters: AdapterInfo[] | null = null,
+): StatRow[] {
   if (!health) return OFFLINE_ROWS
   if (id === 'adapter') {
+    // 「未接」以前是「后端查不到」，现在注册表能查了 ——
+    // null = 还没拉到（查不到），空数组 = 真的一台都没接（事实）。
+    // 这两种必须分开显示，混为一谈会让「功能坏了」和「没启动」看起来一样。
+    if (adapters === null) {
+      return [
+        { key: '平台', value: '读取中…', source: 'missing' },
+        { key: '传输', value: 'HTTP → /v1/chat', source: 'health' },
+        { key: '会话隔离', value: '按 session_id 分会话', source: 'health' },
+      ]
+    }
+    const platforms = new Set(adapters.map((a) => a.platform))
+    const sessions = adapters.reduce((sum, a) => sum + a.active_sessions, 0)
     return [
-      { key: '平台', value: '未接（0 / 5 启用）', source: 'missing' },
+      {
+        key: '平台',
+        value:
+          adapters.length === 0
+            ? '未接（0 / 5 启用）'
+            : `${platforms.size} / 5 个平台 · ${adapters.length} 个实例`,
+        source: adapters.length === 0 ? 'missing' : 'health',
+      },
+      { key: '在跑会话', value: String(sessions), source: 'health' },
       { key: '传输', value: 'HTTP → /v1/chat', source: 'health' },
       { key: '会话隔离', value: '按 session_id 分会话', source: 'health' },
     ]

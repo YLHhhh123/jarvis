@@ -19,6 +19,10 @@ import type {
   ModelList,
   SessionInfo,
   StageReport,
+  AdapterList,
+  ConfigSchema,
+  ConfigView,
+  PatchResult,
 } from './types'
 
 export const BACKEND_URL = 'http://127.0.0.1:8787'
@@ -518,4 +522,61 @@ export function normalizeStages(raw: unknown): StageReport[] {
     })
   }
   return out
+}
+
+// ---------------------------------------------------------------------------
+// 配置管理
+// ---------------------------------------------------------------------------
+
+/**
+ * 读当前配置。
+ *
+ * 敏感值（api_key / token）**永远不会**以明文回来 —— 后端换成了
+ * `{api_key_set, api_key_preview}`。前端不能假设它是字符串。
+ */
+export function getConfig(signal?: AbortSignal): Promise<ConfigView> {
+  return request<ConfigView>({ path: '/v1/config', signal })
+}
+
+/**
+ * 读可改字段的元数据。
+ *
+ * `reload` 字段决定前端怎么显示：`hot` 的改完立即生效，
+ * `restart` 的必须明确告诉用户「改完要重启服务」——
+ * 不说清的话，用户改了没反应会以为功能坏了。
+ */
+export function getConfigSchema(signal?: AbortSignal): Promise<ConfigSchema> {
+  return request<ConfigSchema>({ path: '/v1/config/schema', signal })
+}
+
+/**
+ * 局部更新配置。
+ *
+ * `patch` 的键是点路径（`llm.model`），值是新值。
+ * 后端会：校验 → 备份 → 原子写回 → 热重载能热的部分。
+ *
+ * **写回会丢 TOML 注释**（toml crate 的行为），所以后端强制备份，
+ * 响应里的 `backup_path` 要显示给用户。
+ */
+export function patchConfig(patch: Record<string, unknown>): Promise<PatchResult> {
+  return request<PatchResult>({ method: 'PATCH', path: '/v1/config', json: patch })
+}
+
+/** 从文件重新加载（有人手改了 jarvis.toml 时用）。 */
+export function reloadConfig(): Promise<PatchResult> {
+  return request<PatchResult>({ method: 'POST', path: '/v1/config/reload', json: {} })
+}
+
+// ---------------------------------------------------------------------------
+// 适配器注册
+// ---------------------------------------------------------------------------
+
+/**
+ * 列出在线适配器。
+ *
+ * 后端用心跳判定在线（默认 30s 心跳 / 90s 过期），
+ * 所以这里的列表**可能不含刚崩掉的适配器** —— 显示「未接」是诚实的。
+ */
+export function getAdapters(signal?: AbortSignal): Promise<AdapterList> {
+  return request<AdapterList>({ path: '/v1/adapters', signal })
 }

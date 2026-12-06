@@ -199,3 +199,142 @@ export interface ApiLogEntry {
   /** 流式请求的帧数。 */
   frames?: number
 }
+
+// ---------------------------------------------------------------------------
+// 配置管理（`/v1/config*`）
+// ---------------------------------------------------------------------------
+
+/**
+ * `GET /v1/config` 的响应。
+ *
+ * 形状是**整个 AppConfig 的 JSON 视图**，但敏感字段被换成了哨兵对象：
+ * `api_key` 不再是字符串，而是 `{api_key_set, api_key_preview}`。
+ * 前端必须按这个形状读，直接当 string 用会拿到 `[object Object]`。
+ */
+export interface MaskedSecret {
+  api_key_set: boolean
+  /** 只露尾部 4 位，如 `...lJco`。未设置时后端可能整键不给。 */
+  api_key_preview?: string
+}
+
+export interface ConfigView {
+  /** 配置文件路径。为 null 表示从内置默认启动（此时 PATCH 会 400）。 */
+  config_path: string | null
+  llm?: {
+    base_url?: string
+    model?: string
+    api_key?: MaskedSecret
+    temperature?: number
+    max_tokens?: number
+    timeout_seconds?: number
+    max_retries?: number
+  }
+  embedding?: {
+    base_url?: string
+    model?: string
+    api_key?: MaskedSecret
+    batch_size?: number
+    timeout_seconds?: number
+  }
+  memory?: {
+    backend?: string
+    db_path?: string
+    index_path?: string
+    top_k?: number
+    half_life_hours?: number
+  }
+  persona?: { db_path?: string; default_persona_id?: string }
+  exec?: {
+    timeout_seconds?: number
+    max_concurrent?: number
+    allowed_commands?: string[]
+  }
+  logging?: { level?: string }
+  audio?: Record<string, unknown>
+  server?: { bind?: string; ingress?: string[]; api_keys?: unknown }
+  team?: { enable?: boolean; max_delegations?: number }
+  brain?: {
+    fallback?: { on_decide?: string; on_summarize?: string }
+    serve_stdin?: boolean
+    plugins?: Record<string, unknown>
+  }
+  /** 后端可能有未列出的节，原样保留。 */
+  [key: string]: unknown
+}
+
+/** 字段能否热生效。`restart` 的必须让用户知道「改完要重启」。 */
+export type ReloadKind = 'hot' | 'restart'
+
+/** `GET /v1/config/schema` 里的一项。 */
+export interface ConfigField {
+  /** 点路径，如 `llm.model` / `team.max_delegations`。 */
+  path: string
+  /** `string` / `integer` / `number` / `boolean` / `list`。 */
+  type: string
+  label: string
+  description?: string
+  reload: ReloadKind
+  /** 是否敏感（敏感字段的 current 会被后端抹掉）。 */
+  secret?: boolean
+  /** 当前值。敏感字段或未开放字段可能整键不给。 */
+  current?: unknown
+  /** 取值范围（数值型）。 */
+  min?: number
+  max?: number
+  /** 枚举取值（字符串型）。 */
+  options?: string[]
+}
+
+export interface ConfigSchema {
+  fields: ConfigField[]
+}
+
+/** `PATCH /v1/config` 的响应。 */
+export interface PatchResult {
+  ok: boolean
+  /** 真正热生效的字段。 */
+  applied: string[]
+  /** 写进了文件但要重启才生效的字段 —— 前端必须显示出来。 */
+  needs_restart: string[]
+  /** 应用失败的字段与原因。 */
+  failed?: Array<[string, string]>
+  /** 写回前的备份路径（写回会丢 TOML 注释，所以强制备份）。 */
+  backup_path?: string
+  /** 写回丢失注释的提示。 */
+  note?: string
+}
+
+// ---------------------------------------------------------------------------
+// 适配器注册（`/v1/adapter*`）
+// ---------------------------------------------------------------------------
+
+/** `GET /v1/adapters` 里的一项。 */
+export interface AdapterInfo {
+  id: string
+  platform: string
+  display_name: string
+  version: string
+  voice_input: boolean
+  voice_output: boolean
+  active_sessions: number
+  last_seen_ms: number
+  registered_at_ms: number
+}
+
+export interface AdapterList {
+  ok: boolean
+  adapters: AdapterInfo[]
+  count: number
+  /** 服务端下发的节奏参数，前端别写死。 */
+  heartbeat_interval_secs: number
+  liveness_ttl_ms: number
+}
+
+/** `GET /v1/health` 里精简的适配器项（没有时间戳与会话数）。 */
+export interface AdapterSummary {
+  id: string
+  platform: string
+  display_name: string
+  voice_input: boolean
+  voice_output: boolean
+}

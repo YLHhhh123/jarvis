@@ -15,7 +15,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Health } from '../../api/types'
+import type { AdapterInfo, Health } from '../../api/types'
 import { LAYERS, statsFor, type NodeId } from './layerData'
 import type { StageEvent } from '../../api/client'
 import { STAGE_ACTIVITY } from '../../state/JarvisContext'
@@ -39,6 +39,9 @@ interface Pos {
 
 export interface FlowCanvasProps {
   health: Health | null
+  /** 在线适配器（来自 /v1/adapters）。
+ull = 还没读到，别当空数组用。 */
+  adapters: AdapterInfo[] | null
   /** 当前阶段。`null` = 空闲。 */
   stage: StageEvent | null
   /** 一轮是否结束（用于把光点收掉）。 */
@@ -61,7 +64,7 @@ function defaultLayout(w: number, h: number): Record<NodeId, Pos> {
   }
 }
 
-export function FlowCanvas({ health, stage, busy, selected, onSelect }: FlowCanvasProps) {
+export function FlowCanvas({ health, adapters, stage, busy, selected, onSelect }: FlowCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
   // 视口尺寸（真实像素）。
   const [view, setView] = useState({ w: 1200, h: 460 })
@@ -295,7 +298,7 @@ export function FlowCanvas({ health, stage, busy, selected, onSelect }: FlowCanv
           {ORDER.map((id) => {
             const layer = LAYERS[id]
             const p = pos[id]
-            const stats = statsFor(id, health)
+            const stats = statsFor(id, health, adapters)
             const isActive = activeNodes.has(id)
             const isSelected = selected === id
             const isDragging = dragging === id
