@@ -330,6 +330,50 @@ export interface AdapterList {
   liveness_ttl_ms: number
 }
 
+// ---------------------------------------------------------------------------
+// 链接请求（`POST /v1/link`）
+// ---------------------------------------------------------------------------
+
+/**
+ * 决策部建议的一处配置变更。
+ *
+ * **前端不自动应用它**：`path` 是模型给的，可能根本不存在于
+ * `/v1/config/schema` 里。只显示，由用户自己去设置页改。
+ */
+export interface LinkConfigChange {
+  /** 点路径，如 `exec.mcp_servers`。 */
+  path: string
+  /** 建议的新值。模型给的是字符串，后端原样透传。 */
+  value: string
+}
+
+/** `POST /v1/link` 的请求体里，一个工具块的形状。 */
+export interface LinkBlockPayload {
+  id: string
+  title: string
+  subtitle: string
+  /** `mcp` / `script` / `http` / `unknown`。后端会校验。 */
+  kind: string
+  target: string
+}
+
+/**
+ * `POST /v1/link` 的响应。
+ *
+ * **注意：连不上时后端回的是 `200 + ok:false`**，不是 4xx。
+ * 「能不能接」是业务判断结果，不是协议错误 —— 所以别按异常分支处理它。
+ */
+export interface LinkResponse {
+  ok: boolean
+  status: 'ok' | 'failed'
+  /** 成功时的说明，失败时的原因。前端原样显示，不自己解释。 */
+  detail: string
+  /** `rule` = 本地规则就拒了（秒回）；`llm` = 问了决策部（3-13 秒）。 */
+  decided_by: 'rule' | 'llm'
+  /** 只在模型建议改配置时出现。 */
+  config_changes?: LinkConfigChange[]
+}
+
 /** `GET /v1/health` 里精简的适配器项（没有时间戳与会话数）。 */
 export interface AdapterSummary {
   id: string

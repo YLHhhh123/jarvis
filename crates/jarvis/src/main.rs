@@ -275,6 +275,7 @@ async fn main() -> Result<()> {
                 allow,
                 listen,
                 max_concurrent,
+                cfg.exec.mcp_servers.clone(),
             )
             .await
         }
@@ -293,10 +294,13 @@ async fn main() -> Result<()> {
                 // 命令行与配置里任一为真即启用。命令行优先：
                 // 临时试一次不该要求改配置文件。
                 serve_stdin || cfg.brain.serve_stdin,
+                config_path,
             )
             .await
         }
-        Mode::Run { cwd, timeout } => run_combined(data_dir, cwd, timeout).await,
+        Mode::Run { cwd, timeout } => {
+            run_combined(data_dir, cwd, timeout, cfg.exec.mcp_servers.clone()).await
+        }
         Mode::Wired => run_wired(data_dir).await,
         Mode::Doctor => run_doctor(&cfg, config_path.as_deref(), data_dir).await,
         Mode::Chat { cwd } => run_chat(&cfg, cwd).await,
@@ -361,7 +365,15 @@ async fn run_serve(
     }
 
     // 多入口：装配一次，起 N 个。
-    let assembled = assemble::assemble(cfg, &env.cwd, &assemble::session_tag("serve")).await?;
+    // 传 config_path：执行部子进程要读 `[[exec.mcp_servers]]`。
+    let assembled = assemble::assemble_with_config(
+        cfg,
+        &env.cwd,
+        &assemble::session_tag("serve"),
+        assemble::ExecSource::Spawn,
+        env.config_path.as_deref(),
+    )
+    .await?;
     ingress::run_all_with(cfg, env, assembled, ingresses).await
 }
 
@@ -663,6 +675,51 @@ fn init_tracing(level: &str) {
 // exec 模式
 // ---------------------------------------------------------------------------
 
+/// 按配置把 MCP 服务端注册成执行部后端。
+///
+/// # 为什么单个失败只 warn 不中断
+///
+/// 一个 MCP 服务端起不来（命令不存在、依赖没装、端口被占）不该
+/// 让整个执行部停摆 —— 本地子进程那条路还能用，其他 MCP 服务端也可能
+/// 正常。运维要的是「大部分能干活的」，而不是「一个坏了全停」。
+///
+/// 失败的原因会进 warn 日志，`doctor` 也能看出来。
+async fn register_mcp_backends(
+    registry: &jarvis_exec::plugin::BackendRegistry,
+    servers: &[crate::config_file::McpServerEntry],
+) {
+    for entry in servers {
+        if !entry.enabled {
+            info!(name = %entry.name, "MCP 服务端已在配置里禁用，跳过");
+            continue;
+        }
+        if let Err(e) = entry.validate() {
+            tracing::warn!(name = %entry.name, error = %e, "MCP 服务端配置不合法，跳过");
+            continue;
+        }
+        match jarvis_exec::builtin::mcp::McpBackend::connect(entry.to_exec_config()).await {
+            Ok(backend) => {
+                registry.register(Arc::new(backend));
+                info!(
+                    name = %entry.name,
+                    command = %entry.command,
+                    tools = entry.allowed_tools.len(),
+                    "MCP 服务端已接入（mcp:{}.*）",
+                    entry.name
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    name = %entry.name,
+                    command = %entry.command,
+                    error = %e,
+                    "MCP 服务端连接失败，跳过（本地执行不受影响）"
+                );
+            }
+        }
+    }
+}
+
 async fn run_exec(
     _data_dir: PathBuf,
     cwd: PathBuf,
@@ -670,6 +727,7 @@ async fn run_exec(
     allow: Option<String>,
     listen: Option<String>,
     max_concurrent: Option<usize>,
+    mcp_servers: Vec<crate::config_file::McpServerEntry>,
 ) -> Result<()> {
     let sandbox = build_sandbox(cwd, timeout, allow)?;
     let runner = Runner::new(sandbox).context("构造执行器失败")?;
@@ -681,6 +739,8 @@ async fn run_exec(
     // 但为将来接入 MCP / HTTP / 容器后端留好了口子。
     let registry = Arc::new(jarvis_exec::plugin::BackendRegistry::new());
     registry.register(Arc::new(jarvis_exec::LocalBackend::new(Arc::new(runner))));
+    // MCP 服务端：与本地执行并列的后端。单个失败只 warn，见该函数文档。
+    register_mcp_backends(&registry, &mcp_servers).await;
     let mut server = ExecServer::from_registry(registry, Arc::clone(&table));
 
     info!(
@@ -793,6 +853,7 @@ async fn run_brain(
     exec_cmd: Option<String>,
     exec_endpoint: Option<String>,
     serve_stdin: bool,
+    config_path: Option<PathBuf>,
 ) -> Result<()> {
     ensure_data_dir(&data_dir)?;
 
@@ -832,7 +893,7 @@ async fn run_brain(
             cwd = %cwd.display(),
             "决策部以 stdin 服务形态启动（对话帧：chat / chat_done）"
         );
-        return brain_stdin::serve(cfg, cwd, exec_endpoint).await;
+        return brain_stdin::serve(cfg, cwd, exec_endpoint, config_path).await;
     }
 
     // ---- 以下为待命形态：与改造前逐字相同 ---- //
@@ -871,7 +932,12 @@ async fn run_brain(
 // run 模式（合一）
 // ---------------------------------------------------------------------------
 
-async fn run_combined(data_dir: PathBuf, cwd: PathBuf, timeout: u64) -> Result<()> {
+async fn run_combined(
+    data_dir: PathBuf,
+    cwd: PathBuf,
+    timeout: u64,
+    mcp_servers: Vec<crate::config_file::McpServerEntry>,
+) -> Result<()> {
     ensure_data_dir(&data_dir)?;
 
     let persona = PersonaStore::open(data_dir.join("persona.db"))
@@ -900,6 +966,8 @@ async fn run_combined(data_dir: PathBuf, cwd: PathBuf, timeout: u64) -> Result<(
     // 同 run_exec：走注册表路由，与 `ExecServer::new` 行为等价。
     let registry = Arc::new(jarvis_exec::plugin::BackendRegistry::new());
     registry.register(Arc::new(jarvis_exec::LocalBackend::new(Arc::new(runner))));
+    // MCP 服务端：与本地执行并列的后端。单个失败只 warn，见该函数文档。
+    register_mcp_backends(&registry, &mcp_servers).await;
     let mut server = ExecServer::from_registry(registry, table);
 
     tokio::select! {

@@ -396,6 +396,19 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec { path: "team.enable", ty: "bool", label: "启用团队", secret: false, kind: ReloadKind::Restart },
     // 唯一真正 hot 的一项：落在 DelegationBudget 的原子量上。
     FieldSpec { path: "team.max_delegations", ty: "integer", label: "单轮委派上限", secret: false, kind: ReloadKind::Hot },
+    // MCP 服务端清单（`[[exec.mcp_servers]]`）。
+    //
+    // 类型是 `toml_list` 而不是纯 string：它的每一项是一个表
+    // （name / command / args / env / allowed_tools / call_timeout_seconds）。
+    // `PATCH` 传整份数组，语义是**替换**（不是 merge）——
+    // merge 语义在数组上会让「删掉一个服务端」变得做不到。
+    FieldSpec {
+        path: "exec.mcp_servers",
+        ty: "toml_list",
+        label: "MCP 服务端",
+        secret: false,
+        kind: ReloadKind::Restart,
+    },
 ];
 
 /// 按路径查字段元数据。
@@ -1022,6 +1035,15 @@ fn type_matches(ty: &str, v: &Value) -> bool {
         "string_array" => v
             .as_array()
             .map(|a| a.iter().all(|x| x.is_string()))
+            .unwrap_or(false),
+        // 对象数组（`[[exec.mcp_servers]]` 那种）。
+        //
+        // 为什么只查到「每项是对象」这一层：每一项的字段校验在
+        // `McpServerEntry::validate` 里做，那里能给出「哪个字段缺了」
+        // 的具体错误。这里做深校验只会把同一条规则写两遍。
+        "toml_list" => v
+            .as_array()
+            .map(|a| a.iter().all(|x| x.is_object()))
             .unwrap_or(false),
         _ => false,
     }

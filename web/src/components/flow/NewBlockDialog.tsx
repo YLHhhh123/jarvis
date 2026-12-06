@@ -49,9 +49,18 @@ export interface NewBlockDialogProps {
   open: boolean
   onClose: () => void
   onCreate: (draft: Omit<ToolBlock, 'id' | 'createdAt'>) => void
+  /**
+   * 已有的块 —— 给了就是**编辑**模式。
+   *
+   * 为什么复用同一个组件而不是另写一个编辑弹窗：字段完全一样，
+   * 区别只有「预填 / 标题 / 按钮文案」三处。复制一份就等于
+   * 「加了新字段，忘了改另一边」。
+   */
+  initial?: ToolBlock
 }
 
-export function NewBlockDialog({ open, onClose, onCreate }: NewBlockDialogProps) {
+export function NewBlockDialog({ open, onClose, onCreate, initial }: NewBlockDialogProps) {
+  const editing = initial !== undefined
   const [title, setTitle] = useState('')
   const [subtitle, setSubtitle] = useState('')
   const [kind, setKind] = useState<ToolBlock['kind']>('mcp')
@@ -59,17 +68,19 @@ export function NewBlockDialog({ open, onClose, onCreate }: NewBlockDialogProps)
   const [touched, setTouched] = useState(false)
   const titleRef = useRef<HTMLInputElement | null>(null)
 
-  // 打开时聚焦标题框，并清掉上一次的内容。
+  // 打开时聚焦标题框；编辑模式预填现有值，新建模式清空。
   useEffect(() => {
     if (!open) return
-    setTitle('')
-    setSubtitle('')
-    setKind('mcp')
-    setTarget('')
+    setTitle(initial?.title ?? '')
+    setSubtitle(initial?.subtitle ?? '')
+    setKind(initial?.kind ?? 'mcp')
+    setTarget(initial?.target ?? '')
     setTouched(false)
     // 下一个 tick 再聚焦：对话框刚挂载时元素还没布局完。
     const t = setTimeout(() => titleRef.current?.focus(), 0)
     return () => clearTimeout(t)
+    // initial 的引用变化不该重置正在输入的草稿 —— 只在「打开」这一刻取一次值。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
   // Esc 关闭。
@@ -110,11 +121,11 @@ export function NewBlockDialog({ open, onClose, onCreate }: NewBlockDialogProps)
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="新建工具块"
+        aria-label={editing ? '编辑工具块' : '新建工具块'}
         className="w-full max-w-[460px] rounded-lg border border-line2 bg-panel shadow-2xl"
       >
         <header className="flex items-center justify-between border-b border-line px-4 py-3">
-          <div className="text-[13px] text-ink">新建工具块</div>
+          <div className="text-[13px] text-ink">{editing ? '编辑工具块' : '新建工具块'}</div>
           <button
             type="button"
             onClick={onClose}
@@ -216,7 +227,9 @@ export function NewBlockDialog({ open, onClose, onCreate }: NewBlockDialogProps)
         </div>
 
         <footer className="flex items-center justify-between border-t border-line px-4 py-3">
-          <span className="text-[11px] text-dim">创建后可以拖到任意位置</span>
+          <span className="text-[11px] text-dim">
+            {editing ? '改完不影响已有的连接' : '创建后可以拖到任意位置'}
+          </span>
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -231,7 +244,7 @@ export function NewBlockDialog({ open, onClose, onCreate }: NewBlockDialogProps)
               disabled={!canSubmit}
               className="rounded border border-accent/50 bg-accent/[0.08] px-3 py-1 text-[12px] text-accent transition-colors hover:bg-accent/[0.14] disabled:border-line disabled:bg-transparent disabled:text-dim disabled:opacity-50"
             >
-              创建
+              {editing ? '保存' : '创建'}
             </button>
           </div>
         </footer>

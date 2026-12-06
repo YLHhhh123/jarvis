@@ -58,6 +58,8 @@ export type LinkStatus =
   | 'ok'
   /** 决策部拒绝，或执行失败。 */
   | 'failed'
+  /** 用户在等待期间主动放弃。**不是失败** —— 没有结论，图上不留红叉。 */
+  | 'cancelled'
 
 /**
  * 一次「把 A 和 B 打通」的请求。
@@ -77,6 +79,24 @@ export interface LinkRequest {
   error?: string
   /** 成功时决策部回的说明。 */
   result?: string
+  /**
+   * 这次判断走的是哪条路：`rule`（本地规则，秒回）/ `llm`（问模型，3-13 秒）。
+   *
+   * 为什么要留着：用户看到「被拒」时，第一个问题就是「是规则不让还是
+   * 模型判断不行」—— 前者改配置能解决，后者要换接法。
+   */
+  decidedBy?: 'rule' | 'llm'
+  /**
+   * 决策部建议的配置变更。**只显示，不自动应用**。
+   *
+   * 模型给的 `path` 可能根本不在 `/v1/config/schema` 里，
+   * 直接写回会让配置坏掉。
+   */
+  configChanges?: Array<{ path: string; value: string }>
+  /** 真正发出去的时刻（unix 毫秒）。用来算「已等 N 秒」。 */
+  startedAt?: number
+  /** 拿到结果的时刻（unix 毫秒）。用来在结果里显示耗时。 */
+  settledAt?: number
 }
 
 /** 画布坐标。 */

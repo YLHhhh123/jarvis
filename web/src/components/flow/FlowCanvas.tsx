@@ -15,6 +15,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Pencil } from 'lucide-react'
 import type { AdapterInfo, Health } from '../../api/types'
 import { LAYERS, statsFor, type NodeId } from './layerData'
 import { isCoreNode, type BlockId, type LinkingState, type LinkRequest, type ToolBlock } from './linkTypes'
@@ -65,6 +66,17 @@ export interface FlowCanvasProps {
   linking: LinkingState | null
   /** 删除一个工具块。层节点不能删，所以只对工具块传。 */
   onBlockRemove?: (id: string) => void
+  /** 打开某个工具块的编辑弹窗。 */
+  onBlockEdit?: (id: string) => void
+  /** 当前被点选的连接 id。`null` = 没选。 */
+  selectedLink?: string | null
+  /**
+   * 点中一条连接。
+   *
+   * 为什么不用 `onClick` 挂在 path 上：SVG path 只有描边能命中，
+   * 1.5px 的虚线几乎点不中。这里另铺一条透明粗线做命中区。
+   */
+  onLinkSelect?: (id: string | null) => void
 }
 
 const ORDER: NodeId[] = ['adapter', 'brain', 'exec']
@@ -117,6 +129,7 @@ function curve(a: Pos, asz: { w: number; h: number }, b: Pos, bsz: { w: number; 
   const dx = Math.max(48, span * 0.5) * (aIsLeft ? 1 : -1)
   return {
     d: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`,
+    start: { x: x1, y: y1 },
     mid: { x: (x1 + x2) / 2, y: (y1 + y2) / 2 },
     end: { x: x2, y: y2 },
   }
@@ -168,6 +181,9 @@ export function FlowCanvas({
   onLinkCancel,
   linking,
   onBlockRemove,
+  onBlockEdit,
+  selectedLink,
+  onLinkSelect,
 }: FlowCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
   // 视口尺寸（真实像素）。
@@ -407,7 +423,7 @@ export function FlowCanvas({
         >
           重置布局
         </button>
-        <span className="hidden sm:inline">拖动节点 · 点击展开详情</span>
+        <span className="hidden sm:inline">拖节点 · 双击块编辑 · 点虚线看详情</span>
         {scale < 1 ? (
           <span className="font-mono text-[10px] text-dim/80" title="画布比三节点横排所需的宽度窄，已整体等比缩小">
             {Math.round(scale * 100)}%
@@ -419,7 +435,11 @@ export function FlowCanvas({
         ref={wrapRef}
         className={`relative h-full w-full select-none ${linking ? 'cursor-crosshair' : ''}`}
         onClick={(e) => {
-          if (e.target === e.currentTarget) onSelect(null)
+          // 点空白：收起节点详情与连接详情。
+          if (e.target === e.currentTarget) {
+            onSelect(null)
+            onLinkSelect?.(null)
+          }
         }}
         onPointerMove={onWrapMove}
         onPointerUp={onWrapUp}
@@ -502,23 +522,56 @@ export function FlowCanvas({
                   ? 'rgba(248,113,113,0.55)'
                   : l.status === 'ok'
                     ? 'rgba(52,211,153,0.55)'
-                    : 'rgba(245,158,11,0.5)'
+                    : l.status === 'cancelled'
+                      ? 'rgba(255,255,255,0.22)'
+                      : 'rgba(245,158,11,0.5)'
+              const isSel = selectedLink === l.id
               return (
                 <g key={l.id}>
+                  {/*
+                    命中区：一条透明的粗线。
+                    为什么需要它：SVG 只对描边做命中，1.5px 的虚线手指都点不中。
+                    19px 宽、几乎完全透明的描边既不改变外观，也让点选稳定。
+                  */}
+                  <path
+                    d={l.d}
+                    fill="none"
+                    stroke="rgba(0,0,0,0)"
+                    strokeWidth={19}
+                    strokeLinecap="round"
+                    className="cursor-pointer"
+                    style={{ pointerEvents: 'stroke' }}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onLinkSelect?.(isSel ? null : l.id)
+                    }}
+                  >
+                    <title>{`${l.from} → ${l.to}（点击查看详情）`}</title>
+                  </path>
+
                   <path
                     d={l.d}
                     fill="none"
                     stroke={stroke}
-                    strokeWidth={1.5}
+                    strokeWidth={isSel ? 2.5 : 1.5}
                     strokeDasharray={l.status === 'ok' ? undefined : '5 5'}
+                    className="pointer-events-none"
                   />
-                  {/* 终点圆点：虚线的箭头替代品。 */}
-                  <circle cx={l.end.x - 3} cy={l.end.y} r={2.5} fill={stroke} />
+                  {/* 选中态：两端各画一个小圆点，一眼看出「选的是这条」。 */}
+                  {isSel ? (
+                    <>
+                      <circle cx={l.start.x} cy={l.start.y} r={3.5} fill="#f59e0b" className="pointer-events-none" />
+                      <circle cx={l.end.x - 3} cy={l.end.y} r={3.5} fill="#f59e0b" className="pointer-events-none" />
+                    </>
+                  ) : (
+                    /* 终点圆点：虚线的箭头替代品。 */
+                    <circle cx={l.end.x - 3} cy={l.end.y} r={2.5} fill={stroke} className="pointer-events-none" />
+                  )}
 
                   {/* 红叉：只画在失败的中点。为什么在中点 ——
                       两端都被节点占着，叉放两端会被节点边框吃掉。 */}
                   {l.status === 'failed' ? (
-                    <g transform={`translate(${l.mid.x}, ${l.mid.y})`}>
+                    <g transform={`translate(${l.mid.x}, ${l.mid.y})`} className="pointer-events-none">
                       <circle r={9} fill="#0a0a0c" stroke="rgba(248,113,113,0.6)" strokeWidth={1} />
                       <path
                         d="M -3.5 -3.5 L 3.5 3.5 M 3.5 -3.5 L -3.5 3.5"
@@ -538,7 +591,7 @@ export function FlowCanvas({
                       fill="none"
                       stroke="#f59e0b"
                       strokeWidth={1.5}
-                      className="animate-pulse"
+                      className="pointer-events-none animate-pulse"
                     />
                   ) : null}
                 </g>
@@ -671,6 +724,11 @@ export function FlowCanvas({
             return (
               <div
                 key={b.id}
+                onDoubleClick={(e) => {
+                  e.stopPropagation()
+                  onBlockEdit?.(b.id)
+                }}
+                title={onBlockEdit ? '双击编辑' : undefined}
                 style={{ transform: `translate(${bp.x}px, ${bp.y}px)`, width: BLOCK_W, height: BLOCK_H }}
                 className={`absolute left-0 top-0 rounded-lg border border-dashed bg-panel/90 transition-colors ${
                   isHover
@@ -711,19 +769,35 @@ export function FlowCanvas({
 
                   <div className="mt-2 flex items-center justify-between">
                     <span className="font-mono text-[9px] uppercase text-dim">{b.kind}</span>
-                    {onBlockRemove ? (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onBlockRemove(b.id)
-                        }}
-                        aria-label={`删除 ${b.title}`}
-                        className="rounded px-1 text-[10px] text-dim transition-colors hover:text-err"
-                      >
-                        删除
-                      </button>
-                    ) : null}
+                    <div className="flex items-center gap-1">
+                      {onBlockEdit ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onBlockEdit(b.id)
+                          }}
+                          aria-label={`编辑 ${b.title}`}
+                          title="编辑"
+                          className="rounded p-0.5 text-dim transition-colors hover:text-accent"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                      ) : null}
+                      {onBlockRemove ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onBlockRemove(b.id)
+                          }}
+                          aria-label={`删除 ${b.title}`}
+                          className="rounded px-1 text-[10px] text-dim transition-colors hover:text-err"
+                        >
+                          删除
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
 

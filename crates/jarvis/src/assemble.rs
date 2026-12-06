@@ -106,17 +106,40 @@ pub struct Assembled {
 /// 就是真正传下去的那 3 条，而不是另算一遍的 3。
 #[derive(Debug, Clone)]
 pub struct ExecPlan {
-    /// 完整启动参数（已含 `--allow` / `--max-concurrent`）。
+    /// 完整启动参数（已含 `--allow` / `--max-concurrent` / `--config`）。
     pub args: Vec<String>,
     /// 规范化后的白名单（trim + 去空）。空 = 不限制。
     pub allowed: Vec<String>,
     /// 并发上限。
     pub max_concurrent: usize,
+    /// 传给执行部的配置路径。`None` = 本进程没有配置文件，
+    /// 执行部会用内置默认配置（此时 MCP 服务端清单为空）。
+    pub config_path: Option<PathBuf>,
 }
 
 impl ExecPlan {
     /// 由配置生成启动计划。`cwd` 会被规范化成绝对路径。
     pub fn build(cfg: &AppConfig, cwd: &Path) -> Result<Self> {
+        Self::build_with_config(cfg, cwd, None)
+    }
+
+    /// 同 [`Self::build`]，额外把配置文件路径传给执行部子进程。
+    ///
+    /// # 为什么执行部需要拿到配置文件
+    ///
+    /// `[[exec.mcp_servers]]` 是执行部的配置 —— MCP 服务端由**执行部**
+    /// 连（决策部只负责把「调这个工具」下发成任务）。而执行部是个独立
+    /// 子进程，光靠命令行参数传结构化的服务端清单会变成一串难读的
+    /// `--mcp name:command:args...`。
+    ///
+    /// 直接传 `--config` 更稳：子进程用**同一份文件**解析，格式与
+    /// 手动跑 `jarvis exec --config x.toml` 完全一致，不会出现
+    /// 「命令行能配、serve 配不了」的分叉。
+    pub fn build_with_config(
+        cfg: &AppConfig,
+        cwd: &Path,
+        config_path: Option<&Path>,
+    ) -> Result<Self> {
         // 与 `build_sandbox` 的口径保持一致：逗号分隔、trim、丢弃空项。
         // 在这里做而不是让 `exec` 子命令做，是为了让「几条规定」这件事
         // 在本进程内就可数 —— doctor 要报的就是这个数。
@@ -144,10 +167,23 @@ impl ExecPlan {
             args.push(allowed.join(","));
         }
 
+        // 把配置文件路径传下去：执行部要读 `[[exec.mcp_servers]]`。
+        //
+        // `--config` 是 global 参数（见 `Cli`），所以位置无所谓。
+        // 传它而不是把服务端清单拼成命令行参数，是因为后者会变成
+        // `--mcp name:command:args...` 这种难读也难转义的串；
+        // 而用同一份配置文件，子进程的解析路径与手动跑 `jarvis exec`
+        // 完全一致 —— 不会出现「命令行能配、serve 配不了」的分叉。
+        if let Some(p) = config_path {
+            args.push("--config".into());
+            args.push(p.display().to_string());
+        }
+
         Ok(Self {
             args,
             allowed,
             max_concurrent: cfg.exec.max_concurrent,
+            config_path: config_path.map(|p| p.to_path_buf()),
         })
     }
 
@@ -214,6 +250,24 @@ pub async fn assemble_with(
     tag: &str,
     exec_source: ExecSource<'_>,
 ) -> Result<Assembled> {
+    assemble_with_config(cfg, cwd, tag, exec_source, None).await
+}
+
+/// 同 [`assemble_with`]，额外把配置文件路径传给执行部子进程。
+///
+/// # 为什么这条路径必须存在
+///
+/// `serve` 模式下执行部是**子进程**，而 `[[exec.mcp_servers]]` 是它的
+/// 配置。不传路径的话，配置文件里写了 MCP 服务端，`serve` 起来后
+/// 执行部读的是内置默认值 —— 表现为「日志里一个 MCP 都没有」，
+/// 而配置文件看着完全正确。
+pub async fn assemble_with_config(
+    cfg: &AppConfig,
+    cwd: &Path,
+    tag: &str,
+    exec_source: ExecSource<'_>,
+    config_path: Option<&Path>,
+) -> Result<Assembled> {
     use jarvis_brain::orchestrator::{Orchestrator, OrchestratorConfig};
     use jarvis_brain::persona::Persona;
     use jarvis_brain::{LlmClient, StdioExecutor};
@@ -268,7 +322,8 @@ pub async fn assemble_with(
     //
     // 参数现在由 [`ExecPlan`] 统一生成 —— 装配与 doctor 复核读同一份，
     // 不会再出现「doctor 说 3 条、实际传 0 条」。
-    let exec_plan = ExecPlan::build(cfg, cwd).context("生成执行部启动参数失败")?;
+    let exec_plan =
+        ExecPlan::build_with_config(cfg, cwd, config_path).context("生成执行部启动参数失败")?;
     if !exec_plan.allowed.is_empty() {
         tracing::info!(
             count = exec_plan.allowed.len(),

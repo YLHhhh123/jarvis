@@ -2,7 +2,7 @@
  * 应用外壳：顶部栏（部分切换 + 连接状态 + 当前模型/人格）+ 主体。
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { MessageSquare, GitBranch, Terminal, SlidersHorizontal } from 'lucide-react'
 import { JarvisProvider, useJarvis } from './state/JarvisContext'
 import { ChatPage } from './components/chat/ChatPage'
@@ -29,6 +29,21 @@ function Shell() {
 
   const h = health.health
   const showGate = !online && !dismissedOffline && !health.loading
+
+  // hash 跳转：连线图里的「去设置页应用 →」用它切 Tab。
+  // 为什么用 hash 而不是传回调：那个链接在 Modal 深处，
+  // 一层层传 onNavigate 会污染每个中间组件的 props。
+  useEffect(() => {
+    const applyHash = () => {
+      const h2 = window.location.hash.replace(/^#/, '')
+      if (h2 === 'settings' || h2 === 'chat' || h2 === 'flow' || h2 === 'console') {
+        setTab(h2)
+      }
+    }
+    applyHash()
+    window.addEventListener('hashchange', applyHash)
+    return () => window.removeEventListener('hashchange', applyHash)
+  }, [])
 
   return (
     <div className="flex h-full w-full flex-col bg-bg text-ink">

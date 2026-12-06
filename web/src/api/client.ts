@@ -23,6 +23,8 @@ import type {
   ConfigSchema,
   ConfigView,
   PatchResult,
+  LinkBlockPayload,
+  LinkResponse,
 } from './types'
 
 export const BACKEND_URL = 'http://127.0.0.1:8787'
@@ -565,6 +567,42 @@ export function patchConfig(patch: Record<string, unknown>): Promise<PatchResult
 /** 从文件重新加载（有人手改了 jarvis.toml 时用）。 */
 export function reloadConfig(): Promise<PatchResult> {
   return request<PatchResult>({ method: 'POST', path: '/v1/config/reload', json: {} })
+}
+
+// ---------------------------------------------------------------------------
+// 链接请求（`/v1/link`）
+// ---------------------------------------------------------------------------
+
+/**
+ * 把一个「让 A 能用 B」的意图交给决策部判断。
+ *
+ * ## 为什么请求里要带上**全部**工具块，而不只是两端
+ *
+ * 决策部判断「能不能接」时可能需要看别的块（端口冲突、同一个服务被两个块
+ * 指向）。只发两端等于让它猜，而猜错的代价是它给出一个看起来能用、
+ * 实际装不上的接法。
+ *
+ * ## 为什么必须能取消
+ *
+ * 走 LLM 的那条路实测 3-13 秒。用户在这期间改主意是很正常的事 ——
+ * 没有 `signal` 就只能干等，而干等 13 秒在界面上和「卡死」没有区别。
+ *
+ * ## 为什么 `ok: false` 不抛异常
+ *
+ * 后端把「连不上」表达成 `200 + ok:false`：它是一个**判断结果**，
+ * 不是协议错误。只有网络层不通（`OfflineError`）与非 2xx（`HttpError`）
+ * 才走异常分支。
+ */
+export function postLink(
+  body: {
+    from: string
+    to: string
+    note: string
+    blocks: LinkBlockPayload[]
+  },
+  signal?: AbortSignal,
+): Promise<LinkResponse> {
+  return request<LinkResponse>({ method: 'POST', path: '/v1/link', json: body, signal })
 }
 
 // ---------------------------------------------------------------------------

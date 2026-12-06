@@ -17,7 +17,6 @@
 
 import { useCallback, useMemo, useRef, useState } from 'react'
 import type { BlockId, LinkRequest, ToolBlock } from './linkTypes'
-
 /** 画布上新块的落位基准 —— 依次错开，避免叠在一起。 */
 const SPAWN_STEP = 24
 const SPAWN_ORIGIN = { x: 96, y: 24 }
@@ -31,14 +30,31 @@ export interface LinkGraph {
   updateBlock: (id: BlockId, patch: Partial<Omit<ToolBlock, 'id' | 'createdAt'>>) => void
   /** 发起一次连接（草稿态，等用户确认）。`null` = 前端就能判断出连不上。 */
   beginLink: (from: BlockId, to: BlockId) => LinkRequest | null
-  /** 草稿 → 待发。真正发请求由调用方做。 */
+  /** 草稿 → 待发。`startedAt` 在这里落，用来算「已等 N 秒」。 */
   confirmLink: (id: string, note: string) => void
   cancelLink: (id: string) => void
-  /** 请求有结果了。 */
-  settleLink: (id: string, ok: boolean, detail: string) => void
+  /** 请求有结果了。`ok: false` 时 `detail` 就是决策部给的原因原文。 */
+  settleLink: (id: string, outcome: LinkOutcome) => void
+  /**
+   * 用户主动放弃等待。
+   *
+   * 与 `cancelLink` 的区别：草稿没发出过，直接丢掉即可；
+   * 而已经发出去的请求要**留一条痕迹** —— 否则用户会以为它消失了。
+   * 这里把它标成 `cancelled`，图上不画红叉（那不是失败）。
+   */
+  abandonLink: (id: string) => void
   removeLink: (id: string) => void
   /** 查出某个 id 对应的可读名字。 */
   nameOf: (id: BlockId) => string
+}
+
+/** 一次判断的结果。由 `api.client.postLink` 的响应 + 本地错误整理而来。 */
+export interface LinkOutcome {
+  ok: boolean
+  detail: string
+  /** 后端说这次是规则拒的，还是模型判的。网络错误时没有这个值。 */
+  decidedBy?: 'rule' | 'llm'
+  configChanges?: Array<{ path: string; value: string }>
 }
 
 /** 自增 id。不用 randomUUID：旧内核与部分 WebView 没有。 */
@@ -77,12 +93,18 @@ export function useLinkGraph(coreNames: Record<string, string>): LinkGraph {
 
   const beginLink = useCallback(
     (from: BlockId, to: BlockId): LinkRequest | null => {
-      // 自己连自己没有意义。
+      // 自己连自己：画布上就是不可能的图，不给它一个请求对象。
       if (from === to) return null
-      // 同方向已经有请求了 —— 不重复发。
-      // 反向（to → from）不算重复：那是另一个方向的调用。
-      const dup = links.find((l) => l.from === from && l.to === to)
-      if (dup) return null
+
+      // 同方向已经有**活着**的请求（草稿 / 判断中 / 已成功）→ 直接复用那一条，
+      // 用户点一次就能看到它现在是什么状态，而不是「点了没反应」。
+      //
+      // 已失败 / 已取消的不复用：那两种情况下用户八成是改了块再重试，
+      // 重发是正常的，不该被前端拦下来。
+      const dup = links.find(
+        (l) => l.from === from && l.to === to && (l.status === 'draft' || l.status === 'pending' || l.status === 'ok'),
+      )
+      if (dup) return dup
 
       const req: LinkRequest = {
         id: nextId('lnk'),
@@ -100,7 +122,9 @@ export function useLinkGraph(coreNames: Record<string, string>): LinkGraph {
 
   const confirmLink = useCallback((id: string, note: string) => {
     setLinks((prev) =>
-      prev.map((l) => (l.id === id ? { ...l, status: 'pending', note } : l)),
+      prev.map((l) =>
+        l.id === id ? { ...l, status: 'pending', note, startedAt: Date.now(), settledAt: undefined } : l,
+      ),
     )
   }, [])
 
@@ -108,11 +132,31 @@ export function useLinkGraph(coreNames: Record<string, string>): LinkGraph {
     setLinks((prev) => prev.filter((l) => l.id !== id))
   }, [])
 
-  const settleLink = useCallback((id: string, ok: boolean, detail: string) => {
+  const settleLink = useCallback((id: string, outcome: LinkOutcome) => {
+    setLinks((prev) =>
+      prev.map((l) => {
+        if (l.id !== id) return l
+        // 已经不在 pending 的（比如用户中途放弃后又收到响应）不覆盖：
+        // 用户的选择优先于迟到的响应。
+        if (l.status !== 'pending') return l
+        return {
+          ...l,
+          status: outcome.ok ? 'ok' : 'failed',
+          error: outcome.ok ? undefined : outcome.detail,
+          result: outcome.ok ? outcome.detail : undefined,
+          decidedBy: outcome.decidedBy,
+          configChanges: outcome.configChanges?.length ? outcome.configChanges : undefined,
+          settledAt: Date.now(),
+        }
+      }),
+    )
+  }, [])
+
+  const abandonLink = useCallback((id: string) => {
     setLinks((prev) =>
       prev.map((l) =>
-        l.id === id
-          ? { ...l, status: ok ? 'ok' : 'failed', error: ok ? undefined : detail, result: ok ? detail : undefined }
+        l.id === id && l.status === 'pending'
+          ? { ...l, status: 'cancelled', settledAt: Date.now() }
           : l,
       ),
     )
@@ -141,10 +185,11 @@ export function useLinkGraph(coreNames: Record<string, string>): LinkGraph {
       confirmLink,
       cancelLink,
       settleLink,
+      abandonLink,
       removeLink,
       nameOf,
     }),
-    [blocks, links, addBlock, removeBlock, updateBlock, beginLink, confirmLink, cancelLink, settleLink, removeLink, nameOf],
+    [blocks, links, addBlock, removeBlock, updateBlock, beginLink, confirmLink, cancelLink, settleLink, abandonLink, removeLink, nameOf],
   )
 }
 

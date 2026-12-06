@@ -266,6 +266,109 @@ pub struct ExecSection {
     pub max_concurrent: usize,
     /// 命令白名单。空表示不限制。
     pub allowed_commands: Vec<String>,
+    /// MCP 服务端的配置。空 = 只用本地子进程。
+    ///
+    /// # 为什么它是数组而不是 map
+    ///
+    /// MCP 服务端需要**有序**启动与关闭（后起的可能依赖先起的），
+    /// 而且同一个命令可以用不同参数起多个实例（两个不同目录的
+    /// filesystem server）。用 `name` 做键的 map 表达不了这两点。
+    ///
+    /// # 为什么放在 `[exec]` 而不是 `[brain]`
+    ///
+    /// MCP 是**执行后端**：决策部把「调这个工具」下发成任务，执行部
+    /// 去连服务端、拿结果。跟 `allowed_commands` 同属「执行面怎么开」，
+    /// 不该混进大脑的插件配置。
+    pub mcp_servers: Vec<McpServerEntry>,
+}
+
+/// 一个 MCP 服务端的配置（`[[exec.mcp_servers]]`）。
+///
+/// 形状与 `jarvis-exec` 的 `McpServerConfig` 对应，但不直接复用那个类型：
+/// 配置层不该依赖执行部 crate 的具体类型 —— 那会让「改执行部」变成
+/// 「改配置格式」。中间这一层很薄（一个转换函数），换来的是格式稳定。
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct McpServerEntry {
+    /// 唯一名字。同时是 `mcp:<name>.<tool>` 里的 `<name>`。
+    pub name: String,
+    /// 可执行文件或命令。
+    pub command: String,
+    /// 参数。
+    pub args: Vec<String>,
+    /// 环境变量（`[[exec.mcp_servers]]` 下用内联表写）。
+    pub env: std::collections::BTreeMap<String, String>,
+    /// 只允许调这些工具（空 = 全部）。
+    ///
+    /// # 为什么默认全开但建议收紧
+    ///
+    /// 一个 MCP 服务端可能暴露几十个工具，其中有些是写操作。
+    /// 默认全开是为了「接上就能用」，但生产部署应该显式列出允许的。
+    /// `doctor` 会对空列表给 warn。
+    pub allowed_tools: Vec<String>,
+    /// 单次工具调用的等待上限（秒）。
+    pub call_timeout_seconds: u64,
+    /// 是否启用。缺省 true —— 写了这一节就是想用它。
+    pub enabled: bool,
+}
+
+impl Default for McpServerEntry {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            allowed_tools: Vec::new(),
+            call_timeout_seconds: 20,
+            enabled: true,
+        }
+    }
+}
+
+impl McpServerEntry {
+    /// 校验：能不能拿去起进程。
+    ///
+    /// 只查「有没有」不查「对不对」—— 命令是否存在、参数是否合法，
+    /// 那是 `exec --listen` 起来时才能知道的，配置阶段判断不了。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("MCP 服务端的 name 不能为空（它是 mcp:<name>.<tool> 的前缀）".into());
+        }
+        if !self
+            .name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!(
+                "MCP 服务端 name {:?} 含非法字符：只允许 ASCII 字母/数字与 - _（它要拼进 mcp: 前缀）",
+                self.name
+            ));
+        }
+        if self.command.trim().is_empty() {
+            return Err(format!("MCP 服务端 {:?} 的 command 不能为空", self.name));
+        }
+        if self.call_timeout_seconds == 0 {
+            return Err(format!(
+                "MCP 服务端 {:?} 的 call_timeout_seconds 不能为 0（会立即超时）",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// 转成执行部的配置类型。
+    pub fn to_exec_config(&self) -> jarvis_exec::builtin::mcp::McpServerConfig {
+        let mut cfg =
+            jarvis_exec::builtin::mcp::McpServerConfig::new(self.name.clone(), self.command.clone())
+                .with_args(self.args.clone())
+                .with_allowed_tools(self.allowed_tools.clone());
+        if !self.env.is_empty() {
+            cfg = cfg.with_env(self.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        }
+        cfg.call_timeout = std::time::Duration::from_secs(self.call_timeout_seconds);
+        cfg
+    }
 }
 
 impl Default for ExecSection {
@@ -274,6 +377,7 @@ impl Default for ExecSection {
             timeout_seconds: 1800,
             max_concurrent: 4,
             allowed_commands: Vec::new(),
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -4144,5 +4248,133 @@ enabled = false
             back.team.agents.keys().collect::<Vec<_>>(),
             cfg.team.agents.keys().collect::<Vec<_>>()
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // MCP 服务端配置（`[[exec.mcp_servers]]`）
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn mcp_servers_default_is_empty() {
+        // 不写这一节 = 只用本地子进程，行为与改造前一致。
+        assert!(ExecSection::default().mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn mcp_server_entry_parses_from_toml() {
+        let toml = r#"
+[exec]
+timeout_seconds = 60
+
+[[exec.mcp_servers]]
+name = "filesystem"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+allowed_tools = ["read_file", "list_directory"]
+call_timeout_seconds = 30
+
+[[exec.mcp_servers]]
+name = "github"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_TOKEN = "x" }
+enabled = false
+"#;
+        let cfg = from_toml_str(toml).unwrap();
+        assert_eq!(cfg.exec.mcp_servers.len(), 2);
+
+        let fs = &cfg.exec.mcp_servers[0];
+        assert_eq!(fs.name, "filesystem");
+        assert_eq!(fs.command, "npx");
+        assert_eq!(fs.args.len(), 3);
+        assert_eq!(fs.allowed_tools, vec!["read_file", "list_directory"]);
+        assert_eq!(fs.call_timeout_seconds, 30);
+        assert!(fs.enabled, "缺省应启用");
+
+        let gh = &cfg.exec.mcp_servers[1];
+        assert_eq!(gh.name, "github");
+        assert_eq!(gh.env.get("GITHUB_TOKEN").map(|s| s.as_str()), Some("x"));
+        assert!(!gh.enabled, "显式 disabled 应生效");
+        // 没写 call_timeout_seconds 时用缺省。
+        assert_eq!(gh.call_timeout_seconds, 20);
+    }
+
+    #[test]
+    fn mcp_server_entry_roundtrips() {
+        let toml = r#"
+[[exec.mcp_servers]]
+name = "fs"
+command = "npx"
+"#;
+        let cfg = from_toml_str(toml).unwrap();
+        let text = toml::to_string(&cfg).expect("应可序列化");
+        let back = from_toml_str(&text).unwrap();
+        assert_eq!(back.exec.mcp_servers.len(), 1);
+        assert_eq!(back.exec.mcp_servers[0].name, "fs");
+    }
+
+    #[test]
+    fn mcp_entry_rejects_empty_name() {
+        let mut e = McpServerEntry::default();
+        e.command = "npx".into();
+        let err = e.validate().unwrap_err();
+        assert!(err.contains("name"));
+        assert!(err.contains("mcp:"), "报错要说清 name 用在哪: {err}");
+    }
+
+    #[test]
+    fn mcp_entry_rejects_bad_name_chars() {
+        // name 要拼进 `mcp:<name>.<tool>`，空格与冒号会让解析歧义。
+        let mut e = McpServerEntry::default();
+        e.name = "my server".into();
+        e.command = "npx".into();
+        let err = e.validate().unwrap_err();
+        assert!(err.contains("非法字符"), "{err}");
+        assert!(err.contains("mcp:"), "{err}");
+    }
+
+    #[test]
+    fn mcp_entry_accepts_dash_and_underscore_in_name() {
+        let mut e = McpServerEntry::default();
+        e.name = "my-server_1".into();
+        e.command = "npx".into();
+        assert!(e.validate().is_ok());
+    }
+
+    #[test]
+    fn mcp_entry_rejects_empty_command() {
+        let mut e = McpServerEntry::default();
+        e.name = "fs".into();
+        assert!(e.validate().unwrap_err().contains("command"));
+    }
+
+    #[test]
+    fn mcp_entry_rejects_zero_timeout() {
+        let mut e = McpServerEntry::default();
+        e.name = "fs".into();
+        e.command = "npx".into();
+        e.call_timeout_seconds = 0;
+        let err = e.validate().unwrap_err();
+        assert!(err.contains("0"), "要说清为什么不行: {err}");
+        assert!(err.contains("超时"), "{err}");
+    }
+
+    #[test]
+    fn mcp_entry_converts_to_exec_config() {
+        let mut e = McpServerEntry::default();
+        e.name = "fs".into();
+        e.command = "npx".into();
+        e.args = vec!["-y".into(), "server".into()];
+        e.allowed_tools = vec!["read".into()];
+        e.call_timeout_seconds = 45;
+        e.env.insert("K".into(), "V".into());
+
+        let c = e.to_exec_config();
+        assert_eq!(c.name, "fs");
+        assert_eq!(c.command, "npx");
+        assert_eq!(c.args, vec!["-y", "server"]);
+        assert_eq!(c.allowed_tools, vec!["read"]);
+        assert_eq!(c.call_timeout, std::time::Duration::from_secs(45));
+        assert_eq!(c.env, vec![("K".to_string(), "V".to_string())]);
     }
 }

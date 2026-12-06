@@ -70,6 +70,7 @@ pub async fn serve(
     cfg: &AppConfig,
     cwd: PathBuf,
     exec_endpoint: Option<String>,
+    config_path: Option<PathBuf>,
 ) -> Result<()> {
     // 装配与 `jarvis serve` / `jarvis chat` 完全同一份（见 assemble 模块文档）。
     // 装配失败要在这里就报错 —— 起不来的大脑不该先回一个 ready 再说。
@@ -77,7 +78,15 @@ pub async fn serve(
         Some(ep) => ExecSource::Endpoint(ep),
         None => ExecSource::Spawn,
     };
-    let assembled = assemble::assemble_with(cfg, &cwd, &assemble::session_tag("stdio"), exec_source)
+    // 传 config_path：执行部子进程要读 `[[exec.mcp_servers]]`。
+    // 这条路径拿不到路径时（内置默认配置启动）传 None，执行部用内置默认值。
+    let assembled = assemble::assemble_with_config(
+        cfg,
+        &cwd,
+        &assemble::session_tag("stdio"),
+        exec_source,
+        config_path.as_deref(),
+    )
         .await
         .context("装配决策部失败")?;
     let deps = Arc::new(Deps::from_assembled(assembled, cfg));
