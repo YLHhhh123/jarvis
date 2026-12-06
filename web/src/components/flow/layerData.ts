@@ -22,6 +22,9 @@ export interface PluginRow {
   state: 'active' | 'standby' | 'off' | 'unknown'
   /** 状态依据的来源，写给人看。 */
   basis: string
+  /** 它实现的能力接口（`ChatProvider` / `Tools` / `LocalProcess`）。
+   *  拆成独立节点后，这个字段画在节点上 —— 光看 id 不知道它是什么类型的插件。 */
+  capability?: string
 }
 
 export interface LayerMeta {
@@ -67,18 +70,27 @@ const BRAIN_PLUGINS: Array<{ id: string; role: string; capability: string }> = [
 ]
 
 /** 适配器内置的 5 个平台（`adapters/core/jarvis_adapter/builtin/`）。 */
-const ADAPTER_PLATFORMS: Array<{ id: string; role: string }> = [
-  { id: 'qq', role: 'OneBot v11 反向 WebSocket（NapCat 主动连过来）' },
-  { id: 'telegram', role: 'Bot API 长轮询 / webhook' },
-  { id: 'discord', role: 'Gateway' },
-  { id: 'wecom', role: '企业微信' },
-  { id: 'ilink', role: 'iLink' },
+/** 适配器平台。`proto` 是它在插件节点第二行显示的东西 ——
+ *  笼统写 `AdapterPlugin` 会让五个节点长得一模一样，看不出差别。 */
+const ADAPTER_PLATFORMS: Array<{ id: string; role: string; proto: string }> = [
+  { id: 'qq', role: 'OneBot v11 反向 WebSocket（NapCat 主动连过来）', proto: 'OneBot v11' },
+  { id: 'telegram', role: 'Bot API 长轮询 / webhook', proto: 'Bot API' },
+  { id: 'discord', role: 'Gateway', proto: 'Gateway' },
+  { id: 'wecom', role: '企业微信', proto: 'WeCom' },
+  { id: 'ilink', role: 'iLink', proto: 'iLink' },
 ]
 
-/** 执行部的 2 个后端（`jarvis-exec/src/builtin/`）。 */
-const EXEC_BACKENDS: Array<{ id: string; role: string }> = [
-  { id: 'local', role: '本地子进程（cmd / powershell / sh / bash）' },
-  { id: 'mcp', role: 'MCP 工具服务器' },
+/** 执行部的 5 个能力（`jarvis-exec/src/plugin/mod.rs` 的 `ExecCapability`）。
+ *
+ *  只有 local 与 mcp 有实现；其余三个是**声明了但没实现**的能力位。
+ *  列出来而不是省略，是为了让「这条路还没通」可视化 ——
+ *  用户看到灰色的 http / container / remote 节点，就知道现在只能走前两条。 */
+const EXEC_BACKENDS: Array<{ id: string; role: string; capability: string; implemented: boolean }> = [
+  { id: 'LocalProcess', role: '本地子进程（cmd / powershell / sh / bash）', capability: 'LocalProcess', implemented: true },
+  { id: 'McpTool', role: 'MCP 服务端工具（mcp:<server>.<tool>）', capability: 'McpTool', implemented: true },
+  { id: 'HttpRequest', role: '直接发 HTTP 请求（未实现）', capability: 'HttpRequest', implemented: false },
+  { id: 'Container', role: '容器内执行（未实现）', capability: 'Container', implemented: false },
+  { id: 'RemoteNode', role: '远程节点执行（未实现）', capability: 'RemoteNode', implemented: false },
 ]
 
 /**
@@ -94,6 +106,7 @@ export function adapterPlugins(adapters: AdapterInfo[] | null): PluginRow[] {
     return ADAPTER_PLATFORMS.map((p) => ({
       id: p.id,
       role: p.role,
+      capability: p.proto,
       state: 'unknown' as const,
       basis: '尚未读到 /v1/adapters',
     }))
@@ -113,6 +126,7 @@ export function adapterPlugins(adapters: AdapterInfo[] | null): PluginRow[] {
       return {
         id: p.id,
         role: p.role,
+        capability: p.proto,
         state: 'off' as const,
         basis: '未在注册表里（没起，或心跳已过期）',
       }
@@ -122,6 +136,7 @@ export function adapterPlugins(adapters: AdapterInfo[] | null): PluginRow[] {
     return {
       id: p.id,
       role: p.role,
+      capability: p.proto,
       state: 'active' as const,
       basis: `${live.length} 个实例（${ids}）· ${sessions} 个会话在跑`,
     }
@@ -152,6 +167,7 @@ export function brainPlugins(health: Health | null): PluginRow[] {
       return {
         id: p.id,
         role: p.role,
+        capability: p.capability,
         state: health ? 'active' : 'unknown',
         basis: health ? `生效模型 ${health.model}` : '等 health',
       }
@@ -160,6 +176,7 @@ export function brainPlugins(health: Health | null): PluginRow[] {
       return {
         id: p.id,
         role: p.role,
+        capability: p.capability,
         state: !backend ? 'unknown' : backend === 'vector' ? 'active' : 'standby',
         basis: !backend
           ? 'health 未回报 recall_backend'
@@ -172,6 +189,7 @@ export function brainPlugins(health: Health | null): PluginRow[] {
       return {
         id: p.id,
         role: p.role,
+        capability: p.capability,
         state: !backend ? 'unknown' : backend === 'keyword' ? 'active' : 'standby',
         basis: !backend
           ? 'health 未回报 recall_backend'
@@ -185,6 +203,7 @@ export function brainPlugins(health: Health | null): PluginRow[] {
       return {
         id: p.id,
         role: p.role,
+        capability: p.capability,
         state: 'unknown' as const,
         basis: '语音后端是否装配看 /v1/models 是否列出语音模型（见控制台）',
       }
@@ -193,6 +212,7 @@ export function brainPlugins(health: Health | null): PluginRow[] {
       return {
         id: p.id,
         role: p.role,
+        capability: p.capability,
         state: !health ? 'unknown' : personaOn ? 'active' : 'off',
         basis: !health ? '等 health' : personaOn ? `生效人格 ${health.persona}` : 'health 回报 persona=none，未启用',
       }
@@ -201,6 +221,7 @@ export function brainPlugins(health: Health | null): PluginRow[] {
       return {
         id: p.id,
         role: p.role,
+        capability: p.capability,
         state: !health ? 'unknown' : teamOn ? 'active' : 'off',
         basis: !health ? '等 health' : teamOn ? (health.team as string) : 'health 无 team 键，团队未启用',
       }
@@ -212,16 +233,38 @@ export function brainPlugins(health: Health | null): PluginRow[] {
 /** 执行部的后端行。并发上限来自 health；后端注册情况后端不回报。 */
 export function execPlugins(health: Health | null): PluginRow[] {
   const shells = health?.exec_shells
-  return EXEC_BACKENDS.map((b) => ({
-    id: b.id,
-    role: b.role,
-    state: b.id === 'local' ? ('active' as const) : ('unknown' as const),
-    basis:
-      b.id === 'local'
-        ? `health 回报 exec_max_concurrent=${health?.exec_max_concurrent ?? '未上报'}，` +
-          `shells=${shells && shells.length > 0 ? shells.join(' / ') : '未上报'}（执行部握手自报）`
-        : 'MCP 后端按任务前缀路由，注册情况后端不回报',
-  }))
+  return EXEC_BACKENDS.map((b) => {
+    // 未实现的能力位：状态是 off，依据写清「代码里还没有这个后端」。
+    // 不写 unknown —— unknown 的意思是「查不到」，而这里是**确定没有**。
+    if (!b.implemented) {
+      return {
+        id: b.id,
+        role: b.role,
+        state: 'off' as const,
+        basis: 'ExecCapability 里声明了但没有实现，当前不可用',
+        capability: b.capability,
+      }
+    }
+    if (b.id === 'LocalProcess') {
+      return {
+        id: b.id,
+        role: b.role,
+        state: 'active' as const,
+        basis:
+          `health 回报 exec_max_concurrent=${health?.exec_max_concurrent ?? '未上报'}，` +
+          `shells=${shells && shells.length > 0 ? shells.join(' / ') : '未上报'}（执行部握手自报）`,
+        capability: b.capability,
+      }
+    }
+    // MCP：后端不回报「注册了几个服务端」，所以只能如实说查不到。
+    return {
+      id: b.id,
+      role: b.role,
+      state: 'unknown' as const,
+      basis: 'MCP 服务端按 [[exec.mcp_servers]] 配置注册，注册结果不回报给健康检查',
+      capability: b.capability,
+    }
+  })
 }
 
 export function pluginsFor(

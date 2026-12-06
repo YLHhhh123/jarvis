@@ -17,7 +17,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Pencil } from 'lucide-react'
 import type { AdapterInfo, Health } from '../../api/types'
-import { LAYERS, statsFor, type NodeId } from './layerData'
+import { LAYERS, pluginsFor, statsFor, type NodeId } from './layerData'
+import { PLUG_H, PLUG_W, layoutPlugins, pluginEdge, type PluginNode } from './pluginLayout'
 import { isCoreNode, type BlockId, type LinkingState, type LinkRequest, type ToolBlock } from './linkTypes'
 import type { StageEvent } from '../../api/client'
 import { STAGE_ACTIVITY } from '../../state/JarvisContext'
@@ -273,6 +274,47 @@ export function FlowCanvas({
 
   const activeNodes = useMemo(() => new Set<NodeId>(activity.nodes), [activity])
 
+  /**
+   * 插件节点：每个插件拆成一个独立小块，连线到它所属的主体。
+   *
+   * 依赖 `pos`（主体位置）与外层传进来的插件行。位置变化时重算，
+   * 但只在主体被拖动或画布尺寸变化时才真的变 —— 其余时候是同一份引用。
+   */
+  const pluginNodes = useMemo(() => {
+    const out: PluginNode[] = []
+    for (const id of ORDER) {
+      const rows = pluginsFor(id, health, adapters)
+      const host = { x: pos[id].x, y: pos[id].y, w: NODE_W }
+      out.push(
+        ...layoutPlugins(
+          id,
+          rows.map((r) => ({
+            id: r.id,
+            role: r.role,
+            state: r.state,
+            basis: r.basis,
+            capability: r.capability ?? '',
+          })),
+          host,
+          size,
+        ),
+      )
+    }
+    return out
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pos, health, adapters, size.w])
+
+  /** 插件 → 主体 的连线。 */
+  const pluginEdges = useMemo(
+    () =>
+      pluginNodes.map((p) => ({
+        key: p.key,
+        state: p.state,
+        ...pluginEdge(p, { x: pos[p.layer].x, y: pos[p.layer].y, w: NODE_W }),
+      })),
+    [pluginNodes, pos],
+  )
+
   /** 三层的固定连线：适配器→决策部、决策部→执行部。 */
   const edges = useMemo(() => {
     const mk = (from: NodeId, to: NodeId) => {
@@ -470,6 +512,24 @@ export function FlowCanvas({
             viewBox={`0 0 ${size.w} ${size.h}`}
             preserveAspectRatio="none"
           >
+            {/* 插件 → 主体：细竖线，在主体连线之下（层级低、视觉更淡）。
+                没生效的插件线更淡 —— 8 条线同时亮会盖住主体之间的数据流。 */}
+            {pluginEdges.map((e) => (
+              <path
+                key={e.key}
+                d={e.d}
+                fill="none"
+                stroke={
+                  e.state === 'active'
+                    ? 'rgba(52,211,153,0.22)'
+                    : e.state === 'standby'
+                      ? 'rgba(251,191,36,0.18)'
+                      : 'rgba(255,255,255,0.06)'
+                }
+                strokeWidth={1}
+              />
+            ))}
+
             {edges.map((e) => {
               const active = activeEdges.has(e.id)
               return (
@@ -612,6 +672,48 @@ export function FlowCanvas({
           </svg>
 
           {/* 节点层 */}
+          {/* 插件节点：每个插件一个独立小块，在主体上方。
+              四种状态用不同的点色与边框，让「生效 / 待机 / 关闭 / 查不到」
+              在扫一眼时就能分开 —— 统一灰会让「没装」和「装了没启用」
+              看起来一样。 */}
+          {pluginNodes.map((p) => {
+            const dot =
+              p.state === 'active'
+                ? 'bg-ok'
+                : p.state === 'standby'
+                  ? 'bg-warn'
+                  : p.state === 'off'
+                    ? 'bg-dim/55'
+                    : 'bg-dim/25'
+            // off = 确定不可用（代码里没有），边框虚线；
+            // unknown = 查不到，边框实线但很淡。这两种含义不同。
+            const box =
+              p.state === 'off'
+                ? 'border-dashed border-line'
+                : p.state === 'unknown'
+                  ? 'border-line'
+                  : 'border-line2'
+            const nameColor = p.state === 'off' ? 'text-dim' : 'text-ink'
+            return (
+              <div
+                key={p.key}
+                style={{ transform: `translate(${p.x}px, ${p.y}px)`, width: PLUG_W, height: PLUG_H }}
+                className={`absolute left-0 top-0 rounded border bg-panel/80 px-2 py-1.5 transition-colors hover:border-accent/50 ${box}`}
+                title={`${p.role}\n\n状态依据：${p.basis}`}
+              >
+                <div className="flex items-center gap-1.5">
+                  <span className={`h-1 w-1 shrink-0 rounded-full ${dot}`} />
+                  <span className={`truncate font-mono text-[10px] ${nameColor}`} title={p.id}>
+                    {p.id}
+                  </span>
+                </div>
+                <div className="mt-0.5 truncate text-[9px] text-dim" title={p.capability || p.role}>
+                  {p.capability || p.role}
+                </div>
+              </div>
+            )
+          })}
+
           {ORDER.map((id) => {
             const layer = LAYERS[id]
             const p = pos[id]
