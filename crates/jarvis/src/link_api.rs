@@ -135,6 +135,18 @@ pub struct LinkResponseBody {
     /// 如果这次判断产生了配置变更，这是变更摘要（字段 → 新值）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_changes: Option<Vec<ConfigChange>>,
+    /// 五道闸门的逐项结论。前端要显示「卡在哪一道」——
+    /// 只说「不通过」而不说是哪道闸门拦的，用户不知道该改什么。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gates: Option<Vec<crate::link_gates::GateResult>>,
+    /// 过了全部闸门、等用户点确认的变更。
+    ///
+    /// # 为什么叫 pending 而不是 applied
+    ///
+    /// 这些**还没写进配置文件**。闸门能挡住明显错的方案，
+    /// 挡不住「看起来对但用户不想要」—— 那只有用户自己知道。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_changes: Option<Vec<crate::link_gates::PendingChange>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -305,7 +317,17 @@ const SYSTEM_PROMPT: &str = "你是 Jarvis 的接入顾问。\n\
 
 /// 处理一次连接请求。
 ///
-/// 流程：本地规则 → 需要则问决策部 → 整理成响应。
+/// 五道闸门串联（见 [`crate::link_gates`] 的模块文档）：
+///
+/// 1. **块校验** — 前端传来的块描述本身能不能用
+/// 2. **本地规则** — 自连 / 重复 / 块不存在 / 同一目标
+/// 3. **模型判断** — 技术上能不能打通、要改什么
+/// 4. **字段校验** — 建议的每个 path 在白名单里吗、类型对吗
+/// 5. **风险评估** — 是否涉及危险字段
+/// 6. **独立复核** — 另一次 LLM 调用挑错
+///
+/// 前两道不过时不问模型（省钱且模型可能答错）；前五道有任何一道不过时
+/// 不跑复核（复核一个已知错的方案没意义）。
 ///
 /// # 为什么拿 `Deps` 而不是 `BrainHandle`
 ///
@@ -318,94 +340,162 @@ pub async fn handle_link(
     body: LinkRequestBody,
     existing: Vec<(String, String)>,
 ) -> LinkResponseBody {
-    // 1) 校验块描述本身。
+    use crate::link_gates as g;
+
+    // ---- 闸门 1：块描述 ----
     for b in &body.blocks {
         if let Err(e) = b.validate() {
-            return LinkResponseBody {
-                ok: false,
-                status: "failed",
-                detail: e,
-                decided_by: "rule",
-                config_changes: None,
-            };
+            return fail_with_gates(
+                e,
+                "rule",
+                vec![g::GateResult {
+                    gate: "块校验",
+                    pass: false,
+                    detail: "块描述本身不合法，未进入后续判断".into(),
+                    by: "rule",
+                }],
+            );
         }
     }
 
-    // 2) 本地规则。
-    if let Some(reject) = rule_check(&body, &existing) {
-        return LinkResponseBody {
-            ok: false,
-            status: "failed",
-            detail: reject.detail(),
-            decided_by: "rule",
-            config_changes: None,
-        };
+    // ---- 闸门 2：本地规则 ----
+    let reject = rule_check(&body, &existing);
+    let gate_rules = g::gate_rules(reject.as_ref());
+    if let Some(r) = reject {
+        return fail_with_gates(r.detail(), "rule", vec![gate_rules]);
     }
 
-    // 3) 问决策部。
-    //
-    // 走 `ask_raw` 而不是 `handle_turn`：后者会先做意图判断，
-    // 而「判断组件能不能打通」本身就是一个问答，不是待执行的任务。
+    // ---- 闸门 3：模型判断 ----
     let prompt = build_prompt(&body);
     let reply = match deps.orch.ask_raw(Some(SYSTEM_PROMPT), &prompt).await {
         Ok(r) => r,
         Err(e) => {
-            return LinkResponseBody {
-                ok: false,
-                status: "failed",
-                detail: format!("决策部没有响应：{e}"),
-                decided_by: "llm",
-                config_changes: None,
-            };
+            return fail_with_gates(
+                format!("决策部没有响应：{e}"),
+                "llm",
+                vec![gate_rules, g::gate_model(false, &format!("调用失败：{e}"))],
+            );
         }
     };
 
-    // 4) 解析模型回的 JSON。
     let verdict = match parse_verdict(&reply) {
         Ok(v) => v,
         Err(e) => {
-            return LinkResponseBody {
-                ok: false,
-                status: "failed",
-                detail: format!(
-                    "决策部回了无法解析的内容（{e}）。它说的原文是：\n{}",
-                    reply.trim()
-                ),
-                decided_by: "llm",
-                config_changes: None,
-            };
+            return fail_with_gates(
+                format!("决策部回了无法解析的内容（{e}）。它说的原文是：\n{}", reply.trim()),
+                "llm",
+                vec![gate_rules, g::gate_model(false, &format!("回复无法解析：{e}"))],
+            );
         }
     };
 
-    let changes = if verdict.changes.is_empty() {
-        None
+    // 把模型给的 changes 转成 (path, value) 供闸门检查。
+    let raw_changes: Vec<(String, serde_json::Value)> = verdict
+        .changes
+        .iter()
+        .map(|c| (c.path.clone(), serde_json::json!(c.value)))
+        .collect();
+
+    // ---- 闸门 4-6：字段 / 风险 / 复核 ----
+    let from_label = label_of(&body, &body.from);
+    let to_label = label_of(&body, &body.to);
+    let report = g::run_downstream_gates(
+        deps.clone(),
+        &from_label,
+        &to_label,
+        verdict.ok,
+        &verdict.reason,
+        &reply,
+        &raw_changes,
+    )
+    .await;
+
+    // 闸门 1（规则）已经过了，补在最前面。
+    let mut gates = vec![gate_rules];
+    gates.extend(report.gates.iter().cloned());
+
+    let ok = report.all_passed;
+
+    // detail 的组织：通过时说模型的话；不通过时说「卡在哪道闸门 + 原因」。
+    let detail = if ok {
+        if verdict.reason.trim().is_empty() {
+            "可以打通".into()
+        } else {
+            verdict.reason.clone()
+        }
+    } else if let Some(f) = report.first_failure() {
+        format!("卡在「{}」：{}", f.gate, f.detail)
+    } else if !verdict.ok {
+        // 模型说不行，但闸门都过了 —— 这种情况是「模型否决」，
+        // 闸门只是没提出反对意见。
+        if verdict.reason.trim().is_empty() {
+            "决策部认为不行，但没给原因".into()
+        } else {
+            verdict.reason.clone()
+        }
     } else {
-        Some(
-            verdict
-                .changes
-                .iter()
-                .map(|c| ConfigChange {
-                    path: c.path.clone(),
-                    value: c.value.clone(),
-                })
-                .collect(),
-        )
+        "未通过".into()
     };
 
     LinkResponseBody {
-        ok: verdict.ok,
-        status: if verdict.ok { "ok" } else { "failed" },
-        detail: if verdict.reason.trim().is_empty() {
-            if verdict.ok {
-                "可以打通".into()
-            } else {
-                "决策部没有给出原因".into()
-            }
+        ok,
+        status: if ok { "ok" } else { "failed" },
+        detail,
+        decided_by: if gates.iter().any(|x| x.by == "llm") { "llm" } else { "rule" },
+        config_changes: if raw_changes.is_empty() {
+            None
         } else {
-            verdict.reason
+            Some(
+                raw_changes
+                    .iter()
+                    .map(|(p, v)| ConfigChange {
+                        path: p.clone(),
+                        value: match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        },
+                    })
+                    .collect(),
+            )
         },
-        decided_by: "llm",
-        config_changes: changes,
+        gates: Some(gates),
+        pending_changes: if report.pending.is_empty() {
+            None
+        } else {
+            Some(report.pending)
+        },
+    }
+}
+
+/// 早退时的统一响应（带一道失败的闸门）。
+fn fail_with_gates(
+    detail: String,
+    by: &'static str,
+    gates: Vec<crate::link_gates::GateResult>,
+) -> LinkResponseBody {
+    LinkResponseBody {
+        ok: false,
+        status: "failed",
+        detail,
+        decided_by: by,
+        config_changes: None,
+        gates: Some(gates),
+        pending_changes: None,
+    }
+}
+
+/// 块 id 的显示名，给复核提示词用。
+fn label_of(body: &LinkRequestBody, id: &str) -> String {
+    match id {
+        "adapter" => "适配器层".into(),
+        "brain" => "决策部层".into(),
+        "exec" => "执行部层".into(),
+        other => body
+            .blocks
+            .iter()
+            .find(|b| b.id == other)
+            .map(|b| b.title.clone())
+            .unwrap_or_else(|| other.to_string()),
     }
 }
 
@@ -444,6 +534,16 @@ pub fn parse_verdict(raw: &str) -> Result<Verdict, String> {
     }
 
     Err("回复里找不到形如 {\"ok\": ...} 的 JSON".into())
+}
+
+/// 供 `link_gates` 复用（去围栏）。
+pub(crate) fn strip_code_fence_pub(s: &str) -> Option<String> {
+    strip_code_fence(s)
+}
+
+/// 供 `link_gates` 复用（找平衡括号）。
+pub(crate) fn find_balanced_object_pub(s: &str) -> Option<String> {
+    find_balanced_object(s)
 }
 
 /// 去掉 markdown 代码围栏。

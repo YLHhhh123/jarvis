@@ -31,6 +31,7 @@ mod config_api;
 mod config_file;
 mod ingress;
 mod link_api;
+mod link_gates;
 mod openai_compat;
 mod persona_cmd;
 mod server_mode;

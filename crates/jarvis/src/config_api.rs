@@ -324,17 +324,17 @@ impl ReloadKind {
 }
 
 /// 字段的静态元数据。
-struct FieldSpec {
+pub(crate) struct FieldSpec {
     /// 点路径，同时也是 `PATCH` 请求体里的键。
-    path: &'static str,
+    pub(crate) path: &'static str,
     /// JSON 类型：`string` / `integer` / `number` / `bool` / `string_array`。
-    ty: &'static str,
+    pub(crate) ty: &'static str,
     /// 给前端显示的中文标签。
-    label: &'static str,
+    pub(crate) label: &'static str,
     /// 是否敏感。敏感字段的 `current` 永远不出明文。
-    secret: bool,
+    pub(crate) secret: bool,
     /// 生效方式。
-    kind: ReloadKind,
+    pub(crate) kind: ReloadKind,
 }
 
 /// 可改字段全集。
@@ -412,8 +412,24 @@ const FIELDS: &[FieldSpec] = &[
 ];
 
 /// 按路径查字段元数据。
-fn spec_of(path: &str) -> Option<&'static FieldSpec> {
+pub(crate) fn spec_of(path: &str) -> Option<&'static FieldSpec> {
     FIELDS.iter().find(|f| f.path == path)
+}
+
+/// 供 `link_gates` 用的公开查表。
+///
+/// # 为什么要有这层包装
+///
+/// `FieldSpec` 是 crate 内部类型。把整个结构暴露给 `link_gates` 会让
+/// 「配置字段长什么样」这件事从两处都能改。这里只给需要的两个能力：
+/// 「这个路径存不存在」和「这个值类型对不对」。
+pub(crate) fn lookup_field(path: &str) -> Option<&'static FieldSpec> {
+    spec_of(path)
+}
+
+/// 这个值是否符合字段声明的类型。
+pub(crate) fn value_matches(ty: &str, v: &serde_json::Value) -> bool {
+    type_matches(ty, v)
 }
 
 // ---------------------------------------------------------------------------
