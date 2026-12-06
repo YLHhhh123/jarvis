@@ -266,6 +266,63 @@ pub struct ExecSection {
     pub max_concurrent: usize,
     /// 命令白名单。空表示不限制。
     pub allowed_commands: Vec<String>,
+    /// 执行部要连接的端点。空 = 起本地子进程。
+    ///
+    /// # 这是「让 AI 操作另一台机器」的开关
+    ///
+    /// 填了它，决策部不再 spawn 一个本地 `jarvis exec`，而是连过去 ——
+    /// 于是那条链路上所有命令都在**那台机器**上跑。
+    ///
+    /// 格式与 `jarvis brain --exec-endpoint` 一致（`TransportEndpoint`）：
+    ///
+    /// ```toml
+    /// [exec]
+    /// # 连本机另一个进程（调试用，不占 stdio）
+    /// endpoint = "tcp:127.0.0.1:7788"
+    ///
+    /// # 连主力机（那台机器上要跑 `jarvis exec --listen tcp:0.0.0.0:7788`）
+    /// endpoint = "tcp:192.168.1.50:7788"
+    ///
+    /// # 连 Unix socket（同一台 Linux 机器上更安全，不占端口）
+    /// endpoint = "unix:/run/jarvis-exec.sock"
+    /// ```
+    ///
+    /// # 为什么默认空而不是默认连本机 TCP
+    ///
+    /// spawn 子进程是**开箱可用**的（不需要先起另一个进程）；
+    /// 默认连 TCP 会让「刚装完就跑不起来」—— 用户得先手动起执行部。
+    /// 空值的语义是「我帮你起一个」，这对新用户是对的。
+    ///
+    /// # 安全提醒
+    ///
+    /// 填了远端端点等于把那台机器的 shell 交给决策部。协议**没有内建鉴权**
+    /// （`jarvis-exec` 的 TCP 监听接受任何连上来的决策部）。
+    /// 所以：
+    /// - 只在可信网络里用（同一台机器的 loopback、或加密隧道里）
+    /// - 需要跨公网时，套 WireGuard / SSH 隧道，不要直接暴露端口
+    pub endpoint: Option<String>,
+    /// 执行部监听端点。空 = 不监听（只做 stdio 子进程）。
+    ///
+    /// # 什么时候要填
+    ///
+    /// 只有当这台机器要**被别的决策部连**时才填 —— 也就是
+    /// 「这台是主力机，我要让远端的 AI 操作它」这个场景。
+    ///
+    /// ```toml
+    /// [exec]
+    /// # 在本机的所有网卡上监听，让局域网里的决策部连过来
+    /// listen = "tcp:0.0.0.0:7788"
+    ///
+    /// # 只在本机监听（更安全，配合 SSH 端口转发用这个）
+    /// listen = "tcp:127.0.0.1:7788"
+    /// ```
+    ///
+    /// # 为什么绑 0.0.0.0 要说清风险
+    ///
+    /// `0.0.0.0` 意味着同网段任何人都能连上来执行命令。默认示例里
+    /// 我写的是 `127.0.0.1` —— 配合 `ssh -L 7788:127.0.0.1:7788 主力机`
+    /// 就能安全地用，不需要把端口暴露出去。
+    pub listen: Option<String>,
     /// MCP 服务端的配置。空 = 只用本地子进程。
     ///
     /// # 为什么它是数组而不是 map
@@ -377,6 +434,8 @@ impl Default for ExecSection {
             timeout_seconds: 1800,
             max_concurrent: 4,
             allowed_commands: Vec::new(),
+            endpoint: None,
+            listen: None,
             mcp_servers: Vec::new(),
         }
     }
@@ -4376,5 +4435,39 @@ command = "npx"
         assert_eq!(c.allowed_tools, vec!["read"]);
         assert_eq!(c.call_timeout, std::time::Duration::from_secs(45));
         assert_eq!(c.env, vec![("K".to_string(), "V".to_string())]);
+    }
+
+    // -----------------------------------------------------------------------
+    // 执行部来源（`[exec] endpoint` / `[exec] listen`）
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn exec_endpoint_defaults_to_none() {
+        // 空 = 起本地子进程。这是「开箱可用」的前提。
+        let e = ExecSection::default();
+        assert!(e.endpoint.is_none());
+        assert!(e.listen.is_none());
+    }
+
+    #[test]
+    fn exec_endpoint_parses_from_toml() {
+        let cfg = from_toml_str(r#"
+[exec]
+endpoint = "tcp:192.168.1.50:7788"
+listen = "tcp:127.0.0.1:7788"
+"#).unwrap();
+        assert_eq!(cfg.exec.endpoint.as_deref(), Some("tcp:192.168.1.50:7788"));
+        assert_eq!(cfg.exec.listen.as_deref(), Some("tcp:127.0.0.1:7788"));
+    }
+
+    #[test]
+    fn exec_endpoint_survives_roundtrip() {
+        let cfg = from_toml_str(r#"
+[exec]
+endpoint = "unix:/run/jarvis-exec.sock"
+"#).unwrap();
+        let text = toml::to_string(&cfg).expect("应可序列化");
+        let back = from_toml_str(&text).unwrap();
+        assert_eq!(back.exec.endpoint.as_deref(), Some("unix:/run/jarvis-exec.sock"));
     }
 }

@@ -201,7 +201,33 @@ pub async fn serve_with(
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
 
-    let assembled = crate::assemble::assemble(cfg, &cwd, &crate::assemble::session_tag("http")).await?;
+    // 执行部来源由 `[exec] endpoint` 决定（空 = spawn 本地子进程）。
+    //
+    // # 为什么这段判断必须写在这里
+    //
+    // `serve` 有两条路径：单入口 http 走这里（`serve_with`），多入口走
+    // `main::run_serve` 的后半段。只在一处读配置会导致「配了 endpoint
+    // 却在另一条路径上不生效」—— 用户以为连的是主力机，实际还在本机跑。
+    // 那种情况比「连不上」更危险：他以为改的是别人。
+    let exec_source = match cfg.exec.endpoint.as_deref() {
+        Some(ep) if !ep.trim().is_empty() => {
+            tracing::info!(
+                endpoint = %ep,
+                "执行部按 [exec] endpoint 连接（不 spawn 本地进程）"
+            );
+            crate::assemble::ExecSource::Endpoint(ep)
+        }
+        _ => crate::assemble::ExecSource::Spawn,
+    };
+
+    let assembled = crate::assemble::assemble_with_config(
+        cfg,
+        &cwd,
+        &crate::assemble::session_tag("http"),
+        exec_source,
+        config_path.as_deref(),
+    )
+    .await?;
     // 先取 `llm` 句柄：`Deps::from_assembled` 会消费整个 `Assembled`，
     // 而热重载要的就是这个 `Arc`（与编排器内部那个 `dyn ChatProvider`
     // 指向同一个对象，见 `Assembled::llm` 的文档）。

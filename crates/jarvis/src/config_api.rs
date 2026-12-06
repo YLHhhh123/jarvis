@@ -396,6 +396,25 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec { path: "team.enable", ty: "bool", label: "启用团队", secret: false, kind: ReloadKind::Restart },
     // 唯一真正 hot 的一项：落在 DelegationBudget 的原子量上。
     FieldSpec { path: "team.max_delegations", ty: "integer", label: "单轮委派上限", secret: false, kind: ReloadKind::Hot },
+    // 执行部来源：空 = 本地子进程；有值 = 连远端。
+    //
+    // 标 restart 而不是 hot：`StdioExecutor` / 远端连接是**装配期**建好的，
+    // 换端点要断开旧连接、重建执行器。热换需要「先建新的再拆旧的」，
+    // 那是一个独立的改造（要处理在途任务怎么办）。
+    FieldSpec {
+        path: "exec.endpoint",
+        ty: "string",
+        label: "执行部端点",
+        secret: false,
+        kind: ReloadKind::Restart,
+    },
+    FieldSpec {
+        path: "exec.listen",
+        ty: "string",
+        label: "执行部监听",
+        secret: false,
+        kind: ReloadKind::Restart,
+    },
     // MCP 服务端清单（`[[exec.mcp_servers]]`）。
     //
     // 类型是 `toml_list` 而不是纯 string：它的每一项是一个表

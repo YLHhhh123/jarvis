@@ -131,6 +131,8 @@ pub const RISKY_FIELDS: &[(&str, &str)] = &[
     ("persona.default_persona_id", "改成人格里没有的 id 会让服务拒绝启动"),
     ("server.bind", "改错会让下次启动连不上"),
     ("exec.allowed_commands", "清空会让执行部变成不限制命令"),
+    ("exec.endpoint", "改成远端等于把那台机器的 shell 交给决策部"),
+    ("exec.listen", "绑 0.0.0.0 会让同网段任何人能连上来执行命令"),
 ];
 
 /// 闸门 3 的结论：哪些路径合法、哪些非法、哪些危险。

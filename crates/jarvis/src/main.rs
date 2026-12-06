@@ -269,6 +269,12 @@ async fn main() -> Result<()> {
             listen,
             max_concurrent,
         } => {
+            // 命令行优先，配置兜底：命令行更临时、更明确（见 ServerSection.bind）。
+            // 两者都空 = 走 stdin（历史行为）。
+            let listen = listen.or_else(|| cfg.exec.listen.clone());
+            if let Some(ep) = &listen {
+                info!(listen = %ep, "执行部将监听网络端点（来源：命令行或 [exec] listen）");
+            }
             run_exec(
                 data_dir,
                 cwd,
@@ -366,12 +372,30 @@ async fn run_serve(
     }
 
     // 多入口：装配一次，起 N 个。
-    // 传 config_path：执行部子进程要读 `[[exec.mcp_servers]]`。
+    //
+    // 执行部来源由 `[exec] endpoint` 决定：
+    // - 空 → 起本地子进程（开箱可用）
+    // - 有 → 连过去（远端主力机 / 已跑着的执行部）
+    //
+    // 这是「让 AI 操作另一台机器」的开关。不加这个判断的话，
+    // 配置里写了 endpoint 也会被忽略 —— 用户会以为配了就连远端，
+    // 实际还在本机跑，那比连不上更危险（他以为改的是别人）。
+    let exec_source = match cfg.exec.endpoint.as_deref() {
+        Some(ep) if !ep.trim().is_empty() => {
+            info!(
+                endpoint = %ep,
+                "执行部按 [exec] endpoint 连接（不 spawn 本地进程）"
+            );
+            assemble::ExecSource::Endpoint(ep)
+        }
+        _ => assemble::ExecSource::Spawn,
+    };
+
     let assembled = assemble::assemble_with_config(
         cfg,
         &env.cwd,
         &assemble::session_tag("serve"),
-        assemble::ExecSource::Spawn,
+        exec_source,
         env.config_path.as_deref(),
     )
     .await?;

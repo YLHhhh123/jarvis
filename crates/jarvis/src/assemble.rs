@@ -336,6 +336,11 @@ pub async fn assemble_with_config(
     }
 
     let exec_args = exec_plan.args_ref();
+    // 记下来源，供后面的启动日志区分「本地子进程」与「远端端点」。
+    let exec_source_was_endpoint: Option<String> = match &exec_source {
+        ExecSource::Endpoint(ep) => Some((*ep).to_string()),
+        ExecSource::Spawn => None,
+    };
     let exec = match exec_source {
         ExecSource::Spawn => Arc::new(
             StdioExecutor::spawn(
@@ -364,11 +369,22 @@ pub async fn assemble_with_config(
             )
         }
     };
-    tracing::info!(
-        pid_api = "stdio",
-        concurrent = exec.capabilities().max_concurrent,
-        "执行部已拉起"
-    );
+    // 这条日志原来无条件写 `pid_api = "stdio"`，对「连远端端点」是错的 ——
+    // 远端根本没有本进程的 pid。运维照着这条去 kill 会打空，或者更糟：
+    // 在错误的机器上 kill。
+    match &exec_source_was_endpoint {
+        Some(ep) => tracing::info!(
+            transport = "endpoint",
+            endpoint = %ep,
+            concurrent = exec.capabilities().max_concurrent,
+            "执行部已连上（远端，不在本进程）"
+        ),
+        None => tracing::info!(
+            pid_api = "stdio",
+            concurrent = exec.capabilities().max_concurrent,
+            "执行部已拉起（本地子进程）"
+        ),
+    }
 
     // 5) 记忆：优先语义检索，不可用时退回关键词召回。
     //
