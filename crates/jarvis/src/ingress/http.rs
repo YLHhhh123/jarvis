@@ -94,6 +94,8 @@ impl MessageIngress for HttpIngress {
             // 注册表也是**进程级一份**：与 sessions 同理，两个入口
             // 各造一份就会出现「REPL 那侧看不到 HTTP 侧注册的适配器」。
             adapters: brain.adapters().clone(),
+            // 同一条理由：连接历史也必须是进程级一份。
+            links: brain.links().clone(),
         };
         let app = router(state);
 

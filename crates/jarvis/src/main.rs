@@ -30,6 +30,7 @@ mod brain_stdin;
 mod config_api;
 mod config_file;
 mod ingress;
+mod link_api;
 mod openai_compat;
 mod persona_cmd;
 mod server_mode;
@@ -614,7 +615,7 @@ async fn run_index(cfg: &AppConfig, _data_dir: PathBuf, action: IndexAction) -> 
             .await
             .with_context(|| "打开记忆库/索引失败")?;
 
-            let t0 = std::time::Instant::now();
+            let _t0 = std::time::Instant::now();
             // 进度回调：每批打一行。用 \r 覆盖同一行，避免刷屏。
             let n = index
                 .rebuild(|done, total| {
@@ -626,7 +627,7 @@ async fn run_index(cfg: &AppConfig, _data_dir: PathBuf, action: IndexAction) -> 
                 .context("重建索引失败")?;
             eprintln!();
 
-            let elapsed = t0.elapsed();
+            let elapsed = _t0.elapsed();
             println!(
                 "完成：{n} 条已嵌入，耗时 {:.1}s",
                 elapsed.as_secs_f64()

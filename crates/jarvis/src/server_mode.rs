@@ -790,6 +790,15 @@ pub(crate) struct AppState {
     /// HashMap），给它加 `Option` 只会让每个 handler 多一层
     /// 「没有就跳过」的分支，而那个分支永远不该执行。
     pub(crate) adapters: Arc<crate::adapter_registry::AdapterRegistry>,
+    /// 本进程内已经成功的连接（from, to）。
+    ///
+    /// # 为什么只存内存、不落盘
+    ///
+    /// 连接本身会落进配置文件（决策部给的 changes 走 `PATCH /v1/config` 那条路
+    /// 写回）。这里存的只是「判重用的一份索引」，重启后重建即可 ——
+    /// 它丢了最坏结果是多问一次 LLM，而多存一份磁盘状态就多一处可能与配置
+    /// 不一致的真相。
+    pub(crate) links: Arc<std::sync::RwLock<Vec<(String, String)>>>,
 }
 
 impl AppState {
@@ -807,6 +816,7 @@ impl AppState {
             )),
             config_path: None,
             adapters: Arc::new(crate::adapter_registry::AdapterRegistry::new()),
+            links: Arc::new(std::sync::RwLock::new(Vec::new())),
         }
     }
 
@@ -820,6 +830,24 @@ impl AppState {
     /// 成本是两个 `Arc` 的 clone（非原子递增以外的开销都在 `Arc::clone`
     /// 里，且 handler 每请求只调一次）。`BrainHandle` 不持有任何独有状态，
     /// 所以这样包出来的句柄与入口层的那个是**同一份**依赖与会话表。
+    /// 已成功的连接（用于判重）。
+    pub(crate) fn link_history(&self) -> Vec<(String, String)> {
+        self.links.read().map(|v| v.clone()).unwrap_or_default()
+    }
+
+    /// 记一条成功的连接。
+    ///
+    /// 只记 `ok = true` 的：失败的请求不该挡住用户重试 ——
+    /// 他可能刚补上目标地址又连一次，那是一次**新的**请求。
+    pub(crate) fn record_link(&self, from: &str, to: &str) {
+        if let Ok(mut v) = self.links.write() {
+            let pair = (from.to_string(), to.to_string());
+            if !v.contains(&pair) {
+                v.push(pair);
+            }
+        }
+    }
+
     pub(crate) fn brain(&self) -> crate::ingress::BrainHandle {
         // 必须把 `state` / `adapters` 换成本进程的那一份：`new()` 造的是
         // `AppConfig::default()` + 空注册表，与 `AppState` 里的（`PATCH`
@@ -872,6 +900,12 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/v1/config/schema", get(handle_config_schema))
         .route("/v1/config/reload", post(handle_config_reload))
+        // 连线图上的「把 A 和 B 打通」请求。
+        //
+        // 为什么它不是 PATCH /v1/config：那一个是「按字段改值」，
+        // 这一个是「按意图判断该改什么」。用户说不清要改哪个字段，
+        // 他只知道要让两个东西接上 —— 判断该改哪里是决策部的活。
+        .route("/v1/link", post(handle_link))
         // 同一条路径挂两个方法。axum 0.8 的 `route` 只收 `MethodRouter`，
         // 用 `get(..).delete(..)` 链起来才是「两个方法都挂上」；
         // 只写 `.delete(..)` 时 GET 会落到 405 Method Not Allowed ——
@@ -1052,6 +1086,60 @@ async fn handle_config_reload(
         }
         Err(e) => config_error_response(e),
     }
+}
+
+/// `POST /v1/link`：连线图上的「把 A 和 B 打通」。
+///
+/// # 为什么需要 `BrainHandle`
+///
+/// 判断「能不能接、要改哪里」要 LLM。`link_api::handle_link` 拿它去问决策部。
+///
+/// # 为什么这里也要鉴权
+///
+/// 这个端点会让决策部**改配置**。放开等于让任何人都能重新编排 agent 的能力边界
+/// —— 比读配置危险得多。判据与 `/v1/config` 一致：配了 key 就必须带。
+async fn handle_link(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<crate::link_api::LinkRequestBody>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if let Err(resp) = authorize_config(&st, &headers) {
+        return resp;
+    }
+
+    // 已存在的连接（用于本地规则判「重复」）。
+    //
+    // 数据来源是 `config_path` 指向的文件里已经落地的东西吗？不是 ——
+    // 那需要解析配置才知道谁接了谁，而配置里的形状与画布上的块不是一一对应。
+    // 所以这里只看**本次进程内已经成功的连接**。
+    // 前端的画布状态是权威的：同一条连线在前端点过一次就会拦住（重复连接
+    // 的拒绝在前端也有一份），服务端这一份挡的是「绕过前端直接打接口」。
+    let existing = st.link_history();
+
+    // 先把两端记下来，成功后写入历史（判重用）。
+    let (from, to) = (body.from.clone(), body.to.clone());
+    let resp = crate::link_api::handle_link(st.deps.clone(), body, existing).await;
+    if resp.ok {
+        st.record_link(&from, &to);
+    }
+
+    if resp.ok {
+        info!(detail = %resp.detail, by = resp.decided_by, "链接请求已通过");
+    } else {
+        info!(detail = %resp.detail, by = resp.decided_by, "链接请求被拒");
+    }
+
+    let status = if resp.ok {
+        axum::http::StatusCode::OK
+    } else {
+        // 用 200 + ok:false 而不是 4xx：
+        // 「连不上」是一个**业务判断结果**，不是协议错误。
+        // 前端要拿到 decision 的正文来显示原因，4xx 会让它走异常分支。
+        axum::http::StatusCode::OK
+    };
+    (status, Json(resp)).into_response()
 }
 
 async fn handle_health(State(st): State<AppState>) -> Json<HealthResponse> {
@@ -1770,6 +1858,7 @@ pub(crate) mod tests {
             state: handle.state().clone(),
             config_path: handle.config_path().cloned(),
             adapters: handle.adapters().clone(),
+            links: handle.links().clone(),
         };
         let app = router(state);
 
@@ -2902,8 +2991,7 @@ pub(crate) mod tests {
 
     /// 造一个「时钟可拨」的 `AppState` —— 过期测试不能真等 90 秒。
     fn adapter_state() -> (AppState, Arc<crate::adapter_registry::ManualClock>) {
-        use crate::adapter_registry::Clock;
-        let clock = Arc::new(crate::adapter_registry::ManualClock::default());
+            let clock = Arc::new(crate::adapter_registry::ManualClock::default());
         let mut state = AppState::for_test(cfg_deps(), Arc::new(Sessions::new(8, IDLE_TTL_MS)));
         state.adapters = Arc::new(crate::adapter_registry::AdapterRegistry::with_clock(
             clock.clone(),

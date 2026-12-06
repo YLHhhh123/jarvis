@@ -654,6 +654,40 @@ impl Orchestrator {
         self.chat.model()
     }
 
+    /// 只问 LLM，不走「意图判断 → 执行」那条流程。
+    ///
+    /// # 为什么需要它
+    ///
+    /// [`Self::handle_turn`] 的语义是「用户说了句话，判断要不要动执行部」。
+    /// 它最后一定要么执行、要么给出 `direct_reply` —— 如果模型认为
+    /// 「不需要执行」又没给回复，那就是错误。
+    ///
+    /// 但有一类调用根本不是「对话」：判断两个组件能不能打通、
+    /// 生成一段结构化配置、给用户的连接请求下结论。这些只需要
+    /// 「把话问出去、把话拿回来」，不该经过意图判断 ——
+    /// 走了反而会得到「模型判定无需执行」这种驴唇不对马嘴的结果。
+    ///
+    /// # 为什么不直接暴露 `chat` 字段
+    ///
+    /// 那会让调用方拿到 `Arc<dyn ChatProvider>` 后随意绕过编排层，
+    /// 而编排层里的重试、用量统计、超时都要跟着失效。
+    /// 这个方法把「纯问答」收成一个明确的能力，其余仍然走编排。
+    pub async fn ask_raw(&self, system: Option<&str>, user: &str) -> Result<String> {
+        let mut messages = Vec::new();
+        if let Some(s) = system {
+            if !s.trim().is_empty() {
+                messages.push(Message::system(s));
+            }
+        }
+        messages.push(Message::user(user));
+
+        // 用带用量的那条：`LlmUsage` 要进 `stats`，否则纯问答的消耗
+        // 在统计里看不见 —— 那会让「今天花了多少」比实际少。
+        let (text, usage) = self.chat.chat_with_usage(&messages).await?;
+        self.stats.record_llm_success(usage);
+        Ok(text)
+    }
+
     /// 挂上召回后端。之后可用 [`Self::handle_turn_with_recall`]。
     ///
     /// 用链式而不是加到 `new()` 的签名里：现有调用点（以及执行部两侧的装配代码）

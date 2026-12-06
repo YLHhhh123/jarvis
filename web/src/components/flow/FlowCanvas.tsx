@@ -17,6 +17,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AdapterInfo, Health } from '../../api/types'
 import { LAYERS, statsFor, type NodeId } from './layerData'
+import { isCoreNode, type BlockId, type LinkingState, type LinkRequest, type ToolBlock } from './linkTypes'
 import type { StageEvent } from '../../api/client'
 import { STAGE_ACTIVITY } from '../../state/JarvisContext'
 
@@ -39,8 +40,7 @@ interface Pos {
 
 export interface FlowCanvasProps {
   health: Health | null
-  /** 在线适配器（来自 /v1/adapters）。
-ull = 还没读到，别当空数组用。 */
+  /** 在线适配器（来自 /v1/adapters）。`null` = 还没读到，别当空数组用。 */
   adapters: AdapterInfo[] | null
   /** 当前阶段。`null` = 空闲。 */
   stage: StageEvent | null
@@ -48,9 +48,30 @@ ull = 还没读到，别当空数组用。 */
   busy: boolean
   selected: NodeId | null
   onSelect: (id: NodeId | null) => void
+  /** 用户新建的工具块。 */
+  blocks: ToolBlock[]
+  /** 链接请求（草稿 / 待发 / 成功 / 失败）。 */
+  links: LinkRequest[]
+  /** 各工具块的位置。画布只管画，位置由外面存。 */
+  blockPos: Record<string, Pos>
+  onBlockPos: (id: string, pos: Pos) => void
+  /** 按下某个块的加号，开始拉线。 */
+  onLinkStart: (from: string) => void
+  /** 线落到某个块上。 */
+  onLinkDrop: (to: string) => void
+  /** 取消拉线（Esc / 落在空白处）。 */
+  onLinkCancel: () => void
+  /** 正在拉的线。`null` = 没在拉。 */
+  linking: LinkingState | null
+  /** 删除一个工具块。层节点不能删，所以只对工具块传。 */
+  onBlockRemove?: (id: string) => void
 }
 
 const ORDER: NodeId[] = ['adapter', 'brain', 'exec']
+
+/** 工具块比层节点小一档：它是「意图」，不是后端真实存在的层。 */
+const BLOCK_W = 208
+const BLOCK_H = 104
 
 /** 画布尺寸变化时，节点按比例落位而不是挤在左上角。 */
 function defaultLayout(w: number, h: number): Record<NodeId, Pos> {
@@ -64,7 +85,90 @@ function defaultLayout(w: number, h: number): Record<NodeId, Pos> {
   }
 }
 
-export function FlowCanvas({ health, adapters, stage, busy, selected, onSelect }: FlowCanvasProps) {
+/** 某个块的实际宽高：层节点大，工具块小。 */
+function sizeOf(id: BlockId): { w: number; h: number } {
+  return isCoreNode(id) ? { w: NODE_W, h: NODE_H } : { w: BLOCK_W, h: BLOCK_H }
+}
+
+/**
+ * 画一条连线。
+ *
+ * ## 为什么不能简单「从 a 右缘到 b 左缘」
+ *
+ * 用户可以把任意两个块连起来，方向不保证从左到右。如果源节点在目标
+ * 右边，「从右缘出发、到左缘」会让曲线**横穿两个节点**，看起来像
+ * 连错了对象。
+ *
+ * 所以这里按实际左右关系决定从哪条边出、哪条边进：
+ * 源在左 → 源右缘出、目标左缘进；源在右 → 源左缘出、目标右缘进。
+ * 箭头方向仍然由 `from` / `to` 决定（圆点画在终点侧）。
+ */
+function curve(a: Pos, asz: { w: number; h: number }, b: Pos, bsz: { w: number; h: number }) {
+  const aCenter = a.x + asz.w / 2
+  const bCenter = b.x + bsz.w / 2
+  const aIsLeft = aCenter <= bCenter
+  const x1 = aIsLeft ? a.x + asz.w : a.x
+  const y1 = a.y + asz.h / 2
+  const x2 = aIsLeft ? b.x : b.x + bsz.w
+  const y2 = b.y + bsz.h / 2
+  // 水平三次贝塞尔：控制点沿连线方向外推，曲线从出线边水平出去、
+  // 从进线边水平进来，节点上下错开时也不会「先往下拐再回来」。
+  const span = Math.abs(x2 - x1)
+  const dx = Math.max(48, span * 0.5) * (aIsLeft ? 1 : -1)
+  return {
+    d: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`,
+    mid: { x: (x1 + x2) / 2, y: (y1 + y2) / 2 },
+    end: { x: x2, y: y2 },
+  }
+}
+
+/**
+ * 加号按钮：从这里拉线。
+ *
+ * 为什么用 pointerdown 而不是 click：click 是「按下 + 抬起都在同一处」，
+ * 而拉线要求按下之后指针要能离开按钮走很远。pointerdown 才是起点。
+ */
+function LinkHandle({
+  active,
+  onDown,
+}: {
+  active: boolean
+  onDown: (e: React.PointerEvent<HTMLButtonElement>) => void
+}) {
+  return (
+    <button
+      type="button"
+      onPointerDown={onDown}
+      aria-label="从这里拉线连接到另一个块"
+      title="从这里拉线连接到另一个块"
+      className={`absolute -bottom-3 -right-3 z-10 flex h-6 w-6 items-center justify-center rounded-full border bg-panel text-[14px] leading-none transition-colors ${
+        active
+          ? 'border-accent bg-accent/[0.16] text-accent'
+          : 'border-line2 text-dim hover:border-accent/70 hover:text-accent'
+      }`}
+    >
+      +
+    </button>
+  )
+}
+
+export function FlowCanvas({
+  health,
+  adapters,
+  stage,
+  busy,
+  selected,
+  onSelect,
+  blocks,
+  links,
+  blockPos,
+  onBlockPos,
+  onLinkStart,
+  onLinkDrop,
+  onLinkCancel,
+  linking,
+  onBlockRemove,
+}: FlowCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
   // 视口尺寸（真实像素）。
   const [view, setView] = useState({ w: 1200, h: 460 })
@@ -74,6 +178,8 @@ export function FlowCanvas({ health, adapters, stage, busy, selected, onSelect }
   const size = { w: view.w / scale, h: view.h / scale }
   const [pos, setPos] = useState<Record<NodeId, Pos>>(() => defaultLayout(1200, 460))
   const [dragging, setDragging] = useState<NodeId | null>(null)
+  /** 拉线时指针悬停在哪个块上。 */
+  const [hover, setHover] = useState<BlockId | null>(null)
   const dragOffset = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 })
   const layoutDone = useRef(false)
 
@@ -112,6 +218,35 @@ export function FlowCanvas({ health, adapters, stage, busy, selected, onSelect }
     return () => ro.disconnect()
   }, [])
 
+  /** 统一取某个块的位置：层节点在 pos 里，工具块在 blockPos 里。 */
+  const posOf = useCallback(
+    (id: BlockId): Pos | null => {
+      if (isCoreNode(id)) return pos[id]
+      return blockPos[id] ?? null
+    },
+    [pos, blockPos],
+  )
+
+  /** 画布上的全部块 id（层节点 + 工具块），拖拽连线时用来判断命中。 */
+  const allBlockIds = useMemo(
+    () => [...ORDER, ...blocks.map((b) => b.id)],
+    [blocks],
+  )
+
+  /** 指针位置命中了哪个块（拖拽连线时用）。 */
+  const hitTest = useCallback(
+    (cx: number, cy: number): BlockId | null => {
+      for (const id of allBlockIds) {
+        const p = posOf(id)
+        if (!p) continue
+        const { w, h } = sizeOf(id)
+        if (cx >= p.x && cx <= p.x + w && cy >= p.y && cy <= p.y + h) return id
+      }
+      return null
+    },
+    [allBlockIds, posOf],
+  )
+
   const activity = stage ? STAGE_ACTIVITY[stage] : { nodes: [] as NodeId[], edges: [] as Array<[NodeId, NodeId]> }
 
   const activeEdges = useMemo(() => {
@@ -122,28 +257,52 @@ export function FlowCanvas({ health, adapters, stage, busy, selected, onSelect }
 
   const activeNodes = useMemo(() => new Set<NodeId>(activity.nodes), [activity])
 
-  /** 两条连线：适配器→决策部、决策部→执行部。 */
+  /** 三层的固定连线：适配器→决策部、决策部→执行部。 */
   const edges = useMemo(() => {
     const mk = (from: NodeId, to: NodeId) => {
-      const a = pos[from]
-      const b = pos[to]
-      const x1 = a.x + NODE_W
-      const y1 = a.y + NODE_H / 2
-      const x2 = b.x
-      const y2 = b.y + NODE_H / 2
-      // 水平三次贝塞尔：控制点水平外推，曲线永远从左边缘进、右边缘出，
-      // 节点上下错开时也不会出现「先往下拐再回来」的难看折返。
-      const dx = Math.max(48, Math.abs(x2 - x1) * 0.5)
-      return {
-        id: `${from}-${to}` as const,
-        d: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`,
-        mid: { x: (x1 + x2) / 2, y: (y1 + y2) / 2 },
-        from,
-        to,
-      }
+      const c = curve(pos[from], sizeOf(from), pos[to], sizeOf(to))
+      return { id: `${from}-${to}` as const, ...c, from, to }
     }
     return [mk('adapter', 'brain'), mk('brain', 'exec')]
   }, [pos])
+
+  /**
+   * 用户发起的链接请求连线。
+   *
+   * 与固定连线的区别：它画成**虚线**。虚线表达的是「这是请求，
+   * 还没成为事实」—— 实线是后端真实存在的数据通路。
+   * 失败时在虚线中点画一个红叉，一眼能看出「这条没成」。
+   */
+  const linkEdges = useMemo(() => {
+    return links
+      .map((l) => {
+        const a = posOf(l.from)
+        const b = posOf(l.to)
+        if (!a || !b) return null
+        const c = curve(a, sizeOf(l.from), b, sizeOf(l.to))
+        return { ...l, ...c }
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [links, pos, blockPos])
+
+  /** 正在拉的那条线：从块到指针。 */
+  const draftPath = useMemo(() => {
+    if (!linking) return null
+    const a = posOf(linking.from)
+    if (!a) return null
+    const sz = sizeOf(linking.from)
+    // 与 curve 同一套逻辑：按指针在块的哪一侧，决定从哪条边出线。
+    // 否则往左拉时会从右缘出线，线会横穿自己。
+    const aIsLeft = a.x + sz.w / 2 <= linking.cursor.x
+    const x1 = aIsLeft ? a.x + sz.w : a.x
+    const y1 = a.y + sz.h / 2
+    const x2 = linking.cursor.x
+    const y2 = linking.cursor.y
+    const dx = Math.max(48, Math.abs(x2 - x1) * 0.5) * (aIsLeft ? 1 : -1)
+    return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linking, pos, blockPos])
 
   const onPointerDown = useCallback(
     (id: NodeId, e: React.PointerEvent<HTMLDivElement>) => {
@@ -193,6 +352,47 @@ export function FlowCanvas({ health, adapters, stage, busy, selected, onSelect }
     setPos(defaultLayout(size.w, size.h))
   }, [size])
 
+  /**
+   * 拉线时的指针移动：更新线的终点，并算出当前悬停在哪个块上。
+   *
+   * 用 hitTest 而不是靠 CSS hover：hover 在指针被别的元素遮住时
+   * 会失效，而拉线过程中指针随时可能压在 SVG 线上。
+   */
+  const onWrapMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!linking) return
+      const el = wrapRef.current
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      const x = (e.clientX - rect.left) / scale
+      const y = (e.clientY - rect.top) / scale
+      linking.cursor = { x, y }
+      setHover(hitTest(x, y))
+    },
+    [linking, scale, hitTest],
+  )
+
+  const onWrapUp = useCallback(() => {
+    if (!linking) return
+    const to = hover
+    setHover(null)
+    if (to && to !== linking.from) onLinkDrop(to)
+    else onLinkCancel()
+  }, [linking, hover, onLinkDrop, onLinkCancel])
+
+  // 拉线时 Esc 取消。
+  useEffect(() => {
+    if (!linking) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setHover(null)
+        onLinkCancel()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [linking, onLinkCancel])
+
   /** 后端没起时节点显示「未知」，而不是灰掉 —— 灰掉像「装了但没在工作」。 */
   const unknown = health === null
 
@@ -217,10 +417,12 @@ export function FlowCanvas({ health, adapters, stage, busy, selected, onSelect }
 
       <div
         ref={wrapRef}
-        className="relative h-full w-full select-none"
+        className={`relative h-full w-full select-none ${linking ? 'cursor-crosshair' : ''}`}
         onClick={(e) => {
           if (e.target === e.currentTarget) onSelect(null)
         }}
+        onPointerMove={onWrapMove}
+        onPointerUp={onWrapUp}
       >
         {/* 缩放层：逻辑尺寸固定为 view/scale，内容按 scale 缩小。
             细点阵底不缩放 —— 它是画布的参照系，缩放会让点阵变成摩尔纹。 */}
@@ -292,6 +494,68 @@ export function FlowCanvas({ health, adapters, stage, busy, selected, onSelect }
                 </g>
               )
             })}
+
+            {/* 链接请求：虚线。草稿/待发是琥珀色，成功转实色，失败画红叉。 */}
+            {linkEdges.map((l) => {
+              const stroke =
+                l.status === 'failed'
+                  ? 'rgba(248,113,113,0.55)'
+                  : l.status === 'ok'
+                    ? 'rgba(52,211,153,0.55)'
+                    : 'rgba(245,158,11,0.5)'
+              return (
+                <g key={l.id}>
+                  <path
+                    d={l.d}
+                    fill="none"
+                    stroke={stroke}
+                    strokeWidth={1.5}
+                    strokeDasharray={l.status === 'ok' ? undefined : '5 5'}
+                  />
+                  {/* 终点圆点：虚线的箭头替代品。 */}
+                  <circle cx={l.end.x - 3} cy={l.end.y} r={2.5} fill={stroke} />
+
+                  {/* 红叉：只画在失败的中点。为什么在中点 ——
+                      两端都被节点占着，叉放两端会被节点边框吃掉。 */}
+                  {l.status === 'failed' ? (
+                    <g transform={`translate(${l.mid.x}, ${l.mid.y})`}>
+                      <circle r={9} fill="#0a0a0c" stroke="rgba(248,113,113,0.6)" strokeWidth={1} />
+                      <path
+                        d="M -3.5 -3.5 L 3.5 3.5 M 3.5 -3.5 L -3.5 3.5"
+                        stroke="#f87171"
+                        strokeWidth={1.6}
+                        strokeLinecap="round"
+                      />
+                    </g>
+                  ) : null}
+
+                  {/* 待发时在中点转一个小圈，表示「在等决策部」。 */}
+                  {l.status === 'pending' ? (
+                    <circle
+                      cx={l.mid.x}
+                      cy={l.mid.y}
+                      r={4}
+                      fill="none"
+                      stroke="#f59e0b"
+                      strokeWidth={1.5}
+                      className="animate-pulse"
+                    />
+                  ) : null}
+                </g>
+              )
+            })}
+
+            {/* 正在拉的线。 */}
+            {draftPath ? (
+              <path
+                d={draftPath}
+                fill="none"
+                stroke="#f59e0b"
+                strokeWidth={1.5}
+                strokeDasharray="4 4"
+                opacity={0.8}
+              />
+            ) : null}
           </svg>
 
           {/* 节点层 */}
@@ -383,6 +647,93 @@ export function FlowCanvas({ health, adapters, stage, busy, selected, onSelect }
                     <span>{isSelected ? '收起详情' : '详情'}</span>
                   </div>
                 </div>
+
+                {/* 加号：从这个节点拉一条线出去。
+                    放在节点右下角外侧，不占节点内部空间 ——
+                    节点里已经塞满了状态行。 */}
+                <LinkHandle
+                  active={linking?.from === id}
+                  onDown={(e) => {
+                    e.stopPropagation()
+                    onLinkStart(id)
+                  }}
+                />
+              </div>
+            )
+          })}
+
+          {/* 用户新建的工具块 */}
+          {blocks.map((b) => {
+            const bp = blockPos[b.id]
+            if (!bp) return null
+            const isHover = hover === b.id
+            const isSource = linking?.from === b.id
+            return (
+              <div
+                key={b.id}
+                style={{ transform: `translate(${bp.x}px, ${bp.y}px)`, width: BLOCK_W, height: BLOCK_H }}
+                className={`absolute left-0 top-0 rounded-lg border border-dashed bg-panel/90 transition-colors ${
+                  isHover
+                    ? 'border-accent'
+                    : isSource
+                      ? 'border-accent/60'
+                      : 'border-line2 hover:border-line2'
+                }`}
+              >
+                <div className="flex h-full flex-col p-3">
+                  <div className="flex items-start justify-between gap-1.5">
+                    <div className="min-w-0">
+                      <div className="truncate text-[12px] text-ink" title={b.title}>
+                        {b.title}
+                      </div>
+                      <div className="mt-0.5 truncate text-[10px] text-dim" title={b.subtitle}>
+                        {b.subtitle}
+                      </div>
+                    </div>
+                    {/* 「意图」标记：让用户记得这是他画的，不是后端真有的。 */}
+                    <span className="shrink-0 rounded border border-line2 px-1 py-0.5 font-mono text-[9px] text-dim">
+                      待接
+                    </span>
+                  </div>
+
+                  <div className="mt-2 flex-1 overflow-hidden">
+                    {b.target ? (
+                      <div
+                        className="truncate rounded border border-line bg-bg px-1.5 py-1 font-mono text-[10px] text-dim"
+                        title={b.target}
+                      >
+                        {b.target}
+                      </div>
+                    ) : (
+                      <div className="text-[10px] text-dim/70">没写命令或地址</div>
+                    )}
+                  </div>
+
+                  <div className="mt-2 flex items-center justify-between">
+                    <span className="font-mono text-[9px] uppercase text-dim">{b.kind}</span>
+                    {onBlockRemove ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onBlockRemove(b.id)
+                        }}
+                        aria-label={`删除 ${b.title}`}
+                        className="rounded px-1 text-[10px] text-dim transition-colors hover:text-err"
+                      >
+                        删除
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <LinkHandle
+                  active={isSource}
+                  onDown={(e) => {
+                    e.stopPropagation()
+                    onLinkStart(b.id)
+                  }}
+                />
               </div>
             )
           })}

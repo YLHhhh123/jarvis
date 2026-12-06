@@ -117,6 +117,12 @@ pub struct BrainHandle {
     /// `sessions` 相同。两个入口（http / repl）必须看到**同一张表** ——
     /// 各造一份的后果是「在 HTTP 那侧注册的适配器，REPL 报健康时看不见」。
     adapters: Arc<crate::adapter_registry::AdapterRegistry>,
+    /// 本进程内已成功的连接（判重用）。
+    ///
+    /// 与 `adapters` 同理必须是**进程级一份**：两个入口各造一份就会出现
+    /// 「HTTP 那侧连过的，REPL 那侧还能再连一次」。虽然目前只有 HTTP 入口
+    /// 会打 `/v1/link`，但把这条不变量写在这里，将来加入口时不会踩坑。
+    links: Arc<std::sync::RwLock<Vec<(String, String)>>>,
     /// 活的 LLM 客户端。`[llm]` 那五个 hot 字段的改写目标。
     ///
     /// # 为什么放在 handle 而不是 `Deps`
@@ -153,6 +159,7 @@ impl BrainHandle {
             )),
             config_path: None,
             adapters: Arc::new(crate::adapter_registry::AdapterRegistry::new()),
+                links: Arc::new(std::sync::RwLock::new(Vec::new())),
             // 这条路径上拿不到 `LlmClient`：`Deps` 里只有 `Arc<dyn ChatProvider>`，
             // 而 trait 上没有 `update_settings`（见 `LiveTargets::llm` 的文档）。
             // 于是 `llm.*` 会如实报 `needs_restart` —— 这是测试与假装配的
@@ -222,6 +229,7 @@ impl BrainHandle {
             state: Arc::new(crate::config_api::ReloadableState::new(cfg.clone())),
             config_path: None,
             adapters: Arc::new(crate::adapter_registry::AdapterRegistry::new()),
+                links: Arc::new(std::sync::RwLock::new(Vec::new())),
             llm: Some(llm),
         }
     }
@@ -243,6 +251,11 @@ impl BrainHandle {
     ///
     /// 同样要把 `adapters` 传进去：`/v1/health` 从 handle 读在线适配器，
     /// 各造一份的话页面上永远是 0。
+    /// 已成功的连接（判重用）。
+    pub(crate) fn links(&self) -> &Arc<std::sync::RwLock<Vec<(String, String)>>> {
+        &self.links
+    }
+
     pub(crate) fn with_shared_state(
         mut self,
         state: Arc<crate::config_api::ReloadableState>,
