@@ -208,6 +208,61 @@ impl ToolRegistry {
         guard.len()
     }
 
+    /// 把另一个注册表的工具并进来。
+    ///
+    /// # 为什么同名保留 `self` 的
+    ///
+    /// 插件加载顺序决定优先级：先加载的赢。这样「内置工具」可以被后装
+    /// 的插件覆盖，符合「用户装的优先」的直觉。
+    ///
+    /// 报错会让「装了个同名工具」变成启动失败 —— 两个插件都提供
+    /// `search` 是完全可能的事（一个查知识库、一个查记忆），
+    /// 那不该让服务起不来。
+    ///
+    /// # 为什么不是 `Extend`
+    ///
+    /// `Extend` 的语义是「追加」，而同名覆盖的规则必须写进文档 ——
+    /// 用普通方法能让调用方在 IDE 里看到那段说明。
+    pub fn merge(&self, other: &ToolRegistry) {
+        // 先把对方的快照拿出来：如果 `other` 与本表是同一个对象
+        // （`ToolRegistry` 是 `Clone` 共享 `Arc`），遍历时再写会死锁。
+        let incoming = other.list();
+        let mut guard = self.tools.write().unwrap_or_else(|e| e.into_inner());
+        for spec in incoming {
+            if let Some(existing) = guard.iter_mut().find(|t| t.name == spec.name) {
+                // 同名：`self` 已占位，跳过（先加载的赢）。
+                tracing::debug!(
+                    tool = %spec.name,
+                    "合并工具注册表：同名工具已存在，保留先注册的那个"
+                );
+                continue;
+            }
+            guard.push(spec);
+        }
+    }
+
+    /// 合并时排除指定的名字。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 「禁用某个插件」的语义是**它的工具不该出现**。但插件可能已经把
+    /// 工具注册进了一个共享注册表 —— 直接 `merge` 会连不该出现的也带进来。
+    /// 这个变体让「按名单过滤」变成 merge 的一部分，而不是调用方
+    /// 先 merge 再逐个 unregister（那中间会有一个短暂窗口能调到它）。
+    pub fn merge_excluding(&self, other: &ToolRegistry, exclude: &[String]) {
+        let incoming = other.list();
+        let mut guard = self.tools.write().unwrap_or_else(|e| e.into_inner());
+        for spec in incoming {
+            if exclude.iter().any(|x| x == &spec.name) {
+                continue;
+            }
+            if guard.iter().any(|t| t.name == spec.name) {
+                continue;
+            }
+            guard.push(spec);
+        }
+    }
+
     /// 渲染成提示词里的一节。空注册表返回空串（不占 context）。
     pub fn render_for_prompt(&self) -> String {
         let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
@@ -449,6 +504,133 @@ mod tests {
             args,
         };
         assert!(call.require_int("n").is_err(), "非整数应报错，不静默回退");
+    }
+
+    // -----------------------------------------------------------------------
+    // merge / merge_excluding
+    // -----------------------------------------------------------------------
+
+    fn spec(name: &str, desc: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: desc.into(),
+            kind: ToolKind::Internal,
+            params: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn merge_adds_tools_from_other() {
+        let a = ToolRegistry::new();
+        a.register(spec("one", "第一个"));
+
+        let b = ToolRegistry::new();
+        b.register(spec("two", "第二个"));
+        b.register(spec("three", "第三个"));
+
+        a.merge(&b);
+        let names: Vec<String> = a.list().into_iter().map(|t| t.name).collect();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains(&"one".to_string()));
+        assert!(names.contains(&"two".to_string()));
+        assert!(names.contains(&"three".to_string()));
+    }
+
+    #[test]
+    fn merge_keeps_self_on_name_conflict() {
+        // 先加载的赢：同名时 self 的描述不能被覆盖。
+        let a = ToolRegistry::new();
+        a.register(spec("search", "a 的搜索"));
+
+        let b = ToolRegistry::new();
+        b.register(spec("search", "b 的搜索"));
+
+        a.merge(&b);
+        let got = a.get("search").unwrap();
+        assert_eq!(got.description, "a 的搜索", "同名应保留先注册的");
+        assert_eq!(a.len(), 1, "不该出现两条同名");
+    }
+
+    #[test]
+    fn merge_empty_is_noop() {
+        let a = ToolRegistry::new();
+        a.register(spec("one", "x"));
+        let b = ToolRegistry::new();
+        a.merge(&b);
+        assert_eq!(a.len(), 1);
+    }
+
+    #[test]
+    fn merge_from_empty_self() {
+        let a = ToolRegistry::new();
+        let b = ToolRegistry::new();
+        b.register(spec("one", "x"));
+        a.merge(&b);
+        assert_eq!(a.len(), 1);
+    }
+
+    #[test]
+    fn merge_does_not_drop_existing_tools() {
+        // 合并是加法，绝不能删掉 self 已有的。
+        let a = ToolRegistry::new();
+        a.register(spec("keep1", "x"));
+        a.register(spec("keep2", "y"));
+
+        let b = ToolRegistry::new();
+        b.register(spec("new", "z"));
+
+        a.merge(&b);
+        assert!(a.get("keep1").is_some());
+        assert!(a.get("keep2").is_some());
+        assert!(a.get("new").is_some());
+    }
+
+    #[test]
+    fn merge_excluding_skips_named_tools() {
+        // 「禁用插件」的语义：它的工具不该出现。
+        let a = ToolRegistry::new();
+        let b = ToolRegistry::new();
+        b.register(spec("keep", "x"));
+        b.register(spec("drop", "y"));
+
+        a.merge_excluding(&b, &["drop".to_string()]);
+        assert!(a.get("keep").is_some());
+        assert!(a.get("drop").is_none(), "被排除的工具不该进来");
+    }
+
+    #[test]
+    fn merge_excluding_keeps_self_on_conflict() {
+        let a = ToolRegistry::new();
+        a.register(spec("search", "a 的"));
+
+        let b = ToolRegistry::new();
+        b.register(spec("search", "b 的"));
+
+        a.merge_excluding(&b, &[]);
+        assert_eq!(a.get("search").unwrap().description, "a 的");
+    }
+
+    #[test]
+    fn merge_excluding_empty_list_behaves_like_merge() {
+        let a = ToolRegistry::new();
+        let b = ToolRegistry::new();
+        b.register(spec("one", "x"));
+        b.register(spec("two", "y"));
+
+        a.merge_excluding(&b, &[]);
+        assert_eq!(a.len(), 2);
+    }
+
+    #[test]
+    fn merge_self_reference_does_not_deadlock() {
+        // `ToolRegistry` 是 Clone 共享同一个 Arc。
+        // 自己 merge 自己如果不先取快照就会死锁（读锁里再取写锁）。
+        let a = ToolRegistry::new();
+        a.register(spec("one", "x"));
+
+        let alias = a.clone();
+        a.merge(&alias); // 不该挂
+        assert_eq!(a.len(), 1, "自己合并自己不该翻倍");
     }
 
     #[test]

@@ -493,6 +493,74 @@ impl ToolDispatcher {
         self
     }
 
+    /// 把另一个分发器的 handler 并进来。
+    ///
+    /// # 为什么同名保留 `self` 的
+    ///
+    /// 与 [`crate::tools::ToolRegistry::merge`] 同一套规则：先加载的赢。
+    /// 两个 handler 都声明处理 `search` 时，先来的那个负责 ——
+    /// 否则「装了个插件」会悄悄改变已有工具的行为。
+    ///
+    /// # 白名单怎么办
+    ///
+    /// `self` 的白名单**保持不变**。如果 `self` 是 `None`（不限制），
+    /// 合并后仍然不限制；如果 `self` 有名单，新来的 handler 只有
+    /// 在名单内的工具才可能被调到（`dispatch` 里那道过滤会挡住）。
+    ///
+    /// 这个设计让「合并」不会意外放宽权限 —— 收窄白名单是显式的
+    /// （[`Self::filtered`]），放宽不该有隐式通道。
+    pub fn merge(&mut self, other: &ToolDispatcher) {
+        for h in &other.handlers {
+            // 判重按「声明的工具名集合是否有交集」：
+            // 两个 handler 处理完全不同的工具时可以都在表里，
+            // 有交集时先来的赢（`dispatch` 是按顺序取第一个命中的，
+            // 所以这里只要不重复 push 同一个 Arc 就够了）。
+            let dominated = self.handlers.iter().any(|existing| {
+                let a = existing.handles();
+                let b = h.handles();
+                a.iter().any(|x| b.contains(x))
+            });
+            if dominated {
+                debug!(
+                    handler_tools = ?h.handles(),
+                    "合并分发器：该 handler 声明的工具已被前面的 handler 占用，跳过"
+                );
+                continue;
+            }
+            self.handlers.push(Arc::clone(h));
+        }
+    }
+
+    /// 合并时排除指定的工具名。
+    ///
+    /// 与 [`crate::tools::ToolRegistry::merge_excluding`] 配套：
+    /// 「禁用插件」要让它的工具既不出现在注册表里，也不被分发器认领。
+    /// 只做前者会留下一个「工具表里没有、但 handler 还在」的怪状态 ——
+    /// 模型看不到它，但真有人手工构造调用时仍能打到 handler。
+    pub fn merge_excluding(&mut self, other: &ToolDispatcher, exclude: &[String]) {
+        for h in &other.handlers {
+            // `handles()` 返回 `&[&str]`，保留未被排除的名字。
+            let kept: Vec<&str> = h
+                .handles()
+                .iter()
+                .copied()
+                .filter(|n| !exclude.iter().any(|x| x == n))
+                .collect();
+            if kept.is_empty() {
+                // 这个 handler 的工具全被排除，整个跳过。
+                continue;
+            }
+            let dominated = self.handlers.iter().any(|existing| {
+                let a = existing.handles();
+                kept.iter().any(|x| a.iter().any(|y| y == x))
+            });
+            if dominated {
+                continue;
+            }
+            self.handlers.push(Arc::clone(h));
+        }
+    }
+
     /// 分发一个调用。没有 handler 认领时返回 [`ToolOutcome::Delegate`]（交给执行部）。
     ///
     /// 白名单是**第一道过滤**：名单外的名字直接返回 [`ToolOutcome::Delegate`]，
