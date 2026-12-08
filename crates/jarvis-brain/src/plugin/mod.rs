@@ -45,6 +45,10 @@
 pub mod config;
 pub mod context;
 pub mod registry;
+/// 把插件实例集合装配成 `Orchestrator` 的桥。
+///
+/// 见模块文档：它解决的是「插件系统存在但装配绕开它」这个问题。
+pub mod wire;
 
 use std::sync::Arc;
 

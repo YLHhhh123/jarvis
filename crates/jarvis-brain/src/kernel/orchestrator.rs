@@ -574,6 +574,41 @@ impl Orchestrator {
         }
     }
 
+    /// 用任意 `ChatProvider` 构造（不要求是 `LlmClient`）。
+    ///
+    /// 与 [`Self::new`] 的唯一区别是第一个参数：`new` 收 `Arc<LlmClient>`，
+    /// 这里收 `Arc<dyn ChatProvider>`。存在的理由是**装配走插件**：
+    /// 插件注册表给出来的是 trait object，不是具体类型。
+    ///
+    /// # 为什么不直接改 `new` 的签名
+    ///
+    /// `new` 有 4 处生产调用 + 一大批测试在用，收窄成 trait object 会让
+    /// 那些地方全部要 `Arc::clone` 加 unsize，纯噪音。加一个方法更省事。
+    ///
+    /// # 为什么它与 `from_registry` 不重复
+    ///
+    /// `from_registry` 从注册表里**取** chat 与 tools（只取第一个 Tools）。
+    /// 这个方法收的是**已经选好、已经合并好**的零件 —— 多 Tools 插件
+    /// 合并后的那一份从这里进来，`from_registry` 表达不了。
+    pub fn new_with_chat(
+        chat: Arc<dyn ChatProvider>,
+        executor: Arc<dyn TaskExecutor>,
+        config: OrchestratorConfig,
+    ) -> Self {
+        Self {
+            chat,
+            executor,
+            config,
+            recall: None,
+            recaller: Recaller::default(),
+            tools: crate::tools::ToolRegistry::new(),
+            stats: crate::stats::Stats::new(),
+            dispatcher: ToolDispatcher::new(),
+            stt: None,
+            extra_system_prompt: String::new(),
+        }
+    }
+
     /// 从插件注册表构造。**这是新的正路。**
     ///
     /// 依赖来源：
