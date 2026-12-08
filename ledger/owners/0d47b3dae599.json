@@ -1,7 +1,7 @@
 {
   "identity": {"uuid": "b3546a8a-92bb-4277-84d0-e43400867bac"},
   "tasks": {
-    "20261208-1954-918f-装配改为走插件注册表": {"category": "架构重构", "created": "2026-12-08 19:54:14", "creator": "b3546a8a-92bb-4277-84d0-e43400867bac", "creator_name": "YLH", "finished": null, "owner": "b3546a8a-92bb-4277-84d0-e43400867bac", "owner_name": "YLH", "started": "2026-12-08 19:54:14", "status": "doing", "tags": ["插件化", "装配重构", "jarvis"], "title": "装配改为走插件注册表", "updated": "2026-12-08 19:54:35", "worklog": "worklog/202612/08-1954-918f-装配改为走插件注册表.md"}
+    "20261208-1954-918f-装配改为走插件注册表": {"category": "架构重构", "created": "2026-12-08 19:54:14", "creator": "b3546a8a-92bb-4277-84d0-e43400867bac", "creator_name": "YLH", "finished": null, "owner": "b3546a8a-92bb-4277-84d0-e43400867bac", "owner_name": "YLH", "started": "2026-12-08 19:54:14", "status": "doing", "tags": ["插件化", "装配重构", "jarvis"], "title": "装配改为走插件注册表", "updated": "2026-12-08 20:00:14", "worklog": "worklog/202612/08-1954-918f-装配改为走插件注册表.md"}
   },
   "version": "20261022000000"
 }
