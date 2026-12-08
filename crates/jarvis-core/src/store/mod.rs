@@ -43,6 +43,8 @@
 pub mod backend;
 pub mod contract;
 pub mod in_memory;
+pub mod kb;
+pub mod kb_contract;
 pub mod memory;
 pub mod persona;
 
@@ -51,6 +53,7 @@ pub use backend::{
     PersonaBackend, PersonaFactory, SearchQuery, StoreConfig, StoreRegistry, DEFAULT_BACKEND,
 };
 pub use in_memory::{InMemoryBackend, InMemoryPersonaBackend};
+pub use kb::{InMemoryKbBackend, KbBackend, KbChunk, KbDocument, KbHit, KbStats, SqliteKbBackend};
 pub use memory::{MemoryStore, SqliteMemoryBackend};
 pub use persona::{PersonaStore, SqlitePersonaBackend};
 

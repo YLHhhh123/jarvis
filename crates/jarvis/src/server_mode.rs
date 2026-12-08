@@ -125,6 +125,33 @@ pub struct Deps {
     pub team: Option<Arc<jarvis_brain::team::Supervisor>>,
     /// 团队装配摘要（`/v1/health` 用它回报，让适配器一眼看到团队组成）。
     pub team_summary: Option<String>,
+    /// 定时任务调度器的插座。
+    ///
+    /// # 为什么是「插座」而不是 `Option<Arc<Scheduler>>`
+    ///
+    /// 装配发生在 `jarvis serve` 最前面，那时还没有 `data_dir` 与
+    /// `BrainHandle`（调度器要两者才能建）。而 `CronToolHandler` 必须在
+    /// 装配期就挂进 `ToolDispatcher` —— dispatcher 构造后不能再加 handler。
+    ///
+    /// 所以装配时塞一个**空的、可后填的**插座，运行时再插上。工具调用
+    /// 发生在请求期，那时它必然有值。`Deps` 的文档说它「不含可变状态」，
+    /// 这里需要说明：插座是 `OnceLock`，写入只发生一次（启动期），
+    /// 之后的所有读取都是纯读 —— 与 `orch` 内部那些 `Arc` 同性质。
+    pub cron_slot: crate::cron::CronSlot,
+    /// 知识库状态（`[knowledge] enabled`）。
+    ///
+    /// # 为什么在 `Deps` 而不是 `AppState`
+    ///
+    /// 它是**启动期定死的只读依赖**：装配时把 SQLite 连接、嵌入客户端、
+    /// 分块参数一次定好，之后全进程只读。与 `orch` / `persona` 同性质，
+    /// 而 `AppState` 装的是「每进程一份的可变外壳」（会话表、适配器表）。
+    ///
+    /// # 为什么必须只有一份
+    ///
+    /// `SqliteKbBackend` 内部是 `Mutex<Connection>`。两个入口各开一个连接
+    /// 指向同一个 `.db`，SQLite 的跨连接写锁会让上传偶发
+    /// `database is locked` —— 而那种错误在生产里几乎无法复现。
+    pub kb: crate::kb_state::KbState,
 }
 
 impl Deps {
@@ -149,6 +176,10 @@ impl Deps {
             openai: Arc::new(crate::openai_compat::CompatState::from_config(cfg)),
             team: a.team,
             team_summary: a.team_summary,
+            // 装配期只是建一个空插座；调度器由入口在拿到 data_dir 与
+            // brain 之后插上（见 `cron::CronSlot` 的文档）。
+            cron_slot: a.cron_slot,
+            kb: a.kb,
         }
     }
 }
@@ -600,7 +631,11 @@ struct ErrorBody {
 /// `code` 用 `&'static str` 而不是 `String`：错误码是**协议的一部分**，
 /// 应该是编译期常量，避免随手拼出 `"Internal"` / `"internal"` 两种写法
 /// 让适配器侧的大小写匹配失效。
-fn error_response(status: StatusCode, msg: impl Into<String>, code: &'static str) -> impl IntoResponse {
+pub(crate) fn error_response(
+    status: StatusCode,
+    msg: impl Into<String>,
+    code: &'static str,
+) -> impl IntoResponse {
     (status, Json(ErrorBody { error: msg.into(), code }))
 }
 
@@ -798,7 +833,16 @@ pub(crate) struct AppState {
     /// 写回）。这里存的只是「判重用的一份索引」，重启后重建即可 ——
     /// 它丢了最坏结果是多问一次 LLM，而多存一份磁盘状态就多一处可能与配置
     /// 不一致的真相。
+    /// 连接历史（连线图用）。
+    ///
+    /// 只用于判重（「这条边是不是已经连过了」），不参与持久化 ——
+    /// 见 `link_gates` 的说明。
     pub(crate) links: Arc<std::sync::RwLock<Vec<(String, String)>>>,
+    /// 知识库状态（`[knowledge] enabled`）。
+    ///
+    /// `Disabled` 是**一等状态**而不是 `None`：HTTP 端点要对它回
+    /// 「503 + 怎么开」而不是 404，工具也不注册。见 [`crate::kb_state`]。
+    pub(crate) kb: crate::kb_state::KbState,
 }
 
 impl AppState {
@@ -817,6 +861,8 @@ impl AppState {
             config_path: None,
             adapters: Arc::new(crate::adapter_registry::AdapterRegistry::new()),
             links: Arc::new(std::sync::RwLock::new(Vec::new())),
+            // 默认关闭 —— 与 `AppConfig::default()` 一致。
+            kb: crate::kb_state::KbState::Disabled,
         }
     }
 
@@ -914,6 +960,39 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/session/{session_id}",
             get(handle_session_info).delete(handle_clear),
         )
+        // 知识库：上传 / 列表 / 详情 / 删除 / 检索 / 统计 / 补嵌。
+        //
+        // 全部走 `authorize_config` 同一口径：这些端点会读用户上传的
+        // 文档内容，不该比 `/v1/config` 更宽松。
+        .route(
+            "/v1/kb/documents",
+            post(crate::kb_api::handle_upload).get(crate::kb_api::handle_list),
+        )
+        .route(
+            "/v1/kb/documents/{id}",
+            get(crate::kb_api::handle_detail).delete(crate::kb_api::handle_delete),
+        )
+        .route(
+            "/v1/kb/documents/{id}/reembed",
+            post(crate::kb_api::handle_reembed),
+        )
+        .route("/v1/kb/search", post(crate::kb_api::handle_search))
+        .route("/v1/kb/stats", get(crate::kb_api::handle_stats))
+        // 定时任务：列表 / 新建 / 改 / 删 / 手动跑一次。
+        //
+        // 与配置端点共用同一份鉴权口径（`authorize_config`）：它们都改
+        // 「进程接下来会做什么」，让一个不验 key 的入口能创建定时任务，
+        // 等于给了任何人一个「每小时烧你的额度」的开关。
+        .route(
+            "/v1/cron",
+            get(crate::cron::handle_list).post(crate::cron::handle_create),
+        )
+        .route(
+            "/v1/cron/{id}",
+            axum::routing::patch(crate::cron::handle_patch)
+                .delete(crate::cron::handle_delete),
+        )
+        .route("/v1/cron/{id}/run", post(crate::cron::handle_run))
         // OpenAI 兼容层：`/v1/models`、`/v1/chat/completions`、`/v1/audio/*`。
         // merge 而不是 nest：这些路径与上面三条**同级**（都是 /v1/xxx），
         // 没有共同前缀可以 nest；而且 nest 会在中间多一层 Router，状态要传两遍。
@@ -937,7 +1016,7 @@ pub(crate) fn router(state: AppState) -> Router {
 /// 的语义下，那个新 key 也不该立刻能用。读同一份快照保证两边一致。
 ///
 /// `Ok(())` = 放行，`Err(Response)` = 直接回 401。
-fn authorize_config(st: &AppState, headers: &axum::http::HeaderMap) -> Result<(), axum::response::Response> {
+pub(crate) fn authorize_config(st: &AppState, headers: &axum::http::HeaderMap) -> Result<(), axum::response::Response> {
     let cfg = st.state.config();
     let keys: Vec<String> = cfg
         .server
@@ -1550,6 +1629,9 @@ pub(crate) mod tests {
             }),
             team: None,
             team_summary: None,
+            cron_slot: crate::cron::CronSlot::new(),
+            // 测试不测知识库，给关闭态。
+            kb: crate::kb_state::KbState::Disabled,
         })
     }
 
@@ -1859,6 +1941,8 @@ pub(crate) mod tests {
             config_path: handle.config_path().cloned(),
             adapters: handle.adapters().clone(),
             links: handle.links().clone(),
+            // 测试路径不启用知识库。
+            kb: crate::kb_state::KbState::Disabled,
         };
         let app = router(state);
 
@@ -2162,6 +2246,9 @@ pub(crate) mod tests {
             // 正是「不配 [team] 时行为不变」在测试里的落点。
             team: None,
             team_summary: None,
+            cron_slot: crate::cron::CronSlot::new(),
+            // 测试不测知识库，给关闭态。
+            kb: crate::kb_state::KbState::Disabled,
         })
     }
 
@@ -2288,6 +2375,9 @@ pub(crate) mod tests {
             }),
             team: Some(Arc::new(sup)),
             team_summary: Some("已启用，max_delegations=3，智能体：coder / researcher / ops".to_string()),
+            cron_slot: crate::cron::CronSlot::new(),
+            // 测试不测知识库，给关闭态。
+            kb: crate::kb_state::KbState::Disabled,
         })
     }
 
@@ -3339,6 +3429,9 @@ pub(crate) mod tests {
             }),
             team: None,
             team_summary: None,
+            cron_slot: crate::cron::CronSlot::new(),
+            // 测试不测知识库，给关闭态。
+            kb: crate::kb_state::KbState::Disabled,
         };
 
         let state = Arc::new(crate::config_api::ReloadableState::new(cfg));

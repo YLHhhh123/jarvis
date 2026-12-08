@@ -428,6 +428,56 @@ const FIELDS: &[FieldSpec] = &[
         secret: false,
         kind: ReloadKind::Restart,
     },
+    // ---- Web 搜索 ----
+    //
+    // 全部 restart：`WebSearchClient` 在装配期建好（内含 reqwest 连接池与
+    // 每个后端的 key 轮换器状态）。热换需要「先建新的再拆旧的」，
+    // 而轮换器的粘性（撞墙的 key 在冷却）恰恰是它有价值的部分 ——
+    // 重建会把这层记忆清零，让刚被限流的 key 立刻又被撞一次。
+    FieldSpec {
+        path: "websearch.providers",
+        ty: "string_array",
+        label: "搜索降级顺序",
+        secret: false,
+        kind: ReloadKind::Restart,
+    },
+    FieldSpec {
+        path: "websearch.timeout_seconds",
+        ty: "integer",
+        label: "搜索超时（秒）",
+        secret: false,
+        kind: ReloadKind::Restart,
+    },
+    // 四家的 key 列表：secret = true，`current` 只给条数与「已设置」，
+    // 绝不出明文（一个数组里可能有 5 把 key）。
+    FieldSpec {
+        path: "websearch.tavily.keys",
+        ty: "string_array",
+        label: "Tavily keys",
+        secret: true,
+        kind: ReloadKind::Restart,
+    },
+    FieldSpec {
+        path: "websearch.bocha.keys",
+        ty: "string_array",
+        label: "BoCha keys",
+        secret: true,
+        kind: ReloadKind::Restart,
+    },
+    FieldSpec {
+        path: "websearch.brave.keys",
+        ty: "string_array",
+        label: "Brave keys",
+        secret: true,
+        kind: ReloadKind::Restart,
+    },
+    FieldSpec {
+        path: "websearch.exa.keys",
+        ty: "string_array",
+        label: "Exa keys",
+        secret: true,
+        kind: ReloadKind::Restart,
+    },
 ];
 
 /// 按路径查字段元数据。
@@ -507,6 +557,27 @@ pub fn read_masked(cfg: &AppConfig) -> Value {
             "keys_set": key_count > 0,
             "count": key_count,
         });
+    }
+
+    // 四家搜索后端的 key 列表：同样是数组，同样只报条数。
+    //
+    // 这一处**必须**单独处理：`read_masked` 的默认路径是「序列化整个配置」，
+    // 那会把 `keys = ["tvly-xxx"]` 原样放进响应 —— 一个长度任意、
+    // 可能有多把的明文数组。逐个 `mask_secret` 做不到（数组元素没有路径），
+    // 所以整体替换成条数。
+    for (path, section) in [
+        ("websearch.tavily.keys", &cfg.websearch.tavily),
+        ("websearch.bocha.keys", &cfg.websearch.bocha),
+        ("websearch.brave.keys", &cfg.websearch.brave),
+        ("websearch.exa.keys", &cfg.websearch.exa),
+    ] {
+        let n = section.keys.iter().filter(|k| !k.trim().is_empty()).count();
+        if let Some(slot) = value_at_mut(&mut v, path) {
+            *slot = json!({
+                "keys_set": n > 0,
+                "count": n,
+            });
+        }
     }
 
     v
@@ -600,13 +671,27 @@ pub fn schema(cfg: &AppConfig) -> Value {
         .map(|f| {
             let current = if f.secret {
                 // 敏感字段：只给预览，绝不给明文。
+                //
+                // 两种存储形态都要覆盖：单值（`llm.api_key`）给尾 4 位预览；
+                // 数组（`websearch.*.keys`，一个列表里可能有多把 key）
+                // 只给条数 —— 逐元素露尾等于把整个 key 池摊开在页面上。
                 let s = value_at(&raw, f.path);
-                match s.as_str() {
-                    Some(text) => match non_empty(text) {
-                        Some(t) => preview_of(&t),
+                match s.as_array() {
+                    Some(items) => {
+                        let n = items
+                            .iter()
+                            .filter_map(|x| x.as_str())
+                            .filter(|t| !t.trim().is_empty())
+                            .count();
+                        json!({ "keys_set": n > 0, "count": n })
+                    }
+                    None => match s.as_str() {
+                        Some(text) => match non_empty(text) {
+                            Some(t) => preview_of(&t),
+                            None => Value::Null,
+                        },
                         None => Value::Null,
                     },
-                    None => Value::Null,
                 }
             } else {
                 value_at(&raw, f.path)
@@ -1374,6 +1459,151 @@ mod tests {
 
         let s = schema(&cfg).to_string();
         assert!(!s.contains("sk-schema-leak-check"), "schema 泄漏了明文: {s}");
+    }
+
+    // ---- Web 搜索：key 是**数组**，脱敏口径不同 ----
+
+    /// 搜索后端的 key 是一个列表，`read_masked` 必须整体替换成条数。
+    ///
+    /// 这一条是真实的风险点：`read_masked` 的默认路径是「序列化整个配置」，
+    /// 而 `keys = ["tvly-xxx"]` 是个普通字符串数组 —— 不显式处理就会
+    /// 把整个 key 池明文摊在 `GET /v1/config` 的响应里。
+    #[test]
+    fn read_masked_hides_websearch_key_arrays() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let cfg = crate::config_file::from_toml_str(
+            r#"
+[websearch]
+providers = ["tavily", "brave"]
+
+[websearch.tavily]
+keys = ["tvly-PLAINTEXT-ONE", "tvly-PLAINTEXT-TWO"]
+
+[websearch.brave]
+keys = ["BSA-PLAINTEXT-THREE"]
+"#,
+        )
+        .unwrap();
+
+        let masked = read_masked(&cfg);
+        let text = masked.to_string();
+
+        assert!(!text.contains("PLAINTEXT"), "脱敏结果泄漏了搜索 key: {text}");
+        assert_eq!(masked["websearch"]["tavily"]["keys"]["keys_set"], json!(true));
+        assert_eq!(masked["websearch"]["tavily"]["keys"]["count"], json!(2));
+        assert_eq!(masked["websearch"]["brave"]["keys"]["count"], json!(1));
+        // 非敏感字段照常透出，否则前端没法显示降级顺序
+        assert_eq!(masked["websearch"]["providers"][0], json!("tavily"));
+    }
+
+    /// 没配 key 时 `keys_set` 为 false —— 前端据此提示「该填 key 了」。
+    #[test]
+    fn read_masked_websearch_reports_unset_keys() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let cfg = cfg_without_key();
+        let masked = read_masked(&cfg);
+        assert_eq!(masked["websearch"]["tavily"]["keys"]["keys_set"], json!(false));
+        assert_eq!(masked["websearch"]["tavily"]["keys"]["count"], json!(0));
+    }
+
+    /// schema 里的搜索 key 字段也只给条数（不留尾 4 位 ——
+    /// 列表里的每一把都露尾等于把整个池摊开）。
+    #[test]
+    fn schema_masks_websearch_key_arrays() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let cfg = crate::config_file::from_toml_str(
+            r#"
+[websearch]
+providers = ["tavily"]
+
+[websearch.tavily]
+keys = ["tvly-schema-LEAK-abcdef"]
+"#,
+        )
+        .unwrap();
+
+        let s = schema(&cfg);
+        let text = s.to_string();
+        assert!(!text.contains("LEAK"), "schema 泄漏了搜索 key: {text}");
+
+        let field = s["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == json!("websearch.tavily.keys"))
+            .expect("schema 里应有 websearch.tavily.keys");
+        assert_eq!(field["secret"], json!(true));
+        assert_eq!(field["type"], json!("string_array"));
+        assert_eq!(field["current"]["count"], json!(1));
+        assert_eq!(field["reload"], json!("restart"));
+    }
+
+    /// 搜索相关字段全部进了白名单，且降级顺序可 patch。
+    #[test]
+    fn websearch_fields_are_patchable() {
+        let paths: Vec<&str> = FIELDS.iter().map(|f| f.path).collect();
+        for want in [
+            "websearch.providers",
+            "websearch.timeout_seconds",
+            "websearch.tavily.keys",
+            "websearch.bocha.keys",
+            "websearch.brave.keys",
+            "websearch.exa.keys",
+        ] {
+            assert!(paths.contains(&want), "白名单里缺少 {want}");
+        }
+        // 顺序是 string_array，key 也是 string_array（一个列表里多把）
+        assert_eq!(spec_of("websearch.providers").unwrap().ty, "string_array");
+        assert_eq!(spec_of("websearch.tavily.keys").unwrap().ty, "string_array");
+        assert!(spec_of("websearch.tavily.keys").unwrap().secret);
+        assert!(!spec_of("websearch.providers").unwrap().secret);
+    }
+
+    /// patch 降级顺序 → 写进文件、且诚实地标 restart。
+    #[test]
+    fn patch_websearch_providers_writes_file() {
+        let path = temp_toml("websearch");
+        std::fs::write(&path, "[llm]\nmodel = \"old-model\"\n").unwrap();
+        let state = ReloadableState::new(cfg_without_key());
+
+        let report = patch(
+            &state,
+            &path,
+            &json!({"websearch.providers": ["exa", "brave"]}),
+        )
+        .expect("patch 应成功");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("exa"), "文件没写进去: {text}");
+        assert_eq!(
+            state.config().websearch.providers,
+            vec!["exa".to_string(), "brave".to_string()],
+            "内存快照应同步"
+        );
+        // 客户端在装配期建好（含轮换器状态），只能重启生效 —— 不能撒谎说已应用
+        assert!(report
+            .needs_restart
+            .iter()
+            .any(|p| p == "websearch.providers"));
+        assert!(!report.applied.iter().any(|p| p == "websearch.providers"));
+    }
+
+    /// patch 一个认不出的后端名 → 400 且文件不变（校验在写之前）。
+    #[test]
+    fn patch_websearch_rejects_unknown_provider() {
+        let path = temp_toml("websearch-bad");
+        let before = "[llm]\nmodel = \"old-model\"\n";
+        std::fs::write(&path, before).unwrap();
+        let state = ReloadableState::new(cfg_without_key());
+
+        let err = patch(&state, &path, &json!({"websearch.providers": ["tavly"]}))
+            .expect_err("未知后端名应被拒");
+        assert!(format!("{err}").contains("tavly"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "400 时文件必须一字未变"
+        );
     }
 
     // ---- 阶段 3 验收 ----

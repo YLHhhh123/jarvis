@@ -259,7 +259,7 @@ pub fn builtin_agent_specs() -> Vec<AgentSpec> {
              - 不要修改任何文件或系统状态（你没有这个权限）。\n\
              - 不要用「一般来说」「通常」代替查证。",
         )
-        .with_tools(["fetch_url", "search_memory"])
+        .with_tools(["fetch_url", "web_search", "search_memory"])
         .with_max_turns(1),
         AgentSpec::new(
             "ops",

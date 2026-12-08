@@ -96,6 +96,9 @@ impl MessageIngress for HttpIngress {
             adapters: brain.adapters().clone(),
             // 同一条理由：连接历史也必须是进程级一份。
             links: brain.links().clone(),
+            // 知识库随 `Deps` 走：装配期定死、全进程一份。
+            // 两份 SQLite 连接指向同一个库会让上传偶发 `database is locked`。
+            kb: brain.deps().kb.clone(),
         };
         let app = router(state);
 
@@ -220,12 +223,13 @@ pub async fn serve_with(
         _ => crate::assemble::ExecSource::Spawn,
     };
 
-    let assembled = crate::assemble::assemble_with_config(
+    let assembled = crate::assemble::assemble_with_kb(
         cfg,
         &cwd,
         &crate::assemble::session_tag("http"),
         exec_source,
         config_path.as_deref(),
+        &data_dir,
     )
     .await?;
     // 先取 `llm` 句柄：`Deps::from_assembled` 会消费整个 `Assembled`，
@@ -262,10 +266,45 @@ pub async fn serve_with(
         data_dir: data_dir.clone(),
         config_path: config_path.clone(),
     };
+
+    // 定时任务调度器。
+    //
+    // # 为什么这条快路径也要起
+    //
+    // 它是**单入口 http 部署**的默认路径（`jarvis serve` 不写 `[server]
+    // ingress` 时走这里）。只在多入口路径起调度器，会让最常见的那种
+    // 部署里「配了 [cron] enabled = true 却什么都不发生」——
+    // 而日志上完全看不到线索。
+    let cron_scheduler = if cfg.cron.enabled {
+        let store = crate::cron::CronStore::new(cfg.cron.store_path(&data_dir));
+        let clock = Arc::new(crate::adapter_registry::SystemClock);
+        let tick = cfg.cron.tick_seconds_or_default();
+        let timeout = cfg.cron.job_timeout_seconds_or_default();
+        let sched = match crate::cron::Scheduler::load(store, clock, tick, timeout) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                tracing::error!(error = %e, "定时任务文件读取失败，本次以空表启动（原文件保持不动）");
+                Arc::new(crate::cron::Scheduler::empty(
+                    crate::cron::CronStore::new(cfg.cron.store_path(&data_dir)),
+                    Arc::new(crate::adapter_registry::SystemClock),
+                    tick,
+                    timeout,
+                ))
+            }
+        };
+        brain.deps().cron_slot.set(sched.clone());
+        Some(sched.spawn(brain.clone()))
+    } else {
+        None
+    };
+
     let ing = HttpIngress::new(cfg, &env);
     let r = ing.serve(brain.clone()).await;
 
     reaper.abort();
+    if let Some(c) = cron_scheduler {
+        c.abort();
+    }
     brain.shutdown().await;
     r
 }

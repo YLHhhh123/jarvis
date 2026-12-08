@@ -181,11 +181,22 @@ impl AgentFactory {
                 );
                 continue;
             }
-            match self.dispatcher.handles(name) {
-                // 名字存在但没 handler：说明这个工具在**主代理那边**也没实现。
-                // 不注册 —— 注册了等于给模型一个必然失败的能力。
-                true => {}
-                false => {}
+            // 名字存在但没 handler：说明这个工具在**主代理那边**也没实现。
+            // 不注册 —— 注册了等于给模型一个必然失败的能力。
+            //
+            // 这一判据只对**可选工具**生效（见 `shared_tool_spec`）：
+            // `run_command` / `fetch_url` 是 Execute 类，本来就没有内部 handler，
+            // 但它们由执行部接单，必须进提示词。
+            let is_builtin = crate::tools::ToolRegistry::with_builtins()
+                .get(name)
+                .is_some();
+            if !is_builtin && !self.dispatcher.handles(name) {
+                warn!(
+                    agent = %spec.id,
+                    tool = %name,
+                    "智能体要的工具在主代理那边没有 handler（能力未装配），已跳过"
+                );
+                continue;
             }
             if let Some(spec_tool) = shared_tool_spec(name) {
                 tools.register(spec_tool);
@@ -385,17 +396,31 @@ impl std::fmt::Debug for AgentFactory {
 /// 「主代理改了工具描述、智能体那边还是旧描述」成为可能。
 ///
 /// 所以这里给一份**权威的、编译期固定的**工具定义表，与
-/// `ToolRegistry::with_builtins()` 里的三条同源。
+/// [`ToolRegistry::with_builtins`] 里的几条同源。
 /// 取舍：多一处定义，但换来「智能体的工具描述不会被运行时改动带偏」。
 ///
-/// 代价是：新增工具要在这里也加一笔。所以文档里明确要求
-/// 「新增内置工具时必须同步 [`shared_tool_spec`]」——
-/// 漏了的表现是 `warn!("工具名不认识")`，一眼能看出来。
+/// # 可选注册的工具也要在这里
+///
+/// `web_search` / `delegate_task` 不在 `with_builtins()` 里（它们的存在取决于
+/// 部署配置），但**智能体白名单完全可能引用它们**。所以这里分两段查：
+/// 先查内置表，再查「可选但定义固定」的那几个。
+///
+/// 漏了的表现是 `warn!("工具名不认识")` —— 一眼能看出来，但那意味着
+/// 「配了却拿不到」，比看不见更糟。所以新增可选工具时**必须**同步这里。
 fn shared_tool_spec(name: &str) -> Option<crate::tools::ToolSpec> {
-    crate::tools::ToolRegistry::with_builtins()
+    if let Some(spec) = crate::tools::ToolRegistry::with_builtins()
         .list()
         .into_iter()
         .find(|t| t.name == name)
+    {
+        return Some(spec);
+    }
+    // 可选工具：定义是编译期固定的，只是默认不注册。
+    match name {
+        crate::tools_web::TOOL_NAME => Some(crate::tools::ToolRegistry::web_search_spec()),
+        DELEGATE_TOOL => Some(crate::tools::ToolRegistry::delegate_task_spec()),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1243,6 +1268,71 @@ mod tests {
             .map(|t| t.name)
             .collect();
         assert_ne!(coder_set, res_set, "两个智能体的工具集必须不同");
+    }
+
+    /// 可选工具（`web_search`）要按「主代理有没有装配」决定是否下发。
+    ///
+    /// # 为什么这条值得单独测
+    ///
+    /// `web_search` 不在 `with_builtins()` 里 —— 它只在配了 key 时才被注册。
+    /// 所以智能体白名单里的这个名字有**两种**合法结果：
+    ///
+    /// * 主代理装了 handler → 智能体拿得到（这是「研究员能搜索」）；
+    /// * 主代理没装 → 智能体拿不到（否则它会反复调一个必然失败的工具，
+    ///   而白名单里明明写着有 —— 那种「配了却没有」最难排查）。
+    ///
+    /// 两个方向都断言，因为漏掉任何一个方向都会静默退化。
+    #[test]
+    fn optional_web_search_follows_main_agent_wiring() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _g = rt.enter();
+
+        let llm = Arc::new(LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let spec = builtin_spec("researcher").unwrap();
+        assert!(
+            spec.tools.iter().any(|t| t == crate::tools_web::TOOL_NAME),
+            "前提：研究员的默认白名单里应含 web_search"
+        );
+
+        // 方向一：主代理没装 handler → 智能体也拿不到。
+        let bare = AgentFactory::new(
+            llm.clone(),
+            MockExecutor::new() as Arc<dyn TaskExecutor>,
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let orch = bare.build(&spec);
+        assert!(
+            orch.tools().get(crate::tools_web::TOOL_NAME).is_none(),
+            "主代理没装配搜索时，智能体不该看见这个工具"
+        );
+
+        // 方向二：主代理装了 handler → 智能体拿得到，且定义与主代理同源。
+        let client = Arc::new(crate::tools_web::WebSearchClient::new(
+            crate::tools_web::WebSearchConfig {
+                providers: vec!["tavily".to_string()],
+                ..Default::default()
+            },
+        ));
+        let dispatcher = ToolDispatcher::new()
+            .with(Arc::new(crate::tools_web::WebSearchToolHandler::new(client)));
+        let wired = AgentFactory::new(
+            llm,
+            MockExecutor::new() as Arc<dyn TaskExecutor>,
+            dispatcher,
+            Stats::new(),
+        );
+        let orch = wired.build(&spec);
+        let got = orch
+            .tools()
+            .get(crate::tools_web::TOOL_NAME)
+            .expect("主代理装配了搜索，研究员就该有 web_search");
+        assert_eq!(
+            got.description,
+            crate::tools::ToolRegistry::web_search_spec().description,
+            "描述必须与主代理同源（否则两边提示词会漂移）"
+        );
+        assert_eq!(got.kind, crate::tools::ToolKind::Internal);
     }
 
     #[test]

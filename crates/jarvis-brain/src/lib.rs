@@ -52,6 +52,10 @@ pub mod audio;
 pub mod builtin;
 pub mod executor_stdio;
 pub mod kernel;
+// 知识库工具直接依赖 `jarvis_core::kb`，所以与其它 core 适配层同一道闸门：
+// 不带 `core` feature 的构建里它不存在（`cargo test -p jarvis-brain` 仍可跑）。
+#[cfg(feature = "core")]
+pub mod kb_tools;
 pub mod llm;
 pub mod memory;
 pub mod persona;
@@ -59,6 +63,7 @@ pub mod plugin;
 pub mod team;
 pub mod tools;
 pub mod tools_exec;
+pub mod tools_web;
 
 // ---------------------------------------------------------------------------
 // 兼容层：把 `kernel/` 下的模块挂回原来的顶层路径
@@ -95,6 +100,11 @@ pub use audio::{
     TtsConfig, MAX_AUDIO_BYTES,
 };
 pub use llm::{LlmClient, LlmSettings, Message};
+#[cfg(feature = "core")]
+pub use kb_tools::{
+    kb_tool_names, list_knowledge_spec, register_kb_tools, search_knowledge_spec, KbToolHandler,
+    LIST_KNOWLEDGE, SEARCH_KNOWLEDGE,
+};
 pub use memory::{
     MemoryItem, NoopRecallBackend, RecallBackend, RecallConfig, Recaller, VectorRecallBackend,
     VectorSearch,
@@ -118,6 +128,11 @@ pub use team::{
 pub use tools::{ParamSpec, ToolCall, ToolKind, ToolRegistry, ToolSpec};
 pub use tools_exec::{
     InternalToolHandler, MemoryAccess, MemoryHit, MemoryToolHandler, ToolDispatcher, ToolOutcome,
+};
+pub use tools_web::{
+    render_result, KeyLease, KeyRotator, ProviderConfig, RotatorError, SearchFailure, SearchHit,
+    SearchProvider, SearchResult, WebSearchClient, WebSearchConfig, WebSearchToolHandler,
+    DEFAULT_COUNT, MAX_COUNT,
 };
 pub use persona::{
     AppliedTrait, DialogTurn, EvolveConfig, EvolveState, Guard, GuardConfig, Persona,

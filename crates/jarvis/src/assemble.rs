@@ -91,6 +91,18 @@ pub struct Assembled {
     pub team: Option<Arc<jarvis_brain::team::Supervisor>>,
     /// 团队装配摘要（给 `doctor` / 启动日志用）。`None` = 未装配团队。
     pub team_summary: Option<String>,
+    /// 定时任务调度器的插座。
+    ///
+    /// 装配期只建一个空的（见 `crate::cron::CronSlot` 的文档）：调度器
+    /// 要等 `data_dir` 与 `BrainHandle` 就位才能建，而工具必须在这里就
+    /// 挂进提示词与分发器。插座就是这两者的解耦点。
+    pub cron_slot: crate::cron::CronSlot,
+    /// 知识库状态。
+    ///
+    /// 装配期建好、随 `Deps` 走 —— 必须全进程只有一份：
+    /// `SqliteKbBackend` 内部是 `Mutex<Connection>`，开两份指向同一个
+    /// `.db` 会让上传偶发 `database is locked`（SQLite 的写锁跨连接）。
+    pub kb: crate::kb_state::KbState,
 }
 
 /// 执行部的启动计划：**参数生成与复核共用这一份**。
@@ -267,6 +279,41 @@ pub async fn assemble_with_config(
     tag: &str,
     exec_source: ExecSource<'_>,
     config_path: Option<&Path>,
+) -> Result<Assembled> {
+    // 不变路径：不启用知识库。`None` 让工具不注册、库不建 ——
+    // 与改造前逐字相同，现有 1388 个测试全靠这条保持绿。
+    assemble_inner(cfg, cwd, tag, exec_source, config_path, None).await
+}
+
+/// 同 [`assemble_with_config`]，额外启用知识库（需要 `data_dir` 定位库文件）。
+///
+/// # 为什么单独开一个函数而不是给原函数加参数
+///
+/// `assemble_with_config` 有四个调用点（`serve`、`brain`、`chat`、`http`），
+/// 其中 `chat` 那一路不需要知识库工具（它是单轮 REPL）。加一个必填参数
+/// 会逼四处都改，而其中三处只能传 `None` —— 那是在制造噪音。
+///
+/// 新函数把「要不要知识库」变成一个**显式选择**：调用点一看就知道
+/// 这条路径有没有挂 KB。
+pub async fn assemble_with_kb(
+    cfg: &AppConfig,
+    cwd: &Path,
+    tag: &str,
+    exec_source: ExecSource<'_>,
+    config_path: Option<&Path>,
+    data_dir: &Path,
+) -> Result<Assembled> {
+    assemble_inner(cfg, cwd, tag, exec_source, config_path, Some(data_dir)).await
+}
+
+/// 真正的装配实现。`kb_data_dir = Some(..)` 时才挂知识库工具。
+async fn assemble_inner(
+    cfg: &AppConfig,
+    cwd: &Path,
+    tag: &str,
+    exec_source: ExecSource<'_>,
+    config_path: Option<&Path>,
+    kb_data_dir: Option<&Path>,
 ) -> Result<Assembled> {
     use jarvis_brain::orchestrator::{Orchestrator, OrchestratorConfig};
     use jarvis_brain::persona::Persona;
@@ -478,14 +525,130 @@ pub async fn assemble_with_config(
     //
     // 召回路径与工具路径必须看同一份数据，否则「自动召回说没有、手动查却有」
     // 这种分歧无从解释。上面已按后端类型选好 `memory_access`。
-    let dispatcher =
+    let mut dispatcher =
         jarvis_brain::ToolDispatcher::new().with(Arc::new(jarvis_brain::MemoryToolHandler::new(
             memory_access,
             tag.to_string(),
         )));
+
+    // 6.1) 定时任务：插座 + 工具。
+    //
+    // # 为什么 [cron] 关闭时就完全不留痕迹
+    //
+    // 工具名一旦出现在提示词里，模型就会去调它。一个「配了关、但提示词里
+    // 有工具」的部署，表现是模型反复尝试创建任务却每次拿到「未启用」——
+    // 用户看到的是「它好像明白了但不肯做」。所以关闭时既不加工具，
+    // 也不加 handler。
+    //
+    // # 为什么插座要在这里建、而不是等入口建调度器时
+    //
+    // `ToolDispatcher` 构造后不能再挂 handler（`with` 消费 self），而
+    // `ToolRegistry` 虽然能后加，但提示词渲染发生在每一轮请求里 ——
+    // 与其让运行时去改共享表，不如装配期一次定好。
+    let cron_slot = crate::cron::CronSlot::new();
+    let mut tool_registry = jarvis_brain::ToolRegistry::with_builtins();
+    if cfg.cron.enabled {
+        crate::cron::register_tools(&tool_registry);
+        dispatcher = dispatcher.with(Arc::new(crate::cron::CronToolHandler::new(
+            cron_slot.clone(),
+        )));
+        // 这里**不能**打印任务文件路径：`store_path` 要 `data_dir`，而装配
+        // 拿不到它（`--data-dir` 只有入口层知道）。早先这里传了 `cwd`，
+        // 日志于是显示 `<cwd>/cron.json`，而调度器真正写的是
+        // `<data_dir>/cron.json` —— 一条会把人带去错目录的日志。
+        // 真实路径由 `Scheduler::spawn_loop` 在启动时打印。
+        tracing::info!(
+            tick_seconds = cfg.cron.tick_seconds_or_default(),
+            "[cron] 定时任务已启用（任务文件路径见「调度器已启动」那一行）"
+        );
+    } else {
+        tracing::debug!("[cron] 未启用，提示词里不会出现定时任务工具");
+    }
+
+    // 6.2) Web 搜索：`web_search` 工具 + 它的执行器。
+    //
+    // # 为什么「没配 key」时连工具都不注册
+    //
+    // 与 `[cron]` 同一条道理，但后果更严重：一个必然失败的搜索工具会让
+    // 模型学到「调这个没用」，之后即使 key 补上了它也不愿再试。
+    // 所以判据是 `build_client() -> Option<..>`：`None` = 这个部署没有搜索能力，
+    // 提示词里就不该出现这个工具名。
+    //
+    // # 团队路径为什么自动共享
+    //
+    // `dispatcher_for_team` 是下面这份 dispatcher 的克隆，而 handler 装在
+    // `Arc<WebSearchClient>` 上 —— 所以两路用的是**同一个**客户端：
+    // 共享 reqwest 连接池，更重要的是共享每个后端的 key 轮换器状态
+    // （撞墙冷却的粘性）。各造一份等于把 N 个 key 的额度管理拆成两套
+    // 互相不知情的账本。
+    if let Some(client) = cfg.websearch.build_client() {
+        let client = Arc::new(client);
+        tracing::info!(
+            backends = ?client.backend_names(),
+            timeout_seconds = client.timeout().as_secs(),
+            "Web 搜索已接入大脑（web_search 工具可用）"
+        );
+        // 声明了但没 key 的后端要如实说出来：用户以为配了、实际被跳过，
+        // 是「为什么搜索慢/差」的常见原因。
+        let missing = cfg.websearch.declared_but_unconfigured();
+        if !missing.is_empty() {
+            tracing::warn!(
+                providers = ?missing,
+                "这些搜索后端没有 key，已从降级链里跳过"
+            );
+        }
+        tool_registry.register(jarvis_brain::ToolRegistry::web_search_spec());
+        dispatcher = dispatcher.with(Arc::new(jarvis_brain::WebSearchToolHandler::new(client)));
+    } else if cfg.websearch.providers.is_empty() {
+        tracing::debug!("[websearch] 未配置，提示词里不会出现 web_search 工具");
+    } else {
+        tracing::warn!(
+            providers = ?cfg.websearch.providers,
+            "[websearch] 声明了后端但没有任何 key，搜索不会启用"
+        );
+    }
+
+    // 6.3) 知识库：`search_knowledge` / `list_knowledge` 两个工具。
+    //
+    // # 为什么必须在装配期建库
+    //
+    // 三件事都发生在这里：打开 SQLite、构造嵌入客户端、把 handler 挂进
+    // dispatcher。而 `ToolDispatcher` 构造后不能再挂 handler（`with` 消费
+    // self），所以「运行时按需打开」这条路走不通。
+    //
+    // # 为什么关闭时一行痕迹都不留
+    //
+    // 与 `[cron]` / `[websearch]` 同一条道理：一个必然失败的工具会把模型
+    // 训练成「调了也没用」。关闭 = 名字不出现在提示词里。
+    let kb = match kb_data_dir {
+        Some(dir) => crate::kb_state::build(cfg, dir),
+        // 没传 data_dir 的装配路径（`assemble` / `assemble_with_config`）
+        // 一律不启用 —— 库文件位置未知时建库会把文件落到工作目录里。
+        None => {
+            if cfg.knowledge.enabled {
+                tracing::warn!(
+                    "[knowledge] 已启用，但这条装配路径没有数据目录信息，\
+                     本次不会挂载知识库工具（请走 assemble_with_kb）"
+                );
+            }
+            crate::kb_state::KbState::Disabled
+        }
+    };
+    if let Some(svc) = kb.service() {
+        jarvis_brain::register_kb_tools(&tool_registry);
+        dispatcher = dispatcher.with(Arc::new(jarvis_brain::KbToolHandler::new(svc.clone())));
+        tracing::info!(
+            "知识库工具已挂载（search_knowledge / list_knowledge）"
+        );
+    }
+
     // 团队路径要用同一份零件另造一个主代理（见 5.5 节）。
     // `ToolDispatcher` 是 `Clone` 的（内部全是 `Arc`），克隆只是加引用计数。
     let dispatcher_for_team = dispatcher.clone();
+    // 团队路径的主代理是**另一个** Orchestrator 实例，它也要看到同一批工具
+    // （含定时任务那三个）—— 否则「开了团队，模型就建不了定时任务」。
+    // `ToolRegistry` 内部是 `Arc<RwLock<Vec<_>>>`，克隆共享同一份表。
+    let tool_registry_for_team = tool_registry.clone();
 
     let mut orch_cfg = OrchestratorConfig::default();
     // 两个 LLM 调用点失败时的行为，**值来自配置** `[brain.fallback]`。
@@ -499,7 +662,7 @@ pub async fn assemble_with_config(
         .with_recall_backend(recall.clone())
         // ↓ 这一行以前不存在，`[memory] top_k` / `half_life_hours` 因此全程无效。
         .with_recall_config(recall_cfg.clone())
-        .with_tools(jarvis_brain::ToolRegistry::with_builtins())
+        .with_tools(tool_registry)
         .with_tool_dispatcher(dispatcher);
 
     // 6.5) 语音转文字：挂给大脑，让它自己把音频转成文本。
@@ -555,7 +718,7 @@ pub async fn assemble_with_config(
             exec.clone(),
             orch_cfg.clone(),
             registry.clone(),
-            jarvis_brain::ToolRegistry::with_builtins(),
+            tool_registry_for_team,
             dispatcher_for_team,
             jarvis_brain::Stats::new(),
         );
@@ -646,6 +809,8 @@ pub async fn assemble_with_config(
         },
         team,
         team_summary,
+        cron_slot,
+        kb,
     })
 }
 

@@ -84,6 +84,11 @@ pub struct AppConfig {
     pub logging: LoggingSection,
     /// 语音能力（STT / TTS）。
     pub audio: AudioSection,
+    /// Web 搜索（`[websearch]`）。
+    ///
+    /// **缺省关闭**：没有 `[websearch]` 节时 `providers` 为空，
+    /// 装配方不注册 `web_search` 工具 —— 模型看不见它，行为与改造前逐字相同。
+    pub websearch: WebSearchSection,
     /// HTTP 服务与 OpenAI 兼容层。
     pub server: ServerSection,
     /// 多智能体团队。
@@ -101,6 +106,18 @@ pub struct AppConfig {
     /// 合并逻辑与理由见 [`crate::brain_plugins::merge_configs`]。
     /// 空节 = 完全走老配置节转换，现有部署行为零变化。
     pub brain: crate::brain_plugins::BrainSection,
+    /// 定时任务（`[cron]`）。
+    ///
+    /// **缺省关闭**：没有 `[cron]` 节时 `enabled = false`，进程不起调度器，
+    /// 提示词里也不会出现那三个工具。理由与 `[team]` 相同 —— 新增的后台
+    /// 行为必须显式开关，否则「升级之后它自己开始动」是没人想要的结果。
+    pub cron: CronSection,
+    /// 知识库（`[knowledge]`）。
+    ///
+    /// **缺省关闭**：没有 `[knowledge]` 节时 `enabled = false`，不建库文件、
+    /// 不注册 `search_knowledge` / `list_knowledge` 两个工具。理由与 `[team]` /
+    /// `[cron]` 相同 —— 注册一个永远失败的工具会让模型学会「调了也没用」。
+    pub knowledge: KnowledgeSection,
 }
 
 /// 主对话模型配置。
@@ -557,6 +574,189 @@ impl ApiKeysSection {
 }
 
 // ---------------------------------------------------------------------------
+// 知识库（`[knowledge]`）
+// ---------------------------------------------------------------------------
+
+/// 知识库配置（`[knowledge]`）。
+///
+/// ```toml
+/// [knowledge]
+/// enabled = true
+/// db_path = ""            # 空 = <data_dir>/knowledge.db
+/// chunk_target = 600
+/// chunk_overlap = 80
+/// top_k = 5
+/// ```
+///
+/// # 整节缺省 = 关闭
+///
+/// 与 `[team]` / `[cron]` 同一条约定：新增能力必须显式开关。
+/// 关闭时**不建库、不注册工具** —— 模型连 `search_knowledge` 这个名字
+/// 都看不见。注册一个永远失败的工具比不注册更糟：它会把模型训练成
+/// 「这个工具调了也没用」，然后在某天真的配了知识库之后仍然不去调它。
+///
+/// # 为什么 `db_path` 是字符串而不是 `PathBuf`
+///
+/// 同 `[cron] path`：空串有明确语义（「用 data_dir 下的默认位置」）。
+/// `PathBuf` 的空值与「没填」无法区分，语义会含糊。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct KnowledgeSection {
+    /// 总开关。`false` = 知识库完全不存在。
+    pub enabled: bool,
+    /// 数据库路径。空 = `<data_dir>/knowledge.db`。
+    ///
+    /// 相对路径按配置文件所在目录解析（与 `[memory] db_path` 同一口径）。
+    pub db_path: String,
+    /// 分块目标长度（字符数）。
+    ///
+    /// 0 会被抬到默认值 600 —— 见 [`jarvis_core::kb::chunk`] 的模块文档。
+    pub chunk_target: usize,
+    /// 相邻块的重叠长度（字符数）。0 会被抬到默认值 80。
+    ///
+    /// 重叠挡住「答案正好跨在块边界」这一类切分损失。
+    /// 太大（> 200）会让相邻块高度重复，检索时同一段内容挤占 top_k。
+    pub chunk_overlap: usize,
+    /// 检索默认返回条数。0 会被抬到 1。
+    pub top_k: usize,
+}
+
+impl Default for KnowledgeSection {
+    fn default() -> Self {
+        Self {
+            // 缺省关闭 —— 见类型文档
+            enabled: false,
+            // 空 = data_dir/knowledge.db
+            db_path: String::new(),
+            chunk_target: jarvis_core::kb::DEFAULT_CHUNK_TARGET,
+            chunk_overlap: jarvis_core::kb::DEFAULT_CHUNK_OVERLAP,
+            top_k: 5,
+        }
+    }
+}
+
+impl KnowledgeSection {
+    /// 解析出实际要用的库文件路径。
+    ///
+    /// `data_dir` 由调用方给（CLI 的 `--data-dir` 或平台默认目录）——
+    /// 这一层不知道它是怎么算出来的，也不该知道。
+    pub fn resolved_db_path(&self, data_dir: &Path) -> PathBuf {
+        let raw = self.db_path.trim();
+        if raw.is_empty() {
+            return data_dir.join("knowledge.db");
+        }
+        absolutize(data_dir, Path::new(raw))
+    }
+
+    /// 归一化后的分块参数（0 值已替换成默认）。
+    pub fn chunking(&self) -> (usize, usize) {
+        let t = if self.chunk_target == 0 {
+            jarvis_core::kb::DEFAULT_CHUNK_TARGET
+        } else {
+            self.chunk_target
+        };
+        let o = if self.chunk_overlap == 0 {
+            jarvis_core::kb::DEFAULT_CHUNK_OVERLAP
+        } else {
+            self.chunk_overlap
+        };
+        (t, o)
+    }
+
+    /// 归一化后的 top_k（至少 1）。
+    pub fn top_k_or_default(&self) -> usize {
+        self.top_k.max(1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 定时任务（`[cron]`）
+// ---------------------------------------------------------------------------
+
+/// 定时任务配置（`[cron]`）。
+///
+/// # 整节缺省 = 关闭
+///
+/// 与 `[team]` 同一条约定：新增的**后台行为**必须显式开关。一个升级后
+/// 自己开始按日历动东西的进程，比一个什么都不做的进程危险得多 ——
+/// 而用户在那之前根本不知道有这回事。
+///
+/// # 为什么 `path` 是字符串而不是 `PathBuf`
+///
+/// 空串有明确语义（「用 `data_dir/cron.json`」）。`PathBuf` 的空值是
+/// `""`，判断起来与「没填」没有区别 —— 语义会变得含糊。字符串配一个
+/// 显式的「空 = 默认位置」规则，读代码的人不必猜。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CronSection {
+    /// 总开关。
+    pub enabled: bool,
+    /// 任务文件路径。空 = `<data_dir>/cron.json`。
+    ///
+    /// # 为什么要允许改
+    ///
+    /// 有人会把 `data_dir` 放在容器临时层（重启即丢），而任务定义是
+    /// **配置**而不是缓存，该放在持久卷上。
+    pub path: String,
+    /// tick 间隔（秒）。一般不用改。
+    ///
+    /// 最小粒度是分钟级，1 秒足够准。改成 10 秒只是少几次唤醒，
+    /// 不会让「9:00 的任务」变成「9:00:10 才跑」—— 到期判定比的是
+    /// 绝对时刻，不是 tick 计数。
+    pub tick_seconds: u64,
+    /// 单次执行超时（秒）。
+    ///
+    /// 超时后按失败计（计入连续失败次数）。180 秒 = LLM 超时 120 秒
+    /// 加一次执行部调用的余量。
+    pub job_timeout_seconds: u64,
+}
+
+impl Default for CronSection {
+    fn default() -> Self {
+        Self {
+            // 缺省关闭 —— 见类型文档
+            enabled: false,
+            path: String::new(),
+            tick_seconds: crate::cron::DEFAULT_TICK_SECONDS,
+            job_timeout_seconds: crate::cron::DEFAULT_JOB_TIMEOUT_SECONDS,
+        }
+    }
+}
+
+impl CronSection {
+    /// 实际使用的任务文件路径。
+    ///
+    /// `data_dir` 由调用方给（它来自 `--data-dir` 或平台默认位置，
+    /// 配置层不知道那是哪儿）。
+    pub fn store_path(&self, data_dir: &std::path::Path) -> std::path::PathBuf {
+        let configured = self.path.trim();
+        if configured.is_empty() {
+            data_dir.join("cron.json")
+        } else {
+            std::path::PathBuf::from(configured)
+        }
+    }
+
+    /// 生效的 tick 间隔（0 收敛成 1：`interval(0)` 会 panic）。
+    pub fn tick_seconds_or_default(&self) -> u64 {
+        if self.tick_seconds == 0 {
+            crate::cron::DEFAULT_TICK_SECONDS
+        } else {
+            self.tick_seconds
+        }
+    }
+
+    /// 生效的单次执行超时。
+    pub fn job_timeout_seconds_or_default(&self) -> u64 {
+        if self.job_timeout_seconds == 0 {
+            crate::cron::DEFAULT_JOB_TIMEOUT_SECONDS
+        } else {
+            self.job_timeout_seconds
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 多智能体团队（`[team]`）
 // ---------------------------------------------------------------------------
 
@@ -921,6 +1121,191 @@ impl Default for TtsSection {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Web 搜索（`[websearch]`）
+// ---------------------------------------------------------------------------
+
+/// 单个搜索后端的配置（`[websearch.tavily]` / `[websearch.bocha]` …）。
+///
+/// # 为什么每个后端是一整节而不是 `providers = [{name, keys}]`
+///
+/// TOML 的数组表（`[[websearch.providers]]`）写起来更"正确"，但它有一个
+/// 致命的可读性问题：用户在文件里**看不到**「Tavily 需要什么字段」。
+/// 而 `[websearch.tavily]` 这种形状自带文档性 —— 缺什么都一目了然，
+/// 也允许把 `base_url` 这种可选覆盖项直接写在对应后端下面。
+///
+/// 代价是新增后端要改结构体。这个代价可以接受：后端是**少量且稳定**的
+/// 四家，而每家的 key 头、请求形状都不同，本来就得写代码。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WebSearchProviderSection {
+    /// 该后端的 key 列表。
+    ///
+    /// # 为什么是数组
+    ///
+    /// 单个 key 有配额（免费档通常每分钟几十次）。轮换让 N 个 key
+    /// 变成 N 倍额度 —— 这是「AI 随时能搜」的实际前提，不是可选项。
+    ///
+    /// **空数组 = 这个后端没启用**：它不会出现在降级链里，
+    /// 也不会因为「配了个空 key」而在运行时撞一次 401。
+    pub keys: Vec<String>,
+    /// 该后端单次最多要几条。0 = 用默认（5）。
+    ///
+    /// 与工具参数 `count` 的关系是「取小」：模型要 10 条、
+    /// 这里写 3 条 → 只要 3 条。这是运维侧的额度约束
+    /// （Tavily 按结果计费），不该由模型决定。
+    pub max_results: usize,
+    /// 覆盖接口根地址。空 = 用内置默认。
+    ///
+    /// 用途有两个：自建代理（统一出口、审计），以及测试桩。
+    /// 不提供它的话，「想让搜索走内网代理」就得改代码。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+impl WebSearchProviderSection {
+    /// 有没有配**非空**的 key。空白串算没配。
+    pub fn is_ready(&self) -> bool {
+        self.keys.iter().any(|k| !k.trim().is_empty())
+    }
+
+    fn to_runtime(&self) -> jarvis_brain::ProviderConfig {
+        jarvis_brain::ProviderConfig {
+            keys: self
+                .keys
+                .iter()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .collect(),
+            max_results: self.max_results,
+            base_url: self
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// Web 搜索配置节（`[websearch]`）。
+///
+/// ```toml
+/// [websearch]
+/// # 降级顺序：前面的失败自动试后面的
+/// providers = ["tavily", "bocha"]
+/// timeout_seconds = 15
+///
+/// [websearch.tavily]
+/// keys = ["tvly-xxx", "tvly-yyy"]
+/// max_results = 5
+///
+/// [websearch.bocha]
+/// keys = ["sk-xxx"]
+/// ```
+///
+/// # 为什么 `providers` 为空时整个能力关闭
+///
+/// 与 `[audio.stt]` 不同：语音缺配置时「收到音频会报一条明确错误」是合理行为
+/// （用户确实传了音频，得告诉他在哪配）。而搜索缺配置时**模型根本不该看见
+/// 这个工具** —— 一个必然失败的工具会把模型训练成「调了也没用」。
+/// 所以装配方按 [`Self::build_client`] 返回的 `None` 决定要不要注册工具。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WebSearchSection {
+    /// 降级顺序。空 = 不启用搜索。
+    ///
+    /// 可选值：`tavily` / `bocha` / `brave` / `exa`。
+    /// 顺序有意义：排在前面的先试，失败才试后面的。
+    pub providers: Vec<String>,
+    /// 单次请求超时（秒）。0 会被抬到 1。
+    ///
+    /// 15 秒的依据：搜索 API 的 p99 通常在 3~5 秒，15 秒是「上游确实卡住了」
+    /// 与「只是慢一点」的分界。再长会让用户等得更久、且模型可能已经在编答案。
+    pub timeout_seconds: u64,
+    pub tavily: WebSearchProviderSection,
+    pub bocha: WebSearchProviderSection,
+    pub brave: WebSearchProviderSection,
+    pub exa: WebSearchProviderSection,
+}
+
+impl Default for WebSearchSection {
+    fn default() -> Self {
+        Self {
+            // 默认关闭：没有 `[websearch]` 节 = 搜索能力不存在，
+            // 与改造前的行为逐字相同（这一点是整次改造的向后兼容基石）。
+            providers: Vec::new(),
+            timeout_seconds: jarvis_brain::tools_web::DEFAULT_TIMEOUT_SECONDS,
+            tavily: WebSearchProviderSection::default(),
+            bocha: WebSearchProviderSection::default(),
+            brave: WebSearchProviderSection::default(),
+            exa: WebSearchProviderSection::default(),
+        }
+    }
+}
+
+impl WebSearchSection {
+    /// 转成运行期配置。
+    pub fn to_runtime(&self) -> jarvis_brain::WebSearchConfig {
+        jarvis_brain::WebSearchConfig {
+            providers: self.providers.clone(),
+            // 0 秒在运行期意味着「立刻超时」—— 一个能编译、能启动、
+            // 但必然失败的默认值。抬到 1 秒至少语义自洽。
+            timeout_seconds: self.timeout_seconds.max(1),
+            tavily: self.tavily.to_runtime(),
+            bocha: self.bocha.to_runtime(),
+            brave: self.brave.to_runtime(),
+            exa: self.exa.to_runtime(),
+        }
+    }
+
+    /// 至少一个声明过的后端配了 key。
+    ///
+    /// 注意判据是「**声明过**且配了 key」：只在 `[websearch.exa]` 填了 key
+    /// 却没写进 `providers`，等于没启用 —— 静默把它加进去会让
+    /// 「降级顺序」这个显式约定失效。
+    pub fn is_usable(&self) -> bool {
+        self.providers.iter().any(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "tavily" => self.tavily.is_ready(),
+            "bocha" | "bochaai" => self.bocha.is_ready(),
+            "brave" => self.brave.is_ready(),
+            "exa" => self.exa.is_ready(),
+            _ => false,
+        })
+    }
+
+    /// 造客户端。返回 `None` = 搜索能力未启用（调用方**不该**注册工具）。
+    ///
+    /// # 为什么要在这里判一次
+    ///
+    /// 「未启用」与「配了但全挂」必须分开处理：
+    /// - 未启用 → 工具不出现在提示词里（模型不该知道有这东西）；
+    /// - 配了但全挂 → 工具存在，调用时返回可诊断的失败（模型如实转述）。
+    ///
+    /// 混成一种会让「忘了填 key」变成「AI 说网上查不到」。
+    pub fn build_client(&self) -> Option<jarvis_brain::WebSearchClient> {
+        if !self.is_usable() {
+            return None;
+        }
+        Some(jarvis_brain::WebSearchClient::new(self.to_runtime()))
+    }
+
+    /// 声明了但配不全的后端名（启动日志要如实列出来）。
+    pub fn declared_but_unconfigured(&self) -> Vec<String> {
+        self.providers
+            .iter()
+            .filter(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                "tavily" => !self.tavily.is_ready(),
+                "bocha" | "bochaai" => !self.bocha.is_ready(),
+                "brave" => !self.brave.is_ready(),
+                "exa" => !self.exa.is_ready(),
+                _ => false,
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 impl SttSection {
     /// 是否配了**至少一个**能用的后端。
     ///
@@ -1181,12 +1566,18 @@ impl Default for AppConfig {
             logging: LoggingSection::default(),
             // 语音默认整体关闭：`[audio]` 不存在就什么都不配
             audio: AudioSection::default(),
+            // 搜索默认整体关闭：`[websearch]` 不存在就不注册 web_search 工具
+            websearch: WebSearchSection::default(),
             // 服务层默认不鉴权（内网形态），启动时会打 WARNING
             server: ServerSection::default(),
             // 团队默认整体关闭：没有 `[team]` 节就什么都不配（向后兼容基石）
             team: TeamSection::default(),
             // 插件覆盖层默认空：空 = 完全走老配置节转换，现有部署行为零变化
             brain: crate::brain_plugins::BrainSection::default(),
+            // 定时任务默认关闭：没有 `[cron]` 节就不起调度器（向后兼容）
+            cron: CronSection::default(),
+            // 知识库默认关闭：没有 `[knowledge]` 节就不建库、不注册工具
+            knowledge: KnowledgeSection::default(),
         }
     }
 }
@@ -2375,6 +2766,14 @@ impl AppConfig {
         self.memory.db_path = absolutize(base, &self.memory.db_path);
         self.memory.index_path = absolutize(base, &self.memory.index_path);
         self.persona.db_path = absolutize(base, &self.persona.db_path);
+        // 知识库的 `db_path` 是字符串，空串有「用 data_dir 默认位置」的语义 ——
+        // 这里**不能**把它展开成 base 目录（那会让「空 = 默认」失效）。
+        // 只有非空时才按配置目录展开。
+        let kb = self.knowledge.db_path.trim();
+        if !kb.is_empty() {
+            self.knowledge.db_path =
+                absolutize(base, Path::new(kb)).to_string_lossy().into_owned();
+        }
     }
 
     /// LLM 凭据是否就位。
@@ -2447,6 +2846,25 @@ impl AppConfig {
             bail!("exec.max_concurrent 必须 > 0");
         }
 
+        // 知识库：只有启用时才校验数值。关闭时留一排 0 是合法的
+        // （用户从 example 里删掉几行不该让进程起不来）。
+        if self.knowledge.enabled {
+            if self.knowledge.top_k == 0 {
+                bail!("knowledge.top_k 必须 > 0");
+            }
+            // 分块参数的关系必须是「重叠 < 目标」，否则切分会原地打转
+            // （每次前进 0 个字符）。这里用归一化后的值判断 ——
+            // 0 会被抬成默认值，所以 `chunk_target = 0, chunk_overlap = 900`
+            // 这种写法（600 与 900）必须被拦下。
+            let (t, o) = self.knowledge.chunking();
+            if o >= t {
+                bail!(
+                    "knowledge.chunk_overlap（{o}）必须小于 chunk_target（{t}）：\
+                     否则相邻块会互相包含，检索结果全是重复"
+                );
+            }
+        }
+
         // 语音：两节都可选，但「写了就必须写对」。
         // 只校验出现的方向，缺省方向不算错误 —— 语音整体关闭是合法部署形态。
         //
@@ -2493,6 +2911,30 @@ impl AppConfig {
             if t.model.trim().is_empty() {
                 bail!("audio.tts.model 为空：需要给出合成模型名，例如 sambert-zhide-v1");
             }
+        }
+
+        // 搜索：`[websearch]` 整个是可选的，但「写了就必须写对」。
+        //
+        // 这里**不**因为「providers 里有后端但没填 key」报错：那种配置是合法的
+        // —— 用户可能先写好降级顺序，key 之后由环境变量/运维填。
+        // 但**拼错的后端名**必须拦下：`providers = ["tavly"]` 会让降级链
+        // 悄悄少一家，而用户以为配好了。
+        for raw in &self.websearch.providers {
+            if jarvis_brain::SearchProvider::parse(raw).is_none() {
+                bail!(
+                    "websearch.providers 里有认不出的后端名 {:?}：\
+                     可选 tavily / bocha / brave / exa",
+                    raw
+                );
+            }
+        }
+        if !self.websearch.providers.is_empty() && !self.websearch.is_usable() {
+            // 声明了降级链却一个 key 都没有：这不是错误（环境变量可能后补），
+            // 但必须让启动日志说出来 —— 由 `checks()` 报 WARN，见下。
+            tracing::warn!(
+                providers = ?self.websearch.providers,
+                "websearch 声明了后端但没有任何 key，搜索能力不会启用"
+            );
         }
 
         let lv = self.logging.level.trim().to_ascii_lowercase();
@@ -2690,6 +3132,77 @@ impl AppConfig {
                 if t.api_key.trim().is_empty() {
                     out.push(ConfigCheck::warn(format!(
                         "TTS api_key 未配置（{ENV_AUDIO_TTS_KEY} 也未设置）"
+                    )));
+                }
+            }
+        }
+
+        // 搜索：三态与语音同构（关闭 / 声明但不完整 / 就绪）。
+        // 「声明了后端但没 key」是最常见的现场（先抄了配置模板没填 key）。
+        if self.websearch.providers.is_empty() {
+            out.push(ConfigCheck::ok("Web 搜索: 未配置（关闭，web_search 工具不注册）"));
+        } else if !self.websearch.is_usable() {
+            out.push(ConfigCheck::warn(format!(
+                "Web 搜索: 声明了 {:?} 但没有任何 key，搜索不会启用",
+                self.websearch.providers
+            )));
+        } else {
+            out.push(ConfigCheck::ok(format!(
+                "Web 搜索: 降级链 {}（超时 {}s）",
+                self.websearch.providers.join(" → "),
+                self.websearch.timeout_seconds
+            )));
+            // 逐后端报可用性：用户需要知道「排第二的那家其实没配」
+            for raw in &self.websearch.providers {
+                let (n_keys, ready) = match raw.trim().to_ascii_lowercase().as_str() {
+                    "tavily" => (
+                        self.websearch
+                            .tavily
+                            .keys
+                            .iter()
+                            .filter(|k| !k.trim().is_empty())
+                            .count(),
+                        self.websearch.tavily.is_ready(),
+                    ),
+                    "bocha" | "bochaai" => (
+                        self.websearch
+                            .bocha
+                            .keys
+                            .iter()
+                            .filter(|k| !k.trim().is_empty())
+                            .count(),
+                        self.websearch.bocha.is_ready(),
+                    ),
+                    "brave" => (
+                        self.websearch
+                            .brave
+                            .keys
+                            .iter()
+                            .filter(|k| !k.trim().is_empty())
+                            .count(),
+                        self.websearch.brave.is_ready(),
+                    ),
+                    "exa" => (
+                        self.websearch
+                            .exa
+                            .keys
+                            .iter()
+                            .filter(|k| !k.trim().is_empty())
+                            .count(),
+                        self.websearch.exa.is_ready(),
+                    ),
+                    other => {
+                        out.push(ConfigCheck::warn(format!(
+                            "Web 搜索: 后端名 {other:?} 认不出来（会被跳过）"
+                        )));
+                        continue;
+                    }
+                };
+                if ready {
+                    out.push(ConfigCheck::ok(format!("  {raw}: {n_keys} 个 key（轮换）")));
+                } else {
+                    out.push(ConfigCheck::warn(format!(
+                        "  {raw}: 未配置 key（该后端会被跳过，降级到下一家）"
                     )));
                 }
             }
@@ -3037,9 +3550,108 @@ db_path = "data/persona.db"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // -----------------------------------------------------------------
+    // 知识库配置节（`[knowledge]`）
+    // -----------------------------------------------------------------
+
     #[test]
-    fn explicit_missing_file_is_an_error() {
-        let _lock = lock_env();
+    fn knowledge_is_disabled_by_default() {
+        // 向后兼容基石：没有 `[knowledge]` 节时什么都不开。
+        let c = AppConfig::default();
+        assert!(!c.knowledge.enabled, "缺省必须关闭");
+        assert_eq!(c.knowledge.chunk_target, 600);
+        assert_eq!(c.knowledge.chunk_overlap, 80);
+        assert_eq!(c.knowledge.top_k, 5);
+        assert!(c.knowledge.db_path.is_empty(), "空串 = data_dir 下的默认位置");
+    }
+
+    #[test]
+    fn knowledge_section_parses_from_toml() {
+        let c = from_toml_str(
+            "[knowledge]\nenabled = true\nchunk_target = 400\nchunk_overlap = 50\ntop_k = 8\n",
+        )
+        .expect("应可解析");
+        assert!(c.knowledge.enabled);
+        assert_eq!(c.knowledge.chunk_target, 400);
+        assert_eq!(c.knowledge.chunk_overlap, 50);
+        assert_eq!(c.knowledge.top_k, 8);
+    }
+
+    #[test]
+    fn knowledge_zero_values_fall_back_to_defaults() {
+        // 用户删掉几行或写 0 —— `chunking()` 会归一化，不该切出零长块。
+        //
+        // 注意 `top_k = 0` 是**校验拦截**的（见下一条测试），
+        // 这里只验分块参数：它们是「0 = 用默认」的口径。
+        let mut c = AppConfig::default();
+        c.knowledge.enabled = true;
+        c.knowledge.chunk_target = 0;
+        c.knowledge.chunk_overlap = 0;
+        assert_eq!(c.knowledge.chunking(), (600, 80));
+        assert_eq!(c.knowledge.top_k_or_default(), 5, "默认 top_k 是 5");
+        c.validate().expect("归一化后应通过校验");
+    }
+
+    #[test]
+    fn knowledge_top_k_zero_is_rejected_when_enabled() {
+        // top_k 与分块参数不同：0 条检索没有合理语义，
+        // 沉默地变成 1 会让用户以为「配错了也没关系」。
+        let e = from_toml_str("[knowledge]\nenabled = true\ntop_k = 0\n")
+            .expect_err("启用时 top_k = 0 必须被拒");
+        assert!(e.to_string().contains("top_k"), "{e}");
+    }
+
+    #[test]
+    fn knowledge_overlap_must_be_less_than_target() {
+        // 重叠 >= 目标会让切分原地打转（每次前进 0 个字符）。
+        // `from_toml_str` 内部走 `validate()`，所以这里应当解析失败。
+        let e = from_toml_str("[knowledge]\nenabled = true\nchunk_target = 100\nchunk_overlap = 100\n")
+            .expect_err("重叠必须小于目标");
+        let msg = e.to_string();
+        assert!(msg.contains("chunk_overlap"), "{msg}");
+        assert!(msg.contains("chunk_target"), "{msg}");
+    }
+
+    #[test]
+    fn knowledge_disabled_skips_validation() {
+        // 关闭时留一排 0 / 越界值都是合法的 ——
+        // 用户从 example 里删掉 `enabled` 那行不该让进程起不来。
+        let c = from_toml_str("[knowledge]\nenabled = false\nchunk_overlap = 99999\ntop_k = 0\n")
+            .expect("未启用时不校验");
+        assert!(!c.knowledge.enabled);
+    }
+
+    #[test]
+    fn knowledge_empty_db_path_stays_empty_through_resolve() {
+        // 关键：`resolve_paths` 不能把空串展开成 base 目录 ——
+        // 那会让「空 = data_dir 默认」这条语义失效。
+        let mut c = AppConfig::default();
+        assert!(c.knowledge.db_path.is_empty());
+        c.resolve_paths(Path::new("D:/cfgdir"));
+        assert!(
+            c.knowledge.db_path.is_empty(),
+            "空 db_path 必须保持空（否则「默认位置」语义失效）: {:?}",
+            c.knowledge.db_path
+        );
+    }
+
+    #[test]
+    fn knowledge_relative_db_path_is_joined_to_base() {
+        let mut c = from_toml_str("[knowledge]\nenabled = true\ndb_path = \"kb/k.db\"\n")
+            .expect("应可解析");
+        c.resolve_paths(Path::new("D:/cfgdir"));
+        // 不用 `is_absolute()`：Windows 盘符路径在 Linux 上不算绝对。
+        // 断言「以 base 开头」才是这条转换真正要保证的事。
+        assert!(
+            c.knowledge.db_path.starts_with("D:/cfgdir"),
+            "相对路径应被拼到 base 上: {:?}",
+            c.knowledge.db_path
+        );
+        assert!(c.knowledge.db_path.ends_with("k.db"));
+    }
+
+    #[test]
+    fn explicit_missing_file_is_an_error() {        let _lock = lock_env();
         let dir = temp_dir("missing");
         let p = dir.join("nope.toml");
         let err = load(Some(&p)).expect_err("--config 指到不存在的文件必须报错");
@@ -4469,5 +5081,184 @@ endpoint = "unix:/run/jarvis-exec.sock"
         let text = toml::to_string(&cfg).expect("应可序列化");
         let back = from_toml_str(&text).unwrap();
         assert_eq!(back.exec.endpoint.as_deref(), Some("unix:/run/jarvis-exec.sock"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Web 搜索（`[websearch]`）
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn websearch_defaults_to_disabled() {
+        // 没有 `[websearch]` 节 = 搜索能力不存在（与改造前逐字相同）
+        let c = from_toml_str("").unwrap();
+        assert!(c.websearch.providers.is_empty(), "默认不该启用搜索");
+        assert!(!c.websearch.is_usable());
+        assert!(
+            c.websearch.build_client().is_none(),
+            "未启用时不该造出客户端（否则工具会被注册）"
+        );
+        assert_eq!(
+            c.websearch.timeout_seconds,
+            jarvis_brain::tools_web::DEFAULT_TIMEOUT_SECONDS
+        );
+    }
+
+    #[test]
+    fn websearch_parses_full_section() {
+        let c = from_toml_str(r#"
+[websearch]
+providers = ["tavily", "bocha"]
+timeout_seconds = 20
+
+[websearch.tavily]
+keys = ["tvly-aaa", "tvly-bbb"]
+max_results = 3
+
+[websearch.bocha]
+keys = ["sk-ccc"]
+
+[websearch.exa]
+keys = ["exa-ddd"]
+base_url = "http://127.0.0.1:9999"
+"#)
+        .unwrap();
+
+        assert_eq!(c.websearch.providers, vec!["tavily", "bocha"]);
+        assert_eq!(c.websearch.timeout_seconds, 20);
+        assert_eq!(c.websearch.tavily.keys.len(), 2);
+        assert_eq!(c.websearch.tavily.max_results, 3);
+        assert_eq!(c.websearch.bocha.keys, vec!["sk-ccc"]);
+        assert_eq!(
+            c.websearch.exa.base_url.as_deref(),
+            Some("http://127.0.0.1:9999")
+        );
+        assert!(c.websearch.is_usable());
+    }
+
+    #[test]
+    fn websearch_to_runtime_preserves_order_and_keys() {
+        let c = from_toml_str(r#"
+[websearch]
+providers = ["exa", "brave"]
+
+[websearch.exa]
+keys = ["  exa-1  ", ""]
+
+[websearch.brave]
+keys = ["brave-1"]
+"#)
+        .unwrap();
+
+        let rt = c.websearch.to_runtime();
+        assert_eq!(
+            rt.providers,
+            vec!["exa".to_string(), "brave".to_string()],
+            "降级顺序必须原样保留"
+        );
+        // 空白要 trim、空串要丢掉（否则每次轮换白撞一个空 key）
+        assert_eq!(rt.exa.keys, vec!["exa-1"]);
+    }
+
+    #[test]
+    fn websearch_unknown_provider_name_is_rejected() {
+        // 拼错名字会让降级链悄悄少一家，用户却以为配好了 —— 必须拦下
+        let err = from_toml_str("[websearch]\nproviders = [\"tavly\"]\n")
+            .expect_err("未知后端名应报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("tavly"), "{msg}");
+        assert!(msg.contains("tavily"), "应列出可选值: {msg}");
+    }
+
+    #[test]
+    fn websearch_declared_without_keys_is_not_an_error() {
+        // 合法：先写降级顺序，key 之后由运维补。不该拦住启动。
+        let c = from_toml_str(r#"
+[websearch]
+providers = ["tavily"]
+"#)
+        .unwrap();
+        assert!(!c.websearch.is_usable(), "没 key = 不可用");
+        assert_eq!(
+            c.websearch.declared_but_unconfigured(),
+            vec!["tavily".to_string()],
+            "要能如实报出「声明了但没配」"
+        );
+    }
+
+    #[test]
+    fn websearch_key_outside_providers_does_not_enable_search() {
+        // 只在 `[websearch.exa]` 填了 key 却没写进 providers：不该悄悄启用，
+        // 否则「降级顺序」这个显式约定就失效了
+        let c = from_toml_str(r#"
+[websearch.exa]
+keys = ["exa-1"]
+"#)
+        .unwrap();
+        assert!(!c.websearch.is_usable());
+        assert!(c.websearch.build_client().is_none());
+    }
+
+    #[test]
+    fn websearch_blank_keys_do_not_count_as_configured() {
+        let c = from_toml_str(r#"
+[websearch]
+providers = ["tavily"]
+
+[websearch.tavily]
+keys = ["", "   "]
+"#)
+        .unwrap();
+        assert!(!c.websearch.is_usable(), "空白 key 算没配");
+    }
+
+    #[test]
+    fn websearch_zero_timeout_is_lifted_to_one() {
+        // 0 秒在运行期意味着「立刻超时」—— 能启动但必然失败，抬到 1 秒
+        let c = from_toml_str(r#"
+[websearch]
+providers = ["tavily"]
+timeout_seconds = 0
+
+[websearch.tavily]
+keys = ["k"]
+"#)
+        .unwrap();
+        assert_eq!(c.websearch.to_runtime().timeout_seconds, 1);
+    }
+
+    #[test]
+    fn websearch_doctor_reports_three_states() {
+        // 关闭
+        let off = from_toml_str("").unwrap();
+        let lines: Vec<String> = off.checks().iter().map(|c| c.render()).collect();
+        assert!(
+            lines.iter().any(|l| l.contains("Web 搜索") && l.contains("关闭")),
+            "未配置应报「关闭」: {lines:?}"
+        );
+
+        // 声明了但没 key
+        let half = from_toml_str("[websearch]\nproviders = [\"tavily\"]\n").unwrap();
+        let lines: Vec<String> = half.checks().iter().map(|c| c.render()).collect();
+        assert!(
+            lines.iter().any(|l| l.contains("WARN") && l.contains("没有任何 key")),
+            "半配应报 WARN: {lines:?}"
+        );
+
+        // 就绪
+        let ok = from_toml_str(r#"
+[websearch]
+providers = ["tavily"]
+
+[websearch.tavily]
+keys = ["k1", "k2"]
+"#)
+        .unwrap();
+        let lines: Vec<String> = ok.checks().iter().map(|c| c.render()).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("tavily") && l.contains("2 个 key")),
+            "就绪应报 key 数（轮换）: {lines:?}"
+        );
     }
 }

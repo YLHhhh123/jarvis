@@ -159,7 +159,7 @@ impl BrainHandle {
             )),
             config_path: None,
             adapters: Arc::new(crate::adapter_registry::AdapterRegistry::new()),
-                links: Arc::new(std::sync::RwLock::new(Vec::new())),
+            links: Arc::new(std::sync::RwLock::new(Vec::new())),
             // 这条路径上拿不到 `LlmClient`：`Deps` 里只有 `Arc<dyn ChatProvider>`，
             // 而 trait 上没有 `update_settings`（见 `LiveTargets::llm` 的文档）。
             // 于是 `llm.*` 会如实报 `needs_restart` —— 这是测试与假装配的
@@ -229,7 +229,7 @@ impl BrainHandle {
             state: Arc::new(crate::config_api::ReloadableState::new(cfg.clone())),
             config_path: None,
             adapters: Arc::new(crate::adapter_registry::AdapterRegistry::new()),
-                links: Arc::new(std::sync::RwLock::new(Vec::new())),
+            links: Arc::new(std::sync::RwLock::new(Vec::new())),
             llm: Some(llm),
         }
     }
@@ -578,10 +578,65 @@ pub async fn run_all_with(
         "入口已就绪"
     );
 
+    // 定时任务调度器。
+    //
+    // # 为什么在这里起步而不是在 `BrainHandle` 里
+    //
+    // 它需要 `data_dir`（任务文件放哪）与 `brain`（怎么跑一轮）——
+    // 前者只有入口层知道（它来自 `--data-dir` 或平台默认），后者是
+    // 本函数的产物。放这里，两个入口刚好都在手边。
+    //
+    // # 为什么关闭时不建、也不留插座
+    //
+    // `[cron] enabled = false` 时 `assemble` 根本没注册那三个工具，
+    // 插座也是空的。这里一致地什么都不做，`GET /v1/cron` 会回 503
+    // 并说清原因，而不是回一个空列表让人以为「任务都丢了」。
+    let cron_scheduler = if cfg.cron.enabled {
+        let store = crate::cron::CronStore::new(cfg.cron.store_path(&env.data_dir));
+        let sched = match crate::cron::Scheduler::load(
+            store,
+            Arc::new(crate::adapter_registry::SystemClock),
+            cfg.cron.tick_seconds_or_default(),
+            cfg.cron.job_timeout_seconds_or_default(),
+        ) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                // 文件损坏时不静默清空：记 error 后**以空表继续**。
+                // 直接停机等于「一个手滑的逗号让整个服务起不来」，
+                // 而继续跑至少还能通过 `/v1/cron` 把文件内容读出来看。
+                tracing::error!(
+                    error = %e,
+                    "定时任务文件读取失败，本次以空表启动（原文件保持不动）"
+                );
+                Arc::new(crate::cron::Scheduler::empty(
+                    crate::cron::CronStore::new(cfg.cron.store_path(&env.data_dir)),
+                    Arc::new(crate::adapter_registry::SystemClock),
+                    cfg.cron.tick_seconds_or_default(),
+                    cfg.cron.job_timeout_seconds_or_default(),
+                ))
+            }
+        };
+        // 插座必须在起循环**之前**插上：工具调用随时可能发生，
+        // 一个「已经能聊天但还没有调度器」的窗口期会让模型拿到
+        // 「未启用」的假答案。
+        brain.deps().cron_slot.set(sched.clone());
+        // 执行器也在这里接：它要的是同一个 `Arc<BrainHandle>`，
+        // 而 `Scheduler::spawn` 会顺带起循环。用 `spawn` 而不是
+        // `spawn_loop` 就是为了保证「有循环必有执行器」——
+        // 少了执行器，任务会每分钟失败一次直到被自动禁用。
+        Some(sched.spawn(brain.clone()))
+    } else {
+        tracing::debug!("[cron] 未启用，不启动调度器");
+        None
+    };
+
     let result = serve_first(ingresses, brain.clone()).await;
 
     reaper.abort();
     adapter_reaper.abort();
+    if let Some(c) = cron_scheduler {
+        c.abort();
+    }
     brain.shutdown().await;
     result
 }
@@ -1044,6 +1099,8 @@ mod tests {
             }),
             team: None,
             team_summary: None,
+            cron_slot: crate::cron::CronSlot::new(),
+            kb: crate::kb_state::KbState::Disabled,
         })
     }
 }

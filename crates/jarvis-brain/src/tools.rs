@@ -303,6 +303,38 @@ impl ToolRegistry {
             ],
         }
     }
+
+    /// `web_search` 的工具定义。
+    ///
+    /// # 为什么也不在 [`Self::with_builtins`] 里
+    ///
+    /// 理由与 `delegate_task` 同构但更硬：搜索**没有 key 就必然失败**。
+    /// 把一个必然失败的工具写进提示词，等于训练模型「调了这个也没用」——
+    /// 它下一次就不会再试了，哪怕用户后来配好了 key（同一个会话里）。
+    /// 所以由装配方在「至少一个后端配了 key」时才注册。
+    ///
+    /// # 描述为什么这么写
+    ///
+    /// 这一段是**给模型的指令**，不是给人看的文档。它决定模型什么时候调用：
+    /// 「不要凭记忆回答时效性问题」这句是关键 —— 没有它，模型会倾向于
+    /// 拿训练数据里的旧知识直接答，而用户根本无从分辨。
+    pub fn web_search_spec() -> ToolSpec {
+        ToolSpec {
+            name: crate::tools_web::TOOL_NAME.into(),
+            description: "搜索互联网。返回标题、链接、摘要。\
+                          需要最新信息时用它，不要凭记忆回答时效性问题。"
+                .into(),
+            kind: ToolKind::Internal,
+            params: vec![
+                ParamSpec::required("query", "string", "搜索词，写具体一点，像你在搜索引擎里输入的那样"),
+                ParamSpec::optional(
+                    "count",
+                    "integer",
+                    "要几条结果，缺省 5，最大 10。想快速确认一件事用 3，需要对比多个来源用 8~10",
+                ),
+            ],
+        }
+    }
 }
 
 impl std::fmt::Debug for ToolRegistry {

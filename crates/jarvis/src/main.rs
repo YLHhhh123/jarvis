@@ -29,7 +29,10 @@ mod brain_plugins;
 mod brain_stdin;
 mod config_api;
 mod config_file;
+mod cron;
 mod ingress;
+mod kb_api;
+mod kb_state;
 mod link_api;
 mod link_gates;
 mod openai_compat;
@@ -391,16 +394,18 @@ async fn run_serve(
         _ => assemble::ExecSource::Spawn,
     };
 
-    let assembled = assemble::assemble_with_config(
+    // 多入口路径也用 `assemble_with_kb`：两个入口共享 `Deps`，
+    // 而 `Deps.kb` 是装配期定死的 —— 用旧函数会让知识库在这里静默失效。
+    let assembled = assemble::assemble_with_kb(
         cfg,
         &env.cwd,
         &assemble::session_tag("serve"),
         exec_source,
         env.config_path.as_deref(),
+        &env.data_dir,
     )
     .await?;
-    ingress::run_all_with(cfg, env, assembled, ingresses).await
-}
+    ingress::run_all_with(cfg, env, assembled, ingresses).await}
 
 /// `jarvis team list`：列出可用智能体。
 ///
@@ -1400,6 +1405,10 @@ async fn run_chat(cfg: &AppConfig, cwd: PathBuf) -> Result<()> {
         applied,
         team,
         team_summary,
+        cron_slot: _cron_slot,
+        // REPL 是单轮调试入口，不挂知识库工具（见 `assemble_with_kb` 的
+        // 文档：`assemble` 走的路径不带 `data_dir`，KB 恒为 Disabled）。
+        kb: _kb,
     } = asm;
 
     println!("jarvis 交互模式");

@@ -95,17 +95,20 @@
 
 pub mod config;
 pub mod error;
+pub mod kb;
 pub mod model;
 pub mod store;
 pub mod vector;
 
 pub use config::Config;
 pub use error::{CoreError, Result};
+pub use kb::{IngestOutcome, IngestRequest, KbService, SearchRequest};
 pub use model::{Memory, MemoryKind};
 pub use store::{
-    BackendCapabilities, InMemoryBackend, InMemoryPersonaBackend, MemoryBackend, MemoryStore,
-    PersonaBackend, PersonaStore, SearchQuery, SqliteMemoryBackend, SqlitePersonaBackend,
-    StoreConfig, StoreRegistry,
+    BackendCapabilities, InMemoryBackend, InMemoryKbBackend, InMemoryPersonaBackend, KbBackend,
+    KbChunk, KbDocument, KbHit, KbStats, MemoryBackend, MemoryStore, PersonaBackend, PersonaStore,
+    SearchQuery, SqliteKbBackend, SqliteMemoryBackend, SqlitePersonaBackend, StoreConfig,
+    StoreRegistry,
 };
 pub use vector::{EmbedConfig, Embedder, MemoryIndex, VectorIndex};
 

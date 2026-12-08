@@ -49,6 +49,11 @@ base64 = "0.22"
 # 写路径（PATCH）本来就少。`ArcSwap::swap` 还顺带返回旧值，
 # 这正是「失败时回滚」与「算出哪些字段变了」需要的。
 arc-swap = "1"
+# 定时任务的日历算术：`daily:09:00` 要按**本地时区**落到具体某一天，
+# 还要处理夏令时（春季跳过的两小时、秋季重复的一小时）。
+# 手写这套规则要维护一张时区表，那不是本项目的活。
+# 版本与 workspace 一致（`jarvis-core` 已在用），不额外拉一棵依赖树。
+chrono = { workspace = true }
 
 [dev-dependencies]
 # 测试替身实现 `TaskExecutor` / `AudioProvider` 时需要它；
