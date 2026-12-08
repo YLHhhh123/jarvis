@@ -45,6 +45,8 @@
 pub mod config;
 pub mod context;
 pub mod registry;
+/// 运行中任务对插件的引用登记（卸载保护的基础）。
+pub mod active_turns;
 /// 插件启停的热切换（任务边界同步）。
 ///
 /// 见模块文档：改插件状态不影响正在跑的任务，下一个任务看到新值。

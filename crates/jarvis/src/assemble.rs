@@ -43,6 +43,12 @@ pub struct Assembled {
     ///
     /// 装配期从配置生成初值；运行期由 `PATCH /v1/plugins` 改。
     pub switches: Arc<jarvis_brain::plugin::switches::PluginSwitches>,
+    /// 运行中任务的插件引用登记。
+    ///
+    /// 与 `switches` 同在 `Assembled` 里：两者都必须**进程级一份**。
+    /// 各造一份的后果是「HTTP 侧登记了，卸载检查在另一份上看不到」——
+    /// 那会让卸载保护形同虚设。
+    pub active_turns: Arc<jarvis_brain::plugin::active_turns::ActiveTurns>,
     /// 主对话的 LLM 客户端**本体**。
     ///
     /// # 为什么已经有了 `orch` 还要单独留一份
@@ -808,6 +814,7 @@ async fn assemble_inner(
 
     Ok(Assembled {
         switches,
+        active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
         orch,
         // 与 `orch` 内部那个 `Arc<dyn ChatProvider>` 指向同一个对象。
         // 热重载拿它去 `update_settings`，编排器下一次请求就读到新值。

@@ -67,6 +67,19 @@ pub struct AgentSpec {
     pub system_prompt: String,
     /// 工具白名单。空 = 不给任何工具（只能靠 LLM 自己答）。
     pub tools: Vec<String>,
+    /// 插件白名单。`None` = 继承主管的插件集；`Some(vec![])` = 一个都不用。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 自迭代场景：主代理用插件 v1，同时起一个子代理试 v2。
+    /// 两个插件版本**同时在线**，各自在自己的 agent 里生效 ——
+    /// 那要求「同一个进程里，不同 agent 看到不同的插件集」。
+    ///
+    /// # 为什么是 `Option` 而不是空 Vec 表示继承
+    ///
+    /// 「一个插件都不用」是**合法且必要**的配置（纯推理的子代理）。
+    /// 用空 Vec 表示继承会让那个场景无法表达。
+    pub plugins: Option<Vec<String>>,
     /// 最多干几轮（防跑飞）。默认 1。
     pub max_turns: usize,
     /// 单次任务超时。默认 300 秒。
@@ -91,6 +104,7 @@ impl AgentSpec {
             description: description.into(),
             system_prompt: system_prompt.into(),
             tools: Vec::new(),
+            plugins: None,
             max_turns: 1,
             timeout: Duration::from_secs(DEFAULT_AGENT_TIMEOUT_SECS),
         }
@@ -104,6 +118,39 @@ impl AgentSpec {
     {
         self.tools = tools.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// 指定这个 agent 用哪些插件（链式）。
+    ///
+    /// 不给 = 继承主管的插件集。
+    /// 给空列表 = 一个插件都不用（纯推理）。
+    pub fn with_plugins<I, S>(mut self, plugins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.plugins = Some(plugins.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// 明确表示「这个 agent 不继承主管的插件，一个都不用」。
+    pub fn without_plugins(mut self) -> Self {
+        self.plugins = Some(Vec::new());
+        self
+    }
+
+    /// 这个 agent 该看到的插件 id 列表。
+    ///
+    /// # 为什么这个判断要写在这里而不是调用方
+    ///
+    /// `None` / `Some(空)` / `Some(非空)` 三种情况的分支容易写错，
+    /// 而且「继承主管」这个语义需要拿到主管的快照才完整 ——
+    /// 放在这里，调用方只需传主管的和自己的。
+    pub fn effective_plugins(&self, inherited: &[String]) -> Vec<String> {
+        match &self.plugins {
+            None => inherited.to_vec(),
+            Some(list) => list.clone(),
+        }
     }
 
     pub fn with_max_turns(mut self, max_turns: usize) -> Self {
@@ -681,5 +728,70 @@ mod tests {
         let r2 = r.clone();
         r.register(spec("shared", "x"));
         assert!(r2.get("shared").is_some(), "克隆应共享同一份表");
+    }
+
+    // -----------------------------------------------------------------------
+    // 子 agent 的插件指定（自迭代场景）
+    // -----------------------------------------------------------------------
+
+    fn agent_with(id: &str) -> AgentSpec {
+        AgentSpec::new(id, id, "d", "p")
+    }
+
+    #[test]
+    fn agent_inherits_supervisor_plugins_by_default() {
+        // 不给就继承 —— 这是最常见的形态，子代理与主管用同一套能力。
+        let s = agent_with("coder");
+        assert!(s.plugins.is_none());
+        let inherited = vec!["llm-openai".to_string(), "tools-builtin".to_string()];
+        assert_eq!(s.effective_plugins(&inherited), inherited);
+    }
+
+    #[test]
+    fn agent_can_declare_own_plugin_set() {
+        // 自迭代的核心：主代理用 v1，子代理用 v2，同时在线。
+        let s = agent_with("experiment").with_plugins(["llm-openai-v2", "tools-builtin"]);
+        let inherited = vec!["llm-openai-v1".to_string()];
+        assert_eq!(
+            s.effective_plugins(&inherited),
+            vec!["llm-openai-v2".to_string(), "tools-builtin".to_string()],
+            "子代理的明确声明要覆盖继承"
+        );
+    }
+
+    #[test]
+    fn agent_can_opting_out_of_all_plugins() {
+        // 「纯推理子代理」是合法配置 —— 所以空列表不能等同于「继承」。
+        let s = agent_with("pure").without_plugins();
+        assert_eq!(s.plugins, Some(Vec::new()));
+        let inherited = vec!["llm-openai".to_string()];
+        assert!(
+            s.effective_plugins(&inherited).is_empty(),
+            "明确声明空 = 一个都不用，不是继承"
+        );
+    }
+
+    #[test]
+    fn empty_with_plugins_is_not_inheritance() {
+        // 用 with_plugins(vec![]) 与 without_plugins() 等价。
+        let s = agent_with("x").with_plugins(Vec::<String>::new());
+        assert_eq!(s.plugins, Some(Vec::new()));
+        assert!(s.effective_plugins(&["a".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn two_agents_can_see_different_plugin_versions() {
+        // 这是「多个版本同时在线进行优化」的语义验证。
+        let v1 = agent_with("stable").with_plugins(["llm-openai-v1"]);
+        let v2 = agent_with("candidate").with_plugins(["llm-openai-v2"]);
+
+        let inherited = vec!["llm-openai".to_string()];
+        assert_eq!(v1.effective_plugins(&inherited), vec!["llm-openai-v1".to_string()]);
+        assert_eq!(v2.effective_plugins(&inherited), vec!["llm-openai-v2".to_string()]);
+        assert_ne!(
+            v1.effective_plugins(&inherited),
+            v2.effective_plugins(&inherited),
+            "两个 agent 必须看到不同的插件集"
+        );
     }
 }

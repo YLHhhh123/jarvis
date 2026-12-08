@@ -94,14 +94,27 @@ impl PluginSet {
         self.epoch
     }
 
+    /// 全部插件 id（含禁用的）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 任务登记「我用了哪些插件」时，要按「快照里有哪些」去过滤 ——
+    /// 直接拿 `is_enabled` 逐个别名查询做不到「枚举」。
+    pub fn all_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.enabled.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
     /// 按这份快照过滤插件 id 列表，只留启用的。
-    pub fn filter_enabled<'a, I>(&self, ids: I) -> Vec<String>
+    pub fn filter_enabled<I, S>(&self, ids: I) -> Vec<String>
     where
-        I: IntoIterator<Item = &'a str>,
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
     {
         ids.into_iter()
-            .filter(|id| self.is_enabled(id))
-            .map(|s| s.to_string())
+            .filter(|id| self.is_enabled(id.as_ref()))
+            .map(|s| s.as_ref().to_string())
             .collect()
     }
 }
@@ -492,7 +505,7 @@ mod tests {
     #[test]
     fn filter_enabled_empty_input() {
         let s = PluginSet::from_map(map(&[("a", true)]), 1);
-        assert!(s.filter_enabled(std::iter::empty()).is_empty());
+        assert!(s.filter_enabled(Vec::<String>::new()).is_empty());
     }
 
     #[test]

@@ -1079,6 +1079,7 @@ mod tests {
         );
         Arc::new(Deps {
             switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
+            active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
             orch: Arc::new(orch),
             exec: None,
             persona: jarvis_brain::persona::Persona::new("测试"),

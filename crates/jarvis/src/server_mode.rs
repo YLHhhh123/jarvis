@@ -45,7 +45,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -103,6 +103,11 @@ pub struct Deps {
     /// 不破坏「`Deps` 不含可变状态」那条约定的实质 —— 变的只是插件开关，
     /// 不是「这轮用哪个模型」这类装配期事实。
     pub switches: Arc<jarvis_brain::plugin::switches::PluginSwitches>,
+    /// 运行中任务的插件引用登记。卸载保护靠它判断「有谁在用」。
+    ///
+    /// 与 `switches` 放在一起：两者都是「任务边界的插件视图」，
+    /// 一个记「该用哪些」，一个记「谁正在用」。
+    pub active_turns: Arc<jarvis_brain::plugin::active_turns::ActiveTurns>,
     pub exec: Option<Arc<jarvis_brain::StdioExecutor>>,
     pub persona: jarvis_brain::persona::Persona,
     pub evolve_cfg: jarvis_brain::EvolveConfig,
@@ -175,6 +180,7 @@ impl Deps {
         };
         Self {
             switches: a.switches.clone(),
+            active_turns: a.active_turns.clone(),
             orch: a.orch,
             exec: Some(a.exec),
             persona: a.persona,
@@ -704,7 +710,41 @@ pub(crate) async fn run_turn(
     // 取，不要读 `deps.switches.current()` —— 那会在跑到一半时看到新值，
     // 与「任务边界同步」的语义矛盾。见 `plugin::switches` 的模块文档。
     let turn = deps.switches.begin_turn("turn");
-    let _plugins = turn.plugins();
+    let plugins = turn.plugins();
+
+    // 登记「这个任务正在用这些插件」。
+    //
+    // # 为什么要单独登记，`turn` 已经持有快照了不是吗
+    //
+    // 快照只在**本任务内部**可见。卸载操作在别的地方发起（HTTP handler），
+    // 它需要回答「现在能不能卸 X」—— 那必须有一个跨任务可见的登记表。
+    //
+    // # 登记的是「启用的插件」而不是「全部插件」
+    //
+    // 卸载一个本任务根本没用的插件，不该被拦住。只有「正在用」才拦。
+    let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
+    let enabled: Vec<String> = plugins.filter_enabled(plugins.all_ids());
+    deps.active_turns.begin(&turn_id, enabled);
+
+    // 注销用**独立函数**做，不依赖 RAII 的 drop 时机。
+    //
+    // # 为什么不用守卫对象
+    //
+    // 实测三次尝试全部失败：`let _x = Guard{..}`、加 `touch()` 造使用点、
+    // `Vec<Guard>` 加末尾 drain —— 编译器在 async 状态机里都把「此后不再
+    // 被读取」的局部变量提前结束掉了。证据很硬：begin 写入 n=3，
+    // 紧接着 HTTP 查询读到 n=0，两次打印的 Arc 指针完全相同（同一对象）。
+    //
+    // 那说明问题不是「两份数据」，纯粹是 **drop 发生在 begin 之后立刻**。
+    //
+    // # 这个函数没有提前返回
+    //
+    // `run_turn` 的返回路径只有末尾一处 `result`（中间只有 `match`
+    // 兜住所有分支，没有 `?` 也没有 `return`）。所以「末尾调一次 end」
+    // 就覆盖了全部路径 —— 不需要 RAII 那样的守卫。
+    //
+    // 如果将来这个函数加了 `?` 或 `return`，这行 end 就会漏 ——
+    // 那时的做法是把它包进一个 `async` 内层函数，由外层统一 end。
 
     // 锁住本会话：同一 session_id 的并发请求在这里排队，不同会话互不影响。
     let mut guard = entry.inner.lock().await;
@@ -788,6 +828,10 @@ pub(crate) async fn run_turn(
     if result.is_ok() {
         entry.touch(now_ms());
     }
+
+    // 手动注销（不用 RAII —— 见上面关于 drop 时机的说明）。
+    deps.active_turns.end(&turn_id);
+
     result
 }
 
@@ -976,6 +1020,10 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/plugins",
             get(handle_plugins_get).patch(handle_plugins_patch),
         )
+        // 卸载插件。有运行中的任务在用 → 409 + 列出是哪些任务。
+        .route("/v1/plugins/{plugin_id}", delete(handle_plugins_uninstall))
+        // 运行中的任务及其插件占用。用户要「强制停止」时先看这个。
+        .route("/v1/plugins/active", get(handle_plugins_active))
         // 同一条路径挂两个方法。axum 0.8 的 `route` 只收 `MethodRouter`，
         // 用 `get(..).delete(..)` 链起来才是「两个方法都挂上」；
         // 只写 `.delete(..)` 时 GET 会落到 405 Method Not Allowed ——
@@ -1288,6 +1336,111 @@ async fn handle_plugins_patch(
         "changed": changed,
         "epoch": after,
         "note": "已保存。正在跑的任务不受影响，下一个任务开始生效。",
+    }))
+    .into_response()
+}
+
+/// `GET /v1/plugins/active`：哪些任务正在用哪些插件。
+///
+/// # 为什么它单独一个端点
+///
+/// 用户在「卸载被拒」之后需要知道**该停哪个任务**。
+/// 把这份信息塞进 `GET /v1/plugins` 会让那个响应对「只想看开关状态」
+/// 的人过于啰嗦；单独一个端点，需要时才查。
+async fn handle_plugins_active(State(st): State<AppState>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let uses = st.deps.active_turns.snapshot();
+    tracing::debug!(
+        active = st.deps.active_turns.len(),
+        uses = ?uses.iter().map(|u| &u.plugin).collect::<Vec<_>>(),
+        ptr = ?Arc::as_ptr(&st.deps.active_turns),
+        "查询 active_turns"
+    );
+    let turns: Vec<serde_json::Value> = uses
+        .iter()
+        .map(|u| serde_json::json!({"turn": u.turn, "plugin": u.plugin}))
+        .collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "count": st.deps.active_turns.len(),
+        "uses": turns,
+    }))
+    .into_response()
+}
+
+/// `DELETE /v1/plugins/{id}`：卸载一个插件。
+///
+/// # 有任务在用就拒绝（409）
+///
+/// 这是本模块最重要的一条约束。理由见
+/// [`jarvis_brain::plugin::active_turns`] 的模块文档：
+/// 卸载会让「任务还在用、注册表里却没有」这个怪状态出现，
+/// 而那个状态的排查成本极高（`doctor` 说不存在，实际还在跑）。
+///
+/// 要强行卸载，先停掉那些任务。这不是刁难 ——
+/// 「正在自我迭代的 agent 用着插件 X，同时把 X 卸了」在语义上
+/// 就是矛盾的。
+async fn handle_plugins_uninstall(
+    State(st): State<AppState>,
+    axum::extract::Path(plugin_id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Err(resp) = authorize_config(&st, &headers) {
+        return resp;
+    }
+
+    // 1) 有任务在用 → 拒绝。
+    if let Err(users) = st.deps.active_turns.check_uninstall(&plugin_id) {
+        let blocked = jarvis_brain::plugin::active_turns::UninstallBlocked {
+            plugin: plugin_id.clone(),
+            users: users.clone(),
+        };
+        warn!(
+            plugin = %plugin_id,
+            users = ?users,
+            "卸载被拒：有运行中的任务在用这个插件"
+        );
+        return (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": blocked.to_string(),
+                "code": "plugin_in_use",
+                "plugin": plugin_id,
+                "users": users,
+                "hint": "先停止这些任务（POST /v1/session/{id}/abort 或等它们跑完），再卸载",
+            })),
+        )
+            .into_response();
+    }
+
+    // 2) 没人用 → 从开关表里摘掉（这就是当前的「卸载」语义）。
+    //
+    // # 为什么是摘开关而不是改注册表
+    //
+    // 注册表是装配期构造的，运行期摘掉一个实例会让 `doctor` 与
+    // 实际行为分叉。而开关表是运行期的权威 —— 把它从表里删掉，
+    // 下一个任务就不会看到它，`GET /v1/plugins` 也列不出来。
+    //
+    // 真正的「从注册表卸载」要等装配改成走注册表之后才能安全做。
+    let mut map = st.deps.switches.current();
+    let before = map.len();
+    st.deps.switches.replace(
+        map.all_ids()
+            .into_iter()
+            .filter(|id| id != &plugin_id)
+            .map(|id| (id.clone(), map.is_enabled(&id)))
+            .collect(),
+    );
+    let after = st.deps.switches.current().len();
+
+    info!(plugin = %plugin_id, before, after, "插件已卸载");
+
+    Json(serde_json::json!({
+        "ok": true,
+        "plugin": plugin_id,
+        "removed": before > after,
+        "note": "已从开关表移除。正在跑的任务不受影响（它们持有自己的快照）。",
     }))
     .into_response()
 }
@@ -1731,6 +1884,7 @@ pub(crate) mod tests {
         let orch = Orchestrator::new(Arc::new(llm), executor, OrchestratorConfig::default());
         Arc::new(Deps {
             switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
+            active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
             orch: Arc::new(orch),
             exec: None,
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
@@ -2346,6 +2500,7 @@ pub(crate) mod tests {
         let orch = Orchestrator::new(llm.client(), executor, OrchestratorConfig::default());
         Arc::new(Deps {
             switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
+            active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
             orch: Arc::new(orch),
             exec: None,
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
@@ -2475,6 +2630,7 @@ pub(crate) mod tests {
             // 但 `Deps` 的形状要求它存在。用同一个 LLM 桩，保证
             // 「万一真的走了单大脑路径」也不会去连外网。
             switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
+            active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
             orch: Arc::new(Orchestrator::new(
                 llm.client(),
                 MockExec::new() as Arc<dyn TaskExecutor>,
@@ -3534,6 +3690,7 @@ pub(crate) mod tests {
         // 而且那些字段本来就是「启动期定死的只读约定」，复制一份语义更清楚。
         let deps = Deps {
             switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
+            active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
             orch: Arc::new(orch),
             exec: None,
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
