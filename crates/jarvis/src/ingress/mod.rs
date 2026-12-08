@@ -1078,6 +1078,7 @@ mod tests {
             OrchestratorConfig::default(),
         );
         Arc::new(Deps {
+            switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
             orch: Arc::new(orch),
             exec: None,
             persona: jarvis_brain::persona::Persona::new("测试"),

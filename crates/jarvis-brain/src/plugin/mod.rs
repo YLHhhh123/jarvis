@@ -45,6 +45,10 @@
 pub mod config;
 pub mod context;
 pub mod registry;
+/// 插件启停的热切换（任务边界同步）。
+///
+/// 见模块文档：改插件状态不影响正在跑的任务，下一个任务看到新值。
+pub mod switches;
 /// 把插件实例集合装配成 `Orchestrator` 的桥。
 ///
 /// 见模块文档：它解决的是「插件系统存在但装配绕开它」这个问题。

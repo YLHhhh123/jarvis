@@ -39,6 +39,10 @@ use crate::persona_cmd::{self, PersonaState};
 pub struct Assembled {
     /// 决策部核心。多会话共享同一份 —— 工具表与统计本来就是全局的。
     pub orch: Arc<jarvis_brain::Orchestrator>,
+    /// 插件启停状态。任务边界取快照，见 `plugin::switches` 的模块文档。
+    ///
+    /// 装配期从配置生成初值；运行期由 `PATCH /v1/plugins` 改。
+    pub switches: Arc<jarvis_brain::plugin::switches::PluginSwitches>,
     /// 主对话的 LLM 客户端**本体**。
     ///
     /// # 为什么已经有了 `orch` 还要单独留一份
@@ -779,7 +783,31 @@ async fn assemble_inner(
         crate::brain_plugins::FallbackMode::from_policy(orch.config().on_summarize_failure),
     );
 
+    // 插件启停初值：从配置的插件节生成。
+    //
+    // 只写「显式出现的」插件 —— 没出现的走 `PluginSet` 的缺省（不启用）。
+    // 这与 `merge_configs` 的口径一致：它也只返回配置里有的那些。
+    //
+    // # 为什么不在这一步就按开关过滤插件
+    //
+    // 装配本身仍走原来的路径（见第 3 步的计划）。开关的作用点是
+    // **每轮对话取快照时** —— 那时才决定这一轮用哪些插件。
+    // 装配期过滤等于「改开关要重新装配」，那就不是热切换了。
+    let plugin_map: std::collections::HashMap<String, bool> = crate::brain_plugins::merge_configs(cfg)
+        .into_iter()
+        .map(|(id, pc)| (id, pc.enabled()))
+        .collect();
+    let switches = Arc::new(
+        jarvis_brain::plugin::switches::PluginSwitches::with_map(plugin_map),
+    );
+    tracing::info!(
+        plugins = switches.current().len(),
+        enabled = switches.current().enabled_count(),
+        "插件开关已就绪（改动在下一个任务生效）"
+    );
+
     Ok(Assembled {
+        switches,
         orch,
         // 与 `orch` 内部那个 `Arc<dyn ChatProvider>` 指向同一个对象。
         // 热重载拿它去 `update_settings`，编排器下一次请求就读到新值。

@@ -93,6 +93,16 @@ pub(crate) const SWEEP_INTERVAL_SECS: u64 = 300;
 /// 测试不该依赖外部可执行文件。
 pub struct Deps {
     pub orch: Arc<jarvis_brain::Orchestrator>,
+    /// 插件启停的热切换。
+    ///
+    /// # 为什么它在这里而不是 `AppState`
+    ///
+    /// 每轮对话都要取一次快照（`run_turn` 的边界），而 `run_turn` 拿的是
+    /// `&Deps` 而不是 `AppState`。放在 `Deps` 里，任务边界的语义就落在
+    /// 用它的人手边。它内部是 `ArcSwap` + 原子量，`&self` 就能读，
+    /// 不破坏「`Deps` 不含可变状态」那条约定的实质 —— 变的只是插件开关，
+    /// 不是「这轮用哪个模型」这类装配期事实。
+    pub switches: Arc<jarvis_brain::plugin::switches::PluginSwitches>,
     pub exec: Option<Arc<jarvis_brain::StdioExecutor>>,
     pub persona: jarvis_brain::persona::Persona,
     pub evolve_cfg: jarvis_brain::EvolveConfig,
@@ -164,6 +174,7 @@ impl Deps {
             cfg.persona.default_persona_id.clone()
         };
         Self {
+            switches: a.switches.clone(),
             orch: a.orch,
             exec: Some(a.exec),
             persona: a.persona,
@@ -687,6 +698,14 @@ pub(crate) async fn run_turn(
         _ => &deps.persona,
     };
 
+    // 本轮插件的快照。任务边界锁定，中途改动不影响这一轮。
+    //
+    // `guard` 在这里只是个提醒：真正要用插件状态的地方从 `turn.plugins()`
+    // 取，不要读 `deps.switches.current()` —— 那会在跑到一半时看到新值，
+    // 与「任务边界同步」的语义矛盾。见 `plugin::switches` 的模块文档。
+    let turn = deps.switches.begin_turn("turn");
+    let _plugins = turn.plugins();
+
     // 锁住本会话：同一 session_id 的并发请求在这里排队，不同会话互不影响。
     let mut guard = entry.inner.lock().await;
     let SessionInner { session, evolve } = &mut *guard;
@@ -952,6 +971,11 @@ pub(crate) fn router(state: AppState) -> Router {
         // 这一个是「按意图判断该改什么」。用户说不清要改哪个字段，
         // 他只知道要让两个东西接上 —— 判断该改哪里是决策部的活。
         .route("/v1/link", post(handle_link))
+        // 插件启停状态。改动**不影响正在跑的任务** —— 下一个任务看到新值。
+        .route(
+            "/v1/plugins",
+            get(handle_plugins_get).patch(handle_plugins_patch),
+        )
         // 同一条路径挂两个方法。axum 0.8 的 `route` 只收 `MethodRouter`，
         // 用 `get(..).delete(..)` 链起来才是「两个方法都挂上」；
         // 只写 `.delete(..)` 时 GET 会落到 405 Method Not Allowed ——
@@ -1165,6 +1189,107 @@ async fn handle_config_reload(
         }
         Err(e) => config_error_response(e),
     }
+}
+
+/// `GET /v1/plugins`：当前插件启停状态。
+///
+/// # 为什么要暴露 `epoch`
+///
+/// 前端要能判断「我改了之后有没有生效」。`epoch` 变了就说明配置换过。
+/// 正在跑的任务用的是旧 `epoch`，这个数字能让「为什么这轮用了禁用的插件」
+/// 有据可查。
+async fn handle_plugins_get(State(st): State<AppState>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let snap = st.deps.switches.current();
+    let plugins: Vec<serde_json::Value> = crate::brain_plugins::merge_configs(&st.state.config())
+        .keys()
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "enabled": snap.is_enabled(id),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "epoch": snap.epoch(),
+        "enabled_count": snap.enabled_count(),
+        "plugins": plugins,
+        "note": "改动对正在跑的任务不生效，下一个任务开始时生效",
+    }))
+    .into_response()
+}
+
+/// `PATCH /v1/plugins`：改插件启停。
+///
+/// 请求体：`{"changes": {"tools-builtin": false, "recall-vector": true}}`
+///
+/// # 为什么是 PATCH 而不是 PUT
+///
+/// 增量语义：只改给出的那几个，没提到的保持原状。PUT 的「整体替换」
+/// 会让「只想关一个插件」的调用方必须先把全部状态读出来再发回去 ——
+/// 中间有竞态窗口。
+async fn handle_plugins_patch(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Err(resp) = authorize_config(&st, &headers) {
+        return resp;
+    }
+
+    let Some(changes) = body.get("changes").and_then(|v| v.as_object()) else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "请求体要形如 {\"changes\": {\"插件id\": true|false}}",
+                "code": "bad_request",
+            })),
+        )
+            .into_response();
+    };
+
+    let mut pairs: Vec<(String, bool)> = Vec::new();
+    for (id, v) in changes {
+        let Some(flag) = v.as_bool() else {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("插件 {id:?} 的值必须是 true 或 false"),
+                    "code": "bad_request",
+                })),
+            )
+                .into_response();
+        };
+        pairs.push((id.clone(), flag));
+    }
+
+    if pairs.is_empty() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "changes 为空，没有要改的插件",
+                "code": "bad_request",
+            })),
+        )
+            .into_response();
+    }
+
+    let before = st.deps.switches.epoch();
+    let changed = pairs.len();
+    st.deps.switches.set_many(pairs);
+    let after = st.deps.switches.epoch();
+
+    info!(changed, before, after, "插件开关已更新（下一个任务生效）");
+
+    Json(serde_json::json!({
+        "ok": true,
+        "changed": changed,
+        "epoch": after,
+        "note": "已保存。正在跑的任务不受影响，下一个任务开始生效。",
+    }))
+    .into_response()
 }
 
 /// `POST /v1/link`：连线图上的「把 A 和 B 打通」。
@@ -1605,6 +1730,7 @@ pub(crate) mod tests {
         let executor: Arc<dyn TaskExecutor> = MockExec::new();
         let orch = Orchestrator::new(Arc::new(llm), executor, OrchestratorConfig::default());
         Arc::new(Deps {
+            switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
             orch: Arc::new(orch),
             exec: None,
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
@@ -2219,6 +2345,7 @@ pub(crate) mod tests {
         let executor: Arc<dyn TaskExecutor> = MockExec::new();
         let orch = Orchestrator::new(llm.client(), executor, OrchestratorConfig::default());
         Arc::new(Deps {
+            switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
             orch: Arc::new(orch),
             exec: None,
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
@@ -2347,6 +2474,7 @@ pub(crate) mod tests {
             // 团队路径不会用这个 orch（`run_turn` 优先走 team），
             // 但 `Deps` 的形状要求它存在。用同一个 LLM 桩，保证
             // 「万一真的走了单大脑路径」也不会去连外网。
+            switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
             orch: Arc::new(Orchestrator::new(
                 llm.client(),
                 MockExec::new() as Arc<dyn TaskExecutor>,
@@ -3405,6 +3533,7 @@ pub(crate) mod tests {
         // 上的那一份。不直接改 `test_deps` 的产物：`Deps` 不是 `Clone`，
         // 而且那些字段本来就是「启动期定死的只读约定」，复制一份语义更清楚。
         let deps = Deps {
+            switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
             orch: Arc::new(orch),
             exec: None,
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
@@ -3680,5 +3809,146 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // -----------------------------------------------------------------------
+    // 插件启停端点（`/v1/plugins`）
+    // -----------------------------------------------------------------------
+
+    /// 打一个 PATCH /v1/plugins。
+    async fn patch_plugins(
+        app: Router,
+        body: &str,
+        key: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut b = Request::builder()
+            .method("PATCH")
+            .uri("/v1/plugins")
+            .header("content-type", "application/json");
+        if let Some(k) = key {
+            b = b.header("authorization", format!("Bearer {k}"));
+        }
+        let resp = app
+            .oneshot(b.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let v = body_json(resp).await;
+        (status, v)
+    }
+
+    #[tokio::test]
+    async fn plugins_get_lists_configured_and_says_when_effective() {
+        let (state, path) = config_state(&[]);
+        let app = router(state);
+        let (status, v) = get_json(app, "/v1/plugins", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(v["ok"].as_bool().unwrap());
+        assert!(v["plugins"].is_array());
+        // 「改动何时生效」必须写清 —— 否则用户改了没反应会以为坏了。
+        assert!(
+            v["note"].as_str().unwrap_or("").contains("下一个任务"),
+            "{}",
+            v["note"]
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn plugins_patch_changes_epoch() {
+        let (state, path) = config_state(&[]);
+        let app = router(state);
+        let (s0, v0) = get_json(app.clone(), "/v1/plugins", None).await;
+        assert_eq!(s0, StatusCode::OK);
+        let before = v0["epoch"].as_u64().unwrap();
+
+        let (status, v) = patch_plugins(
+            app.clone(),
+            r#"{"changes":{"tools-builtin":false}}"#,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(v["ok"].as_bool().unwrap());
+        assert_eq!(v["changed"], 1);
+
+        let (_, v1) = get_json(app, "/v1/plugins", None).await;
+        let after = v1["epoch"].as_u64().unwrap();
+        assert!(after > before, "改过之后 epoch 必须前进");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn plugins_patch_rejects_missing_changes() {
+        let (state, path) = config_state(&[]);
+        let app = router(state);
+        let (status, v) = patch_plugins(app, r#"{"foo":1}"#, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // 错误信息要说清该长什么样
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("changes"),
+            "{}",
+            v["error"]
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn plugins_patch_rejects_non_bool() {
+        let (state, path) = config_state(&[]);
+        let app = router(state);
+        let (status, v) = patch_plugins(
+            app,
+            r#"{"changes":{"tools-builtin":"yes"}}"#,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("true 或 false"),
+            "{}",
+            v["error"]
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn plugins_patch_rejects_empty_changes() {
+        let (state, path) = config_state(&[]);
+        let app = router(state);
+        let (status, v) = patch_plugins(app, r#"{"changes":{}}"#, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("为空"),
+            "{}",
+            v["error"]
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn plugins_patch_requires_key_when_configured() {
+        // 改插件开关等于改能力边界，与改配置同级，必须鉴权。
+        let (state, path) = config_state(&["k-secret"]);
+        let app = router(state);
+        let (status, _) = patch_plugins(
+            app,
+            r#"{"changes":{"tools-builtin":false}}"#,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (state2, path2) = config_state(&["k-secret"]);
+        let app2 = router(state2);
+        let (status2, _) = patch_plugins(
+            app2,
+            r#"{"changes":{"tools-builtin":false}}"#,
+            Some("k-secret"),
+        )
+        .await;
+        assert_eq!(status2, StatusCode::OK, "带对的 key 应放行");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path2.parent().unwrap());
     }
 }

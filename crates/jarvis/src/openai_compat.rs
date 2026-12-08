@@ -1874,6 +1874,7 @@ mod tests {
             orch = orch.with_stt(r);
         }
         Arc::new(crate::server_mode::Deps {
+            switches: Arc::new(jarvis_brain::plugin::switches::PluginSwitches::new()),
             orch: Arc::new(orch),
             exec: None,
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
