@@ -89,6 +89,117 @@ pub fn total_panics() -> u64 {
 #[doc(hidden)]
 pub fn reset_panic_count() {
     PANIC_COUNT.store(0, Ordering::Relaxed);
+    if let Some(b) = BREAKERS.get() {
+        b.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 熔断器
+// ---------------------------------------------------------------------------
+
+/// 一个插件崩多少次后停止尝试。
+///
+/// # 为什么是 3 而不是 10
+///
+/// 模块文档原来写的是「连续崩十次」。改小了，因为：
+///
+/// - 一次对话里 LLM 会被调 3-8 次。崩十次意味着用户要白等两三轮才等到熔断。
+/// - 一个插件能崩两次，第三次基本必崩 —— 那是代码缺陷，不是偶发。
+///
+/// 3 次是「确认不是偶发」与「别让用户等太久」的平衡点。
+pub const BREAKER_THRESHOLD: u32 = 3;
+
+/// 单个插件的熔断状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Breaker {
+    /// 连续崩溃次数。
+    failures: u32,
+    /// 已熔断（不再尝试）。
+    open: bool,
+}
+
+type BreakerMap = std::sync::Mutex<std::collections::HashMap<String, Breaker>>;
+
+static BREAKERS: std::sync::OnceLock<BreakerMap> = std::sync::OnceLock::new();
+
+fn breakers() -> &'static BreakerMap {
+    BREAKERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 这个插件是否已熔断。
+///
+/// 熔断后调用方应当**直接跳过**它，而不是再试一次。
+pub fn is_broken(label: &str) -> bool {
+    breakers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(label)
+        .is_some_and(|b| b.open)
+}
+
+/// 记一次失败；达到阈值就熔断。返回是否**本次**触发熔断。
+fn record_failure(label: &str) -> bool {
+    let mut map = breakers().lock().unwrap_or_else(|e| e.into_inner());
+    let b = map.entry(label.to_string()).or_insert(Breaker {
+        failures: 0,
+        open: false,
+    });
+    b.failures = b.failures.saturating_add(1);
+    if b.failures >= BREAKER_THRESHOLD && !b.open {
+        b.open = true;
+        tracing::error!(
+            plugin = %label,
+            failures = b.failures,
+            "插件连续崩溃 {} 次，已熔断：后续调用直接跳过它",
+            b.failures
+        );
+        return true;
+    }
+    false
+}
+
+/// 记一次成功：清零连续失败计数。
+///
+/// # 为什么成功要清零
+///
+/// 阈值判断的是「**连续**崩溃」。偶发一次、然后恢复正常，不该被累计到熔断。
+/// 不清零的话，一个每天崩一次的插件跑三天就会被摘掉 —— 那不对。
+fn record_success(label: &str) {
+    let mut map = breakers().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(b) = map.get_mut(label) {
+        b.failures = 0;
+    }
+}
+
+/// 查看某插件的连续失败次数（诊断 / 测试用）。
+pub fn failure_count(label: &str) -> u32 {
+    breakers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(label)
+        .map(|b| b.failures)
+        .unwrap_or(0)
+}
+
+/// 当前已熔断的插件列表（诊断用）。
+pub fn broken_plugins() -> Vec<String> {
+    let map = breakers().lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<String> = map
+        .iter()
+        .filter(|(_, b)| b.open)
+        .map(|(k, _)| k.clone())
+        .collect();
+    v.sort();
+    v
+}
+
+/// 手动复位某个插件（运维接口：修好插件后不用重启）。
+pub fn reset_breaker(label: &str) {
+    breakers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(label);
 }
 
 /// 把一个 `Future` 丢进独立 task 跑，捕获其中的 panic。
@@ -117,6 +228,20 @@ where
     T: Send + 'static,
 {
     let label_owned = label.to_string();
+
+    // 熔断后直接拒绝，不再 spawn —— 一个必崩的插件，每轮白试一次
+    // 只是把「用户等一轮」变成「用户等三轮」。
+    if is_broken(label) {
+        return Err(CaughtPanic {
+            label: label_owned,
+            message: format!(
+                "该插件已熔断（连续崩 {} 次），本次直接跳过。\
+                 修好后调用 reset_breaker 复位，或重启服务。",
+                BREAKER_THRESHOLD
+            ),
+        });
+    }
+
     // 关键：直接 `spawn`，不套 `catch_unwind`。
     //
     // # 为什么这样就能抓到 panic
@@ -132,7 +257,11 @@ where
     let handle = tokio::spawn(fut);
 
     match handle.await {
-        Ok(v) => Ok(v),
+        Ok(v) => {
+            // 成功一次就清零连续失败 —— 阈值判的是「连续」。
+            record_success(label);
+            Ok(v)
+        }
         Err(join_err) => {
             let is_panic = join_err.is_panic();
             let msg = if is_panic {
@@ -145,6 +274,7 @@ where
                 join_err.to_string()
             };
             PANIC_COUNT.fetch_add(1, Ordering::Relaxed);
+            let just_opened = record_failure(label);
             let p = CaughtPanic {
                 label: label_owned,
                 message: msg,
@@ -154,6 +284,8 @@ where
                 message = %p.message,
                 is_panic,
                 total = PANIC_COUNT.load(Ordering::Relaxed),
+                consecutive = failure_count(label),
+                just_opened,
                 "插件调用失败已被隔离（这一轮按失败处理，进程继续）"
             );
             Err(p)
@@ -172,10 +304,24 @@ pub fn guard_sync<F, T>(label: &str, f: F) -> Result<T, CaughtPanic>
 where
     F: FnOnce() -> T,
 {
+    if is_broken(label) {
+        return Err(CaughtPanic {
+            label: label.to_string(),
+            message: format!(
+                "该插件已熔断（连续崩 {} 次），本次直接跳过",
+                BREAKER_THRESHOLD
+            ),
+        });
+    }
+
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-        Ok(v) => Ok(v),
+        Ok(v) => {
+            record_success(label);
+            Ok(v)
+        }
         Err(payload) => {
             PANIC_COUNT.fetch_add(1, Ordering::Relaxed);
+            let just_opened = record_failure(label);
             let p = CaughtPanic {
                 label: label.to_string(),
                 message: panic_message(payload),
@@ -184,6 +330,8 @@ where
                 plugin = %p.label,
                 message = %p.message,
                 total = PANIC_COUNT.load(Ordering::Relaxed),
+                consecutive = failure_count(label),
+                just_opened,
                 "插件同步调用 panic 已被隔离"
             );
             Err(p)
@@ -195,6 +343,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn normal_future_passes_through() {
@@ -249,11 +398,18 @@ mod tests {
 
     #[test]
     fn guard_sync_catches_panic() {
-        reset_panic_count();
-        let r: Result<i32, CaughtPanic> = guard_sync("sync-bad", || panic!("同步炸了"));
+        // 用独立 label，避免与其他测试的熔断状态互相干扰。
+        let label = "sync-bad-isolated";
+        reset_breaker(label);
+        let before = total_panics();
+
+        let r: Result<i32, CaughtPanic> = guard_sync(label, || panic!("同步炸了"));
         let err = r.unwrap_err();
         assert!(err.message.contains("同步炸了"), "{}", err.message);
-        assert_eq!(total_panics(), 1);
+        // 断言相对增量 —— 测试并行跑时别的测试也会累加全局计数。
+        assert!(total_panics() > before, "计数要增加");
+
+        reset_breaker(label);
     }
 
     #[test]
@@ -302,5 +458,141 @@ mod tests {
             total_panics() >= 8,
             "8 次 panic 至少记 8 次（并发测试间可能累加）"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 熔断器
+    // -----------------------------------------------------------------------
+
+    /// 连续崩到阈值 → 熔断，之后**不再 spawn**（直接拒绝）。
+    #[tokio::test]
+    async fn consecutive_failures_open_the_breaker() {
+        reset_panic_count();
+        let label = "breaker-test-a";
+
+        // 前两次：真的去跑，真的崩
+        for i in 1..BREAKER_THRESHOLD {
+            let r = guard_async::<_, ()>(label, async { panic!("boom") }).await;
+            assert!(r.is_err(), "第 {i} 次应当失败");
+            assert!(!is_broken(label), "还没到阈值，不该熔断");
+            assert_eq!(failure_count(label), i, "失败次数要累计");
+        }
+
+        // 第三次：达到阈值，本次就熔断
+        let r = guard_async::<_, ()>(label, async { panic!("boom") }).await;
+        assert!(r.is_err());
+        assert!(is_broken(label), "达到阈值后必须熔断");
+
+        // 第四次：直接拒绝，消息里说清是熔断
+        let r: Result<i32, CaughtPanic> = guard_async(label, async { 42 }).await;
+        let err = r.unwrap_err();
+        assert!(err.message.contains("熔断"), "{}", err.message);
+
+        reset_breaker(label);
+    }
+
+    /// 熔断之后**不再执行插件代码**。
+    ///
+    /// # 这条是关键
+    ///
+    /// 只断言「返回 Err」不够 —— 返回 Err 也可能是「又崩了一次」。
+    /// 用一个计数器证明那个 Future 压根没被 poll。
+    #[tokio::test]
+    async fn broken_breaker_does_not_run_the_future() {
+        reset_panic_count();
+        let label = "breaker-test-b";
+
+        // 先把它崩到熔断
+        for _ in 0..BREAKER_THRESHOLD {
+            let _ = guard_async::<_, ()>(label, async { panic!("x") }).await;
+        }
+        assert!(is_broken(label));
+
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran2 = ran.clone();
+        let r: Result<i32, CaughtPanic> = guard_async(label, async move {
+            ran2.store(true, std::sync::atomic::Ordering::Relaxed);
+            1
+        })
+        .await;
+
+        assert!(r.is_err(), "熔断后必须拒绝");
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::Relaxed),
+            "熔断后 Future 不该被 poll —— 那才是真正的跳过"
+        );
+
+        reset_breaker(label);
+    }
+
+    /// 成功一次就把连续失败清零 —— 阈值判的是「连续」，不是「累计」。
+    #[tokio::test]
+    async fn success_resets_consecutive_count() {
+        reset_panic_count();
+        let label = "breaker-test-c";
+
+        // 崩两次（未到阈值）
+        for _ in 0..(BREAKER_THRESHOLD - 1) {
+            let _ = guard_async::<_, ()>(label, async { panic!("x") }).await;
+        }
+        assert_eq!(failure_count(label), BREAKER_THRESHOLD - 1);
+
+        // 成功一次
+        let ok = guard_async(label, async { 7 }).await;
+        assert_eq!(ok.unwrap(), 7);
+        assert_eq!(failure_count(label), 0, "成功要清零");
+        assert!(!is_broken(label));
+
+        reset_breaker(label);
+    }
+
+    /// 不同插件互不影响。
+    #[tokio::test]
+    async fn breakers_are_per_plugin() {
+        reset_panic_count();
+        let bad = "breaker-test-bad";
+        let good = "breaker-test-good";
+
+        for _ in 0..BREAKER_THRESHOLD {
+            let _ = guard_async::<_, ()>(bad, async { panic!("x") }).await;
+        }
+        assert!(is_broken(bad));
+        assert!(!is_broken(good), "别的插件不该被牵连");
+
+        let ok = guard_async(good, async { "fine" }).await;
+        assert_eq!(ok.unwrap(), "fine");
+
+        reset_breaker(bad);
+    }
+
+    /// sync 版也熔断。
+    #[test]
+    fn guard_sync_also_opens_breaker() {
+        reset_panic_count();
+        let label = "breaker-test-sync";
+        for _ in 0..BREAKER_THRESHOLD {
+            let _ = guard_sync::<_, ()>(label, || panic!("x"));
+        }
+        assert!(is_broken(label));
+        let r: Result<i32, CaughtPanic> = guard_sync(label, || 1);
+        assert!(r.is_err());
+        assert!(r.unwrap_err().message.contains("熔断"));
+        reset_breaker(label);
+    }
+
+    /// broken_plugins 能列出全部已熔断的。
+    #[test]
+    fn broken_plugins_lists_them() {
+        reset_panic_count();
+        for name in ["bp-x", "bp-y"] {
+            for _ in 0..BREAKER_THRESHOLD {
+                let _ = guard_sync::<_, ()>(name, || panic!("x"));
+            }
+        }
+        let list = broken_plugins();
+        assert!(list.contains(&"bp-x".to_string()), "{list:?}");
+        assert!(list.contains(&"bp-y".to_string()), "{list:?}");
+        reset_breaker("bp-x");
+        reset_breaker("bp-y");
     }
 }
