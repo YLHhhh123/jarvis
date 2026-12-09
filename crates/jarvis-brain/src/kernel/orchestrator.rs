@@ -1100,7 +1100,21 @@ impl Orchestrator {
     ) -> Result<TurnOutcome> {
         let mut memories = extra_items;
         if let Some(backend) = &self.recall {
-            let recalled = self.recaller.recall_ranked(backend.as_ref(), user_text).await;
+            // 走 `try_recall_ranked_owned` 而不是 `recall_ranked(backend.as_ref())`：
+            // 前者带 panic 隔离（召回后端是插件代码，且跑在每轮必经路径上）。
+            // 错误在这里就地收敛成空结果 —— 与 `recall_ranked` 原语义一致：
+            // 记忆是加分项，不该让用户这句话发不出去。
+            let recalled = match self
+                .recaller
+                .try_recall_ranked_owned(backend.clone(), user_text.to_string())
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = %e, "召回失败（已降级为空结果，对话继续）");
+                    Vec::new()
+                }
+            };
             memories.extend(recalled);
         }
         debug!(

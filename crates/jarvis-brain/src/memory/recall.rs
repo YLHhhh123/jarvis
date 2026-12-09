@@ -462,6 +462,58 @@ impl Recaller {
         Ok(self.rank(candidates))
     }
 
+    /// 同 [`Self::try_recall_ranked`]，但收 `Arc` —— 这样才能做 panic 隔离。
+    ///
+    /// # 为什么需要单独的 `Arc` 版本
+    ///
+    /// panic 隔离靠「把 Future 丢进独立 task」实现（见
+    /// [`crate::plugin::guard`] 的模块文档），而那要求 Future 是 `'static`。
+    /// `&dyn RecallBackend` 是借用，活不过 spawn；`Arc` 可以。
+    ///
+    /// # 为什么 `query` 也变成 owned
+    ///
+    /// 同一个理由。`String` 的克隆代价在一条 SQL/向量检索面前可忽略。
+    pub async fn try_recall_ranked_owned(
+        &self,
+        backend: Arc<dyn RecallBackend>,
+        query: String,
+    ) -> Result<Vec<MemoryItem>> {
+        if query.trim().is_empty() || self.config.limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let want = self
+            .config
+            .limit
+            .saturating_mul(CANDIDATE_OVERFETCH)
+            .max(self.config.limit)
+            .min(MAX_CANDIDATES);
+
+        // 防护：召回后端是插件代码（向量库客户端、自定义实现）。
+        //
+        // # 为什么召回也值得防护
+        //
+        // 它跑在**每轮对话的必经路径**上。一个 recall 实现里的 panic
+        // 会让「用户说任何话都回不出东西」—— 而根因在记忆模块，
+        // 日志里却看不出关联。
+        let candidates = match crate::plugin::guard::guard_async("recall-backend", async move {
+            backend.recall(&query, want).await
+        })
+        .await
+        {
+            Ok(r) => r?,
+            Err(p) => {
+                // panic 按「后端错误」处理 —— 与真实的 recall 失败同一条路：
+                // 上层 `recall_ranked` 会把它收敛成空结果 + warn。
+                return Err(crate::error::BrainError::Orchestration(format!(
+                    "召回后端崩溃：{}（按召回失败处理，对话继续）",
+                    p.message
+                )));
+            }
+        };
+        Ok(self.rank(candidates))
+    }
+
     /// 对话主路径的召回入口：**后端失败 → 空结果 + 告警，绝不传播错误**。
     ///
     /// 这个签名是刻意的（返回 `Vec` 而不是 `Result`）：

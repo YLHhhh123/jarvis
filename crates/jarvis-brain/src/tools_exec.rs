@@ -578,7 +578,42 @@ impl ToolDispatcher {
         for h in &self.handlers {
             if h.handles().iter().any(|name| *name == call.tool) {
                 debug!(tool = %call.tool, "内部工具分发命中");
-                return h.handle(call).await;
+                // 防护：handler 是插件代码，一个 panic 不该让整轮对话消失。
+                //
+                // # 为什么这里最需要防护
+                //
+                // 工具执行器是**用户插件最常见的入口** —— 装一个第三方工具
+                // 就是写一个 handler。越界、unwrap 失败、协议解析错误，
+                // 都在这里发生。
+                //
+                // # 为什么把 call 和 handler 都 clone 进去
+                //
+                // `guard_async` 要求 `'static`（Future 要丢进独立 task）。
+                // `ToolCall` 是几个 String，克隆代价可忽略；handler 是 `Arc`。
+                //
+                // # 为什么 panic 之后返回 `Delegate` 而不是 `Failed`
+                //
+                // `Delegate` 的语义是「没有 handler 认领，交给执行部」——
+                // 那会让上层去执行一个已经被插件认领过的工具，结果不可预测。
+                // 所以返回一个明确的失败，并说清是「插件崩了」而不是「工具不存在」。
+                let h = Arc::clone(h);
+                let call_owned = call.clone();
+                let tool_name = call.tool.clone();
+                match crate::plugin::guard::guard_async("tool-handler", async move {
+                    h.handle(&call_owned).await
+                })
+                .await
+                {
+                    Ok(outcome) => return outcome,
+                    Err(p) => {
+                        return ToolOutcome::Failed(format!(
+                            "工具 `{tool_name}` 的插件崩了：{}。\
+                             这是插件自身的缺陷（不是工具不存在，也不是参数错误）。\
+                             换一种方式完成，或让用户检查这个工具的实现。",
+                            p.message
+                        ));
+                    }
+                }
             }
         }
         debug!(tool = %call.tool, "没有内部 handler 认领，交回上层");
@@ -1515,5 +1550,90 @@ mod store_tests {
             }
             other => panic!("应为 Text，实际 {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // handler panic 隔离
+    // -----------------------------------------------------------------------
+
+    /// 会 panic 的 handler。用来验证工具分发的防护。
+    struct PanicHandler;
+
+    #[async_trait::async_trait]
+    impl InternalToolHandler for PanicHandler {
+        async fn handle(&self, _call: &ToolCall) -> ToolOutcome {
+            panic!("handler 故意的崩溃");
+        }
+        fn handles(&self) -> &[&str] {
+            &["boom"]
+        }
+    }
+
+    /// handler panic 之后：返回明确的 Failed，**不是 Delegate**。
+    ///
+    /// # 为什么不能是 Delegate
+    ///
+    /// `Delegate` 的语义是「没有 handler 认领，交给执行部」。
+    /// 但这里已经被认领过了 —— 交给执行部会去执行一个不该执行的命令，
+    /// 结果不可预测。必须是「失败」，而且要说服模型别重试。
+    #[tokio::test]
+    async fn handler_panic_becomes_failed_not_delegate() {
+        crate::plugin::guard::reset_panic_count();
+        let d = ToolDispatcher::new().with(Arc::new(PanicHandler));
+        let call = ToolCall {
+            tool: "boom".into(),
+            args: std::collections::HashMap::new(),
+        };
+        let out = d.dispatch(&call).await;
+        match out {
+            ToolOutcome::Failed(msg) => {
+                assert!(msg.contains("boom"), "要说清是哪个工具: {msg}");
+                assert!(
+                    msg.contains("插件") || msg.contains("崩"),
+                    "要说清这是插件缺陷: {msg}"
+                );
+            }
+            other => panic!("应该是 Failed，实际是 {other:?}"),
+        }
+        assert!(
+            crate::plugin::guard::total_panics() > 0,
+            "panic 计数该增加"
+        );
+    }
+
+    /// panic 之后**别的 handler 照常工作**。
+    #[tokio::test]
+    async fn other_handlers_still_work_after_one_panics() {
+        // 一个认领 "boom" 的坏 handler + 一个认领 "ok" 的好 handler
+        struct GoodHandler;
+        #[async_trait::async_trait]
+        impl InternalToolHandler for GoodHandler {
+            async fn handle(&self, _c: &ToolCall) -> ToolOutcome {
+                ToolOutcome::Text("好".into())
+            }
+            fn handles(&self) -> &[&str] {
+                &["ok"]
+            }
+        }
+
+        let d = ToolDispatcher::new()
+            .with(Arc::new(PanicHandler))
+            .with(Arc::new(GoodHandler));
+
+        // 先让坏的崩一次
+        let bad_call = ToolCall {
+            tool: "boom".into(),
+            args: Default::default(),
+        };
+        let bad_out = d.dispatch(&bad_call).await;
+        assert!(matches!(bad_out, ToolOutcome::Failed(_)));
+
+        // 好的照常
+        let good_call = ToolCall {
+            tool: "ok".into(),
+            args: Default::default(),
+        };
+        let good_out = d.dispatch(&good_call).await;
+        assert!(matches!(good_out, ToolOutcome::Text(t) if t == "好"));
     }
 }
