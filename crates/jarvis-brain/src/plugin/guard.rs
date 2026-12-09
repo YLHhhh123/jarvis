@@ -345,6 +345,22 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    /// 串行锁：碰全局计数器 / 全局熔断表的测试必须互斥。
+    ///
+    /// # 为什么需要它
+    ///
+    /// `PANIC_COUNT` 与 `BREAKERS` 都是**进程级**全局状态（那是刻意的设计：
+    /// 熔断状态必须跨调用共享，否则每次调用都是新状态，熔断就没意义）。
+    ///
+    /// 但测试并行跑时，一个测试的 `reset_panic_count()` 会把另一个
+    /// 正在累加的计数器清零 —— 症状是「单独跑绿、一起跑偶发红」，
+    /// 这类失败最难查，因为它不可复现。
+    ///
+    /// 解法：给这些测试一把互斥锁。`tokio::sync::Mutex` 而不是
+    /// `std::sync::Mutex`，因为测试是 `#[tokio::test]`，持有
+    /// std 的 guard 跨 await 会让 future 变 `!Send`。
+    static GLOBAL_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn normal_future_passes_through() {
         let r = guard_async("ok-plugin", async { 42 }).await;
@@ -353,6 +369,7 @@ mod tests {
 
     #[tokio::test]
     async fn panicking_future_is_caught() {
+        let _guard = GLOBAL_STATE_LOCK.lock().await;
         reset_panic_count();
         let before = total_panics();
         let r = guard_async::<_, ()>("bad-plugin", async {
@@ -380,6 +397,7 @@ mod tests {
     #[tokio::test]
     async fn panic_does_not_kill_the_runtime() {
         // 最关键的一条：崩了之后同一运行时还能继续干活。
+        let _guard = GLOBAL_STATE_LOCK.lock().await;
         reset_panic_count();
         let _ = guard_async::<_, ()>("boom", async { panic!("x") }).await;
 
@@ -399,6 +417,9 @@ mod tests {
     #[test]
     fn guard_sync_catches_panic() {
         // 用独立 label，避免与其他测试的熔断状态互相干扰。
+        // 加阻塞锁：这条测试读全局 panic 计数的相对增量，
+        // 别的测试重置计数器会让断言失败。
+        let _guard = GLOBAL_STATE_LOCK.blocking_lock();
         let label = "sync-bad-isolated";
         reset_breaker(label);
         let before = total_panics();
@@ -440,6 +461,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_panics_are_all_counted() {
+        let _guard = GLOBAL_STATE_LOCK.lock().await;
         // 并发 panic 不该丢计数。
         reset_panic_count();
         let mut hs = Vec::new();
@@ -467,6 +489,7 @@ mod tests {
     /// 连续崩到阈值 → 熔断，之后**不再 spawn**（直接拒绝）。
     #[tokio::test]
     async fn consecutive_failures_open_the_breaker() {
+        let _guard = GLOBAL_STATE_LOCK.lock().await;
         reset_panic_count();
         let label = "breaker-test-a";
 
@@ -499,6 +522,7 @@ mod tests {
     /// 用一个计数器证明那个 Future 压根没被 poll。
     #[tokio::test]
     async fn broken_breaker_does_not_run_the_future() {
+        let _guard = GLOBAL_STATE_LOCK.lock().await;
         reset_panic_count();
         let label = "breaker-test-b";
 
@@ -528,6 +552,7 @@ mod tests {
     /// 成功一次就把连续失败清零 —— 阈值判的是「连续」，不是「累计」。
     #[tokio::test]
     async fn success_resets_consecutive_count() {
+        let _guard = GLOBAL_STATE_LOCK.lock().await;
         reset_panic_count();
         let label = "breaker-test-c";
 
@@ -549,6 +574,7 @@ mod tests {
     /// 不同插件互不影响。
     #[tokio::test]
     async fn breakers_are_per_plugin() {
+        let _guard = GLOBAL_STATE_LOCK.lock().await;
         reset_panic_count();
         let bad = "breaker-test-bad";
         let good = "breaker-test-good";
@@ -566,8 +592,15 @@ mod tests {
     }
 
     /// sync 版也熔断。
+    ///
+    /// # 为什么用阻塞锁而不是 await
+    ///
+    /// 这是 `#[test]` 不是 `#[tokio::test]`，没有异步运行时可用。
+    /// 用 `blocking_lock()` 拿同一把锁 —— 语义一致（互斥），
+    /// 只是等待方式不同。
     #[test]
     fn guard_sync_also_opens_breaker() {
+        let _guard = GLOBAL_STATE_LOCK.blocking_lock();
         reset_panic_count();
         let label = "breaker-test-sync";
         for _ in 0..BREAKER_THRESHOLD {
@@ -581,13 +614,32 @@ mod tests {
     }
 
     /// broken_plugins 能列出全部已熔断的。
+    ///
+    /// # 为什么不用 `reset_panic_count()`
+    ///
+    /// 那个函数重置的是**全局**计数器。测试并行跑时，
+    /// 别的测试正在累加它 —— 重置会让它们的断言（「计数要增加」）失败。
+    ///
+    /// 这条测试其实**不需要**重置计数：它验的是
+    /// 「熔断后 broken_plugins 能列出来」，与 panic 总数无关。
+    /// 早先那行是多余的，去掉之后并行跑就稳了。
+    ///
+    /// # 为什么要用独有的 label
+    ///
+    /// `bp-x` / `bp-y` 只在这条测试里出现。若与别的测试共用 label，
+    /// 对方的 `reset_breaker` 会把我们的熔断状态清掉，
+    /// 断言就会随机失败 —— 这类「偶尔红一次」最难查。
     #[test]
     fn broken_plugins_lists_them() {
-        reset_panic_count();
         for name in ["bp-x", "bp-y"] {
+            // 先清一遍：万一上一轮（或别的用例）留下了状态
+            reset_breaker(name);
             for _ in 0..BREAKER_THRESHOLD {
                 let _ = guard_sync::<_, ()>(name, || panic!("x"));
             }
+            // 确认真的熔断了 —— 否则下面的断言失败会分不清是
+            // 「broken_plugins 有问题」还是「熔断没触发」
+            assert!(is_broken(name), "{name} 应当已熔断");
         }
         let list = broken_plugins();
         assert!(list.contains(&"bp-x".to_string()), "{list:?}");

@@ -49,6 +49,7 @@ use crate::Frame;
 pub mod endpoint;
 pub mod registry;
 pub mod stdio;
+pub mod stdio_generic;
 pub mod tcp;
 
 pub use endpoint::{TransportEndpoint, ENDPOINT_FORMS};
@@ -120,13 +121,22 @@ pub type Result<T> = std::result::Result<T, TransportError>;
 ///
 /// 分帧方式由实现决定（stdio/tcp 都用 JSON Lines），但**契约不暴露分帧细节** ——
 /// 上层不该关心换行符还是长度前缀。
+///
+/// # 泛型参数 `F`
+///
+/// 原本这个 trait 硬绑定 `Frame`（执行部协议）。加泛型是为了让
+/// **插件协议**（`plugin::PluginFrame`）也能复用同一套分帧与管道代码 ——
+/// 两者都是 JSON Lines，分帧逻辑一字不差，只是负载类型不同。
+///
+/// 默认参数 `F = Frame` 保证所有现有用法（`Arc<dyn FrameTransport>`）
+/// 一个字都不用改。
 #[async_trait]
-pub trait FrameTransport: Send + Sync {
+pub trait FrameTransport<F = Frame>: Send + Sync {
     /// 发一帧。
     ///
     /// 实现必须做到「要么整帧送达，要么报错」，不能出现半帧 ——
     /// 一旦半帧落地，对端的行解析器会把后续帧全读歪。
-    async fn send(&self, frame: &Frame) -> Result<()>;
+    async fn send(&self, frame: &F) -> Result<()>;
 
     /// 收一帧。
     ///
@@ -139,7 +149,7 @@ pub trait FrameTransport: Send + Sync {
     ///
     /// 把两者混成一个 `Err`，日志里就只剩「读失败」，运维得翻代码才知道
     /// 是正常退出还是网线被拔。这类区分一旦丢掉就再也补不回来。
-    async fn recv(&self) -> Result<Option<Frame>>;
+    async fn recv(&self) -> Result<Option<F>>;
 
     /// 关闭传输。**幂等**：重复调用必须成功（第二次什么都不做）。
     ///

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub mod audio_b64;
+pub mod plugin;
 pub mod stage;
 pub mod transport;
 

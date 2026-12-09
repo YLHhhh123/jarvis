@@ -49,6 +49,7 @@ pub mod registry;
 ///
 /// 见模块文档：坏插件不该让整个决策部停摆。
 pub mod guard;
+pub mod remote;
 /// 运行中任务对插件的引用登记（卸载保护的基础）。
 pub mod active_turns;
 /// 插件启停的热切换（任务边界同步）。

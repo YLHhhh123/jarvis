@@ -244,11 +244,13 @@ pub async fn serve_with(
     //
     // `with_llm` 必须在 `with_config` 之前：后者按当时的 `llm` 组装
     // `LiveTargets`，反过来调的话钩子是空的，`llm.model` 会一直报需要重启。
-    let brain = Arc::new(
-        BrainHandle::new(deps, sessions.clone())
-            .with_llm(llm)
-            .with_config(cfg, config_path.clone()),
-    );
+    // 隔离模式下 `llm` 是 `None` —— 那时没有进程内客户端可挂，
+    // 热重载 `[llm]` 那几个字段会归到 needs_restart（这是预期行为）。
+    let mut brain_builder = BrainHandle::new(deps, sessions.clone());
+    if let Some(client) = llm {
+        brain_builder = brain_builder.with_llm(client);
+    }
+    let brain = Arc::new(brain_builder.with_config(cfg, config_path.clone()));
 
     let janitor = sessions;
     let reaper = tokio::spawn(async move {

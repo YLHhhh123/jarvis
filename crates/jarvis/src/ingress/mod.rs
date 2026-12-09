@@ -230,7 +230,9 @@ impl BrainHandle {
             config_path: None,
             adapters: Arc::new(crate::adapter_registry::AdapterRegistry::new()),
             links: Arc::new(std::sync::RwLock::new(Vec::new())),
-            llm: Some(llm),
+            // `assembled.llm` 已经是 `Option`（隔离模式下是 `None`），
+            // 直接传下去而不是再包一层 `Some` —— 那会变成 Option<Option<..>>。
+            llm,
         }
     }
 

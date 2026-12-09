@@ -37,6 +37,7 @@ mod link_api;
 mod link_gates;
 mod openai_compat;
 mod persona_cmd;
+mod plugin_host;
 mod server_mode;
 
 use std::path::PathBuf;
@@ -169,6 +170,18 @@ enum Mode {
         /// 工作目录
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
+    },
+    /// 插件宿主进程：把 ChatProvider 跑在独立进程里
+    ///
+    /// 由决策部通过 `--plugin-host` 起，不该手工调用。
+    /// 存在理由：`abort()` 防不住，只有独立进程能隔离。
+    PluginHost {
+        /// 加载哪个 provider（mock / openai）
+        #[arg(long, default_value = "mock")]
+        provider: String,
+        /// 宿主标识（写进 Ready 帧，日志定位用）
+        #[arg(long, default_value = "host-1")]
+        host_id: String,
     },
     /// 人格管理：导入 / 查看 / 列出 / 删除核心人格
     Persona {
@@ -314,6 +327,11 @@ async fn main() -> Result<()> {
         Mode::Wired => run_wired(data_dir).await,
         Mode::Doctor => run_doctor(&cfg, config_path.as_deref(), data_dir).await,
         Mode::Chat { cwd } => run_chat(&cfg, cwd).await,
+        Mode::PluginHost { provider, host_id } => {
+            plugin_host::run(plugin_host::HostConfig { provider, host_id })
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
         Mode::Persona { action } => run_persona(&cfg, action),
         Mode::Serve { bind, cwd } => run_serve(&cfg, data_dir, bind, cwd, config_path).await,
         Mode::Index { action } => run_index(&cfg, data_dir, action).await,

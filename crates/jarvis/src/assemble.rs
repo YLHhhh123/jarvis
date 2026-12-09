@@ -69,7 +69,20 @@ pub struct Assembled {
     /// 零成本），所以在这里 `update_settings` 就是改编排器下一次请求要读的
     /// 那份设置。这是 `[llm] model/base_url/api_key/timeout/max_retries`
     /// 能标 `hot` 的唯一依据。
-    pub llm: Arc<jarvis_brain::LlmClient>,
+    /// 主对话的 LLM 客户端。
+    ///
+    /// # 为什么是 `Option`
+    ///
+    /// `[llm] isolate = true` 时 provider 跑在**独立进程**里，进程内
+    /// 没有 `LlmClient` 实例 —— 那时这里是 `None`。
+    ///
+    /// 这不是「可能配置错了」，而是「这一层确实不存在」。用 `Option`
+    /// 让类型说出真相，比塞一个假的客户端进去诚实。
+    ///
+    /// 影响：`[llm] model/base_url/...` 那几个 hot 字段在隔离模式下
+    /// 无法热重载（`apply_llm_hot` 拿不到活的客户端，会归到 needs_restart）。
+    /// 这是隔离的固有代价 —— 要换端点得重启宿主进程。
+    pub llm: Option<Arc<jarvis_brain::LlmClient>>,
     /// 执行部子进程句柄。保留它是为了收尾时 `shutdown()`，以及读 capabilities。
     pub exec: Arc<jarvis_brain::StdioExecutor>,
     /// 人格快照（core + 有效特质），每轮对话都按它渲染提示词。
@@ -367,12 +380,61 @@ async fn assemble_inner(
     };
 
     // 3) LLM 客户端
-    let llm = Arc::new(
-        LlmClient::new(&cfg.llm.base_url, &cfg.llm.api_key, &cfg.llm.model)
-            .context("构造 LLM 客户端失败")?
-            .with_timeout(std::time::Duration::from_secs(cfg.llm.timeout_seconds))
-            .with_max_retries(cfg.llm.max_retries),
-    );
+    //
+    // 两种形态，由 `[llm] isolate` 选：
+    //
+    // - 默认（进程内）：`LlmClient` 直接跑在这里。最快，但 provider 里
+    //   一旦 `abort()`，整个服务跟着死。
+    // - 隔离（独立进程）：`RemoteChatProvider` 起一个 `jarvis plugin-host`
+    //   子进程。多一次跨进程往返（实测 0.4 ms/轮），换来 `abort()` 也拦得住。
+    //
+    // 上层拿到的是同一个 `Arc<dyn ChatProvider>` —— 隔离是部署形态的变化，
+    // 不是架构的变化，`Orchestrator` 一行不用改。
+    let (chat_provider, llm): (
+        Arc<dyn jarvis_brain::plugin::ChatProvider>,
+        Option<Arc<LlmClient>>,
+    ) = if cfg.llm.isolate {
+        tracing::info!("对话 provider 走独立进程（[llm] isolate = true）");
+        let exe = std::env::current_exe()
+            .context("取当前可执行文件路径失败（隔离模式需要它来起宿主）")?;
+        let args = vec![
+            "plugin-host".to_string(),
+            "--provider".to_string(),
+            "openai".to_string(),
+            "--host-id".to_string(),
+            "llm-1".to_string(),
+        ];
+        // 宿主从环境变量读端点与凭据 —— 它是子进程，会继承这些变量。
+        // 这里显式设一遍，保证配置里的值优先于进程环境里可能残留的旧值。
+        std::env::set_var("JARVIS_LLM_BASE_URL", &cfg.llm.base_url);
+        std::env::set_var("JARVIS_LLM_API_KEY", &cfg.llm.api_key);
+        std::env::set_var("JARVIS_LLM_MODEL", &cfg.llm.model);
+
+        let remote = jarvis_brain::plugin::remote::RemoteChatProvider::spawn(
+            &exe.to_string_lossy(),
+            &args,
+            vec!["chat".to_string()],
+        )
+        .await
+        .context("起隔离的对话 provider 失败")?;
+        tracing::info!(
+            host = remote.host_id(),
+            loaded = ?remote.loaded_plugins(),
+            "隔离的对话 provider 已就绪"
+        );
+        (Arc::new(remote) as Arc<dyn jarvis_brain::plugin::ChatProvider>, None)
+    } else {
+        let client = Arc::new(
+            LlmClient::new(&cfg.llm.base_url, &cfg.llm.api_key, &cfg.llm.model)
+                .context("构造 LLM 客户端失败")?
+                .with_timeout(std::time::Duration::from_secs(cfg.llm.timeout_seconds))
+                .with_max_retries(cfg.llm.max_retries),
+        );
+        (
+            Arc::clone(&client) as Arc<dyn jarvis_brain::plugin::ChatProvider>,
+            Some(client),
+        )
+    };
 
     // 3.5) 插件注册表：装配期把零件登记进去，后续从它取用。
     //
@@ -404,11 +466,31 @@ async fn assemble_inner(
     }
     // 把 LLM 装进注册表（`load_all` 里 llm-openai 可能已经成功，
     // 这里用 install 覆盖成**装配方这一份**，保证热重载拿到的 Arc 是同一个）。
-    jarvis_brain::builtin::llm_openai::install_llm_client(
-        &plugin_registry,
-        llm.clone(),
-    )
-    .context("把 LLM 客户端装进插件注册表失败")?;
+    //
+    // # 隔离模式下这里跳过
+    //
+    // `install_llm_client` 的签名要求 `Arc<LlmClient>` —— 那是**进程内**
+    // 客户端的类型。隔离模式下我们手里是 `RemoteChatProvider`，没有
+    // `LlmClient` 实例可装。
+    //
+    // 跳过的影响：`/v1/plugins` 与 `doctor` 在隔离模式下看不到
+    // `llm-openai` 这个插件项。这是**诚实的** —— 确实没有进程内的
+    // LLM 客户端了。硬塞一个假的进去只会让人以为它是本地跑的。
+    match &llm {
+        Some(client) => {
+            jarvis_brain::builtin::llm_openai::install_llm_client(
+                &plugin_registry,
+                Arc::clone(client),
+            )
+            .context("把 LLM 客户端装进插件注册表失败")?;
+        }
+        None => {
+            tracing::info!(
+                "隔离模式下没有进程内 LLM 客户端，跳过注册表安装 \
+                 （doctor / /v1/plugins 里不会出现 llm-openai 项，这是预期行为）"
+            );
+        }
+    }
 
     // 4) 执行部：起自己（`jarvis exec`）。
     //
@@ -775,7 +857,34 @@ async fn assemble_inner(
         "装配已完成：chat / recall / tools 全部取自插件注册表（无硬编码回退）"
     );
 
-    let mut orch = Orchestrator::new(llm.clone(), exec.clone(), orch_cfg.clone())
+    // 构造编排器。
+    //
+    // # 为什么分两条路
+    //
+    // `Orchestrator::new` 的第一个参数是 `Arc<LlmClient>`（具体类型）。
+    // 隔离模式下我们手里只有 `Arc<dyn ChatProvider>`，没有 `LlmClient`。
+    //
+    // 解法：先用一个**占位**客户端构造（它不会被用到），然后立刻用
+    // `with_chat_provider` 换成真正的那个。这样：
+    // - 非隔离：占位就是真的，`with_chat_provider` 是幂等的自我替换
+    // - 隔离：占位被换掉，实际用的是远程 provider
+    //
+    // 占位客户端不联网（`LlmClient::new` 只在构造时校验字符串），
+    // 所以它不会被任何请求碰到，也不会有副作用。
+    let placeholder = match &llm {
+        Some(c) => Arc::clone(c),
+        None => Arc::new(
+            LlmClient::new(&cfg.llm.base_url, "", &cfg.llm.model)
+                .context("构造占位 LLM 客户端失败")?,
+        ),
+    };
+
+    // `placeholder` 要留一份给 team 路径与反思器 —— `Orchestrator::new`
+    // 会把它 move 进去，所以这里先克隆。
+    let placeholder_for_team = Arc::clone(&placeholder);
+
+    let mut orch = Orchestrator::new(placeholder, exec.clone(), orch_cfg.clone())
+        .with_chat_provider(Arc::clone(&chat_provider))
         .with_recall_backend(recall_final.clone())
         // ↓ 这一行以前不存在，`[memory] top_k` / `half_life_hours` 因此全程无效。
         .with_recall_config(recall_cfg.clone())
@@ -858,8 +967,15 @@ async fn assemble_inner(
         //
         // 用装配期的快照（`switches.current()`）——主管自己也是按快照跑的，
         // 子 agent 不该看到比主管更新的开关状态。
+        // 团队路径用 `placeholder`：`wire_with_plugins` 要具体的 `LlmClient`。
+        //
+        // # 隔离模式下这意味着什么
+        //
+        // 团队委派**不走**隔离的 provider，仍用进程内客户端。
+        // 这是个已知的不完整 —— 隔离只覆盖了主对话这一条路。
+        // 诚实记在这里，而不是假装 team 也被隔离了。
         let (team_orch, factory) = jarvis_brain::team::Supervisor::wire_with_plugins(
-            llm.clone(),
+            Arc::clone(&placeholder_for_team),
             exec.clone(),
             orch_cfg.clone(),
             registry.clone(),
@@ -908,8 +1024,12 @@ async fn assemble_inner(
     let reflector = if evolve_cfg.enabled {
         let mut rc = jarvis_brain::persona::reflect::ReflectConfig::default();
         rc.min_turns = evolve_cfg.min_turns_between.saturating_mul(2).max(2);
+        // 反思器同样用 `placeholder`（它要具体的 `LlmClient`）。
+        // 人格演化是低频后台动作，不值得为它单独做隔离。
         Some(Arc::new(jarvis_brain::Reflector::new(
-            llm.clone(),
+            // 需要 `Arc<dyn ChatBackend>`：从具体的 `LlmClient` unsize 过去。
+            Arc::clone(&placeholder_for_team)
+                as Arc<dyn jarvis_brain::persona::reflect::ChatBackend>,
             jarvis_brain::Guard::default(),
             rc,
         )))

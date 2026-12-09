@@ -141,6 +141,23 @@ pub struct LlmSection {
     pub temperature: f32,
     /// 单次输出上限。
     pub max_tokens: u32,
+    /// 是否把对话 provider 跑在**独立进程**里。
+    ///
+    /// # 默认关闭的理由
+    ///
+    /// 进程隔离能拦住 `abort()`（`catch_unwind` 和 `tokio::spawn` 都拦不住
+    /// 进程级终止），代价是每次调用多一次跨进程往返。
+    ///
+    /// 实测数据（`examples/isolation_cost.rs`）：非流式 0.4 ms/轮，
+    /// 占 LLM 延迟的 0.05% —— 完全可以接受。但它仍然是**额外**的一层，
+    /// 默认该保持最简形态。需要时显式打开。
+    ///
+    /// # 什么时候该打开
+    ///
+    /// - provider 是第三方 / 不可信代码
+    /// - 需要「插件崩了服务不倒」的强保证
+    /// - 多版本 provider 并行（自迭代场景）
+    pub isolate: bool,
 }
 
 impl Default for LlmSection {
@@ -154,6 +171,8 @@ impl Default for LlmSection {
             max_retries: 2,
             temperature: 0.7,
             max_tokens: 4096,
+            // 默认不隔离：保持最简形态，需要时显式打开。
+            isolate: false,
         }
     }
 }
