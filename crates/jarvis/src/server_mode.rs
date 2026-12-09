@@ -140,6 +140,13 @@ pub struct Deps {
     pub team: Option<Arc<jarvis_brain::team::Supervisor>>,
     /// 团队装配摘要（`/v1/health` 用它回报，让适配器一眼看到团队组成）。
     pub team_summary: Option<String>,
+    /// 插件层的健康状态（隔离形态、宿主死活）。
+    ///
+    /// # 为什么它必须是 `Deps` 的字段而不是 `health()` 里现算
+    ///
+    /// 「隔离开没开」是**装配期的事实** —— 打开之后进程内就没有
+    /// `LlmClient` 了，这件事不能靠运行时推断。`health()` 只负责读。
+    pub plugin_health: crate::plugin_health::PluginHealthState,
     /// 定时任务调度器的插座。
     ///
     /// # 为什么是「插座」而不是 `Option<Arc<Scheduler>>`
@@ -191,6 +198,7 @@ impl Deps {
             persona_id,
             applied: a.applied,
             openai: Arc::new(crate::openai_compat::CompatState::from_config(cfg)),
+            plugin_health: a.plugin_health,
             team: a.team,
             team_summary: a.team_summary,
             // 装配期只是建一个空插座；调度器由入口在拿到 data_dir 与
@@ -578,6 +586,14 @@ struct HealthResponse {
     /// 而「团队开了没有、有哪几个智能体」是排查「为什么它没有分诊」的第一问。
     #[serde(skip_serializing_if = "Option::is_none")]
     team: Option<String>,
+    /// 插件层健康：panic 计数、熔断列表、隔离形态。
+    ///
+    /// # 为什么这些必须报出来
+    ///
+    /// 崩溃防护做了三层，但此前**没有任何出口能看见它们的实际状态**：
+    /// 插件崩了 10 次日志里有、熔断之后调用全被拒但从外部看只是「变慢了」、
+    /// 隔离开没开只能翻配置。这三件事都该在一个 GET 里看到。
+    plugins: crate::ingress::PluginHealth,
     /// 已注册且在线的适配器。
     ///
     /// # 为什么是 `Option` 而不是空数组
@@ -1514,6 +1530,7 @@ async fn handle_health(State(st): State<AppState>) -> Json<HealthResponse> {
         exec_max_concurrent: h.exec_max_concurrent,
         exec_shells: h.exec_shells,
         team: h.team,
+        plugins: h.plugins,
         // 只有**在线**的进 health：过期的条目在界面上等于不存在，
         // 报出来会让前端重新画一个「幽灵节点」。
         adapters: Some(
@@ -1909,6 +1926,8 @@ pub(crate) mod tests {
             }),
             team: None,
             team_summary: None,
+            // 默认进程内形态（隔离开关为 false 时就是这个）。
+            plugin_health: crate::plugin_health::PluginHealthState::in_process(),
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,
@@ -2528,6 +2547,8 @@ pub(crate) mod tests {
             // 正是「不配 [team] 时行为不变」在测试里的落点。
             team: None,
             team_summary: None,
+            // 默认进程内形态（隔离开关为 false 时就是这个）。
+            plugin_health: crate::plugin_health::PluginHealthState::in_process(),
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,
@@ -2659,6 +2680,8 @@ pub(crate) mod tests {
             }),
             team: Some(Arc::new(sup)),
             team_summary: Some("已启用，max_delegations=3，智能体：coder / researcher / ops".to_string()),
+            // 默认进程内形态（隔离开关为 false 时就是这个）。
+            plugin_health: crate::plugin_health::PluginHealthState::in_process(),
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,
@@ -3715,6 +3738,8 @@ pub(crate) mod tests {
             }),
             team: None,
             team_summary: None,
+            // 默认进程内形态（隔离开关为 false 时就是这个）。
+            plugin_health: crate::plugin_health::PluginHealthState::in_process(),
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,

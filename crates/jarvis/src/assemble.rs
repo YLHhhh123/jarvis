@@ -57,6 +57,11 @@ pub struct Assembled {
     /// 「运行期实际在用哪些插件」的唯一真相。带出来让 `/v1/health`
     /// 与 `doctor` 报的是同一份，而不是各自再扫一遍配置。
     pub plugins: Arc<jarvis_brain::plugin::PluginRegistry>,
+    /// 插件层的健康状态（隔离形态、宿主死活）。
+    ///
+    /// 与 `plugins` 分开：那个是「装了哪些插件」，这个是「防护机制现在
+    /// 什么状态」。混在一起会让调用方以为它们是一件事。
+    pub plugin_health: crate::plugin_health::PluginHealthState,
     /// 主对话的 LLM 客户端**本体**。
     ///
     /// # 为什么已经有了 `orch` 还要单独留一份
@@ -390,6 +395,9 @@ async fn assemble_inner(
     //
     // 上层拿到的是同一个 `Arc<dyn ChatProvider>` —— 隔离是部署形态的变化，
     // 不是架构的变化，`Orchestrator` 一行不用改。
+    // 插件健康状态：默认「进程内」，隔离分支会覆盖它。
+    let mut plugin_health = crate::plugin_health::PluginHealthState::in_process();
+
     let (chat_provider, llm): (
         Arc<dyn jarvis_brain::plugin::ChatProvider>,
         Option<Arc<LlmClient>>,
@@ -421,6 +429,14 @@ async fn assemble_inner(
             host = remote.host_id(),
             loaded = ?remote.loaded_plugins(),
             "隔离的对话 provider 已就绪"
+        );
+        // 把宿主的存活标记交出去，让 `/v1/health` 能看到真实状态。
+        //
+        // 注意是 `death_flag()` 交出的**同一个 Arc**，不是快照值 ——
+        // 快照会让宿主崩了之后健康检查还报「活着」。
+        plugin_health = crate::plugin_health::PluginHealthState::isolated(
+            remote.host_id().to_string(),
+            remote.death_flag(),
         );
         (Arc::new(remote) as Arc<dyn jarvis_brain::plugin::ChatProvider>, None)
     } else {
@@ -1052,6 +1068,7 @@ async fn assemble_inner(
     Ok(Assembled {
         switches,
         plugins: plugin_registry,
+        plugin_health,
         active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
         orch,
         // 与 `orch` 内部那个 `Arc<dyn ChatProvider>` 指向同一个对象。

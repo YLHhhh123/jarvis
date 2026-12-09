@@ -1893,6 +1893,8 @@ mod tests {
             openai: Arc::new(compat),
             team: None,
             team_summary: None,
+            // 默认进程内形态（隔离开关为 false 时就是这个）。
+            plugin_health: crate::plugin_health::PluginHealthState::in_process(),
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,

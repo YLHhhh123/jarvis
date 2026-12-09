@@ -36,7 +36,7 @@ use jarvis_brain::error::{BrainError, Result};
 use jarvis_brain::llm::Message;
 use jarvis_brain::plugin::ChatProvider;
 use jarvis_proto::plugin::{
-    ByeNotice, ChatError, ChatMessage, PluginFrame, PluginHello, PluginReady, PROTOCOL_VERSION,
+    ByeNotice, ChatError, PluginFrame, PluginReady, PROTOCOL_VERSION,
 };
 use jarvis_proto::transport::stdio_generic::StdioFrameTransport;
 use jarvis_proto::transport::FrameTransport;

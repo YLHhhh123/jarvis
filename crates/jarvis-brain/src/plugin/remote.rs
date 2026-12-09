@@ -244,6 +244,19 @@ impl RemoteChatProvider {
         self.dead.load(Ordering::Relaxed)
     }
 
+    /// 拿一份死亡标记的共享句柄。
+    ///
+    /// # 为什么要把内部的原子量交出去
+    ///
+    /// 健康检查要在**任意时刻**读「宿主还活着吗」。如果只给一个
+    /// `is_dead()` 的快照值，装配期读一次就定死了 —— 之后宿主崩掉，
+    /// `/v1/health` 还报「活着」，那比不报更糟。
+    ///
+    /// 交出去的是同一个 `Arc`，所以读到的永远是当前状态。
+    pub fn death_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dead)
+    }
+
     /// 宿主加载了哪些插件。
     pub fn loaded_plugins(&self) -> &[String] {
         &self.loaded

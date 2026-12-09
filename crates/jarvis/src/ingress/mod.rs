@@ -76,6 +76,45 @@ pub struct HealthInfo {
     pub exec_shells: Option<Vec<String>>,
     /// 团队装配摘要。`None` = 团队未启用。
     pub team: Option<String>,
+    /// 插件运行状况（panic 计数、熔断列表、隔离形态）。
+    ///
+    /// # 为什么要有它
+    ///
+    /// 崩溃防护做了三层（panic 隔离 / 熔断 / 进程隔离），但**没有任何
+    /// 出口能看见它们的实际状态**。结果是：
+    ///
+    /// - 插件崩了 10 次，日志里有，但运维 curl 一下什么都看不到
+    /// - 某个插件已经熔断（后续调用全被拒绝），从外部看只是「变慢了」
+    /// - 进程隔离开没开，只能去翻配置文件
+    ///
+    /// 这三件事都该在 `/v1/health` 里一眼看到。
+    pub plugins: PluginHealth,
+}
+
+/// 插件运行状况快照。
+///
+/// 单独建结构体而不是往 `HealthInfo` 里塞三个散字段：它们是一组
+/// 「插件层健康」的事实，打包之后前端可以整块渲染，也便于将来扩展。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PluginHealth {
+    /// 进程启动以来捕获的 panic 总数。
+    ///
+    /// 这是**累计**值，不是「当前有几个问题」。持续增长说明有插件在反复崩。
+    pub panics_total: u64,
+    /// 当前已熔断的插件 label 列表。
+    ///
+    /// 非空是**需要处理**的状态：这些插件的调用会被直接拒绝，
+    /// 直到 `reset_breaker` 或重启。列表里出现谁，谁的活就干不了了。
+    pub broken: Vec<String>,
+    /// 对话 provider 是否跑在独立进程里（`[llm] isolate`）。
+    pub isolated: bool,
+    /// 隔离模式下宿主进程的标识。非隔离时是 `None`。
+    pub host_id: Option<String>,
+    /// 隔离模式下宿主是否已经死了。
+    ///
+    /// `Some(true)` 是**告警**：宿主崩了，所有对话调用会快速失败。
+    /// 非隔离时是 `None`（这个概念不适用）。
+    pub host_dead: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +387,16 @@ impl BrainHandle {
                 .map(|e| e.capabilities().shells.clone())
                 .filter(|s| !s.is_empty()),
             team: d.team_summary.clone(),
+            plugins: PluginHealth {
+                // 这两个是**进程级全局**的实时值，每次读都现查 ——
+                // 缓存会让「刚刚崩的那一次」看不见。
+                panics_total: jarvis_brain::plugin::guard::total_panics(),
+                broken: jarvis_brain::plugin::guard::broken_plugins(),
+                // 隔离形态来自装配期，宿主死活来自共享的原子量。
+                isolated: d.plugin_health.is_isolated(),
+                host_id: d.plugin_health.host_id().map(|s| s.to_string()),
+                host_dead: d.plugin_health.host_dead(),
+            },
         }
     }
 
@@ -905,6 +954,110 @@ mod tests {
         assert!(h.team.is_none(), "未启用团队时不该有摘要");
     }
 
+    /// health 要报出插件层的真实状态，而不是一堆零。
+    ///
+    /// # 这条守的是什么
+    ///
+    /// 崩溃防护做了三层，但此前没有任何出口能看见它们的状态 ——
+    /// 「插件崩了 10 次」只有日志知道，「某个插件熔断了」从外部看
+    /// 只是「变慢了」。这条测试确认那些事实真的进了 health。
+    #[tokio::test]
+    async fn health_reports_plugin_layer() {
+        let (brain, _llm) = real_handle().await;
+        let h = brain.health().await;
+
+        // 测试默认进程内形态：不隔离、没有宿主概念。
+        assert!(!h.plugins.isolated, "测试 deps 是进程内形态");
+        assert!(h.plugins.host_id.is_none(), "非隔离时没有宿主 id");
+        assert!(
+            h.plugins.host_dead.is_none(),
+            "非隔离时「宿主死活」这个概念不适用"
+        );
+
+        // panic 计数是**进程级全局**的，测试并行跑时别人也会累加，
+        // 所以只能断言「是个数」，不能断言具体值。
+        let _ = h.plugins.panics_total;
+
+        // 熔断列表同理：别的测试可能留下状态。
+        // 这里只确认它是可读的（能拿到 Vec），不校验内容。
+        let _ = h.plugins.broken.len();
+    }
+
+    /// 熔断的插件必须出现在 health 里。
+    ///
+    /// # 为什么单独测这一条
+    ///
+    /// 「插件熔断了但没人知道」是最糟的运维状态：调用被拒绝，
+    /// 从外部看只是功能失效，而原因藏在进程内存里。
+    /// 报出来之后 `curl /v1/health` 就能定位。
+    #[tokio::test]
+    async fn broken_plugin_shows_up_in_health() {
+        // 用独有 label，避免与别的测试互相干扰。
+        let label = "health-test-broken";
+        jarvis_brain::plugin::guard::reset_breaker(label);
+
+        // 连续崩到阈值 → 熔断
+        for _ in 0..3 {
+            let _ = jarvis_brain::plugin::guard::guard_sync::<_, ()>(label, || {
+                panic!("故意崩")
+            });
+        }
+        assert!(
+            jarvis_brain::plugin::guard::is_broken(label),
+            "前提：应当已熔断"
+        );
+
+        let (brain, _llm) = real_handle().await;
+        let h = brain.health().await;
+        assert!(
+            h.plugins.broken.contains(&label.to_string()),
+            "熔断的插件必须出现在 health 里，实际: {:?}",
+            h.plugins.broken
+        );
+
+        jarvis_brain::plugin::guard::reset_breaker(label);
+    }
+
+    /// 隔离形态要如实报出宿主标识与死活。
+    ///
+    /// # 为什么用构造的 deps 而不是 `real_handle`
+    ///
+    /// `real_handle` 走的是进程内装配。要验隔离分支，得手工把
+    /// `plugin_health` 设成隔离形态 —— 这与真实装配用的是同一个
+    /// 构造函数，所以验的是同一条路径。
+    #[tokio::test]
+    async fn health_reports_isolation_state() {
+        let llm = crate::server_mode::tests::MockLlm::start().await;
+        let mut deps = crate::server_mode::tests::test_deps(&llm);
+
+        // 换成隔离形态，宿主标记共享
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deps_mut = Arc::get_mut(&mut deps).expect("此刻应当独占");
+        deps_mut.plugin_health =
+            crate::plugin_health::PluginHealthState::isolated("llm-1", Arc::clone(&dead));
+
+        let brain = Arc::new(BrainHandle::new(
+            deps,
+            Arc::new(Sessions::new(8, IDLE_TTL_MS)),
+        ));
+        let h = brain.health().await;
+
+        assert!(h.plugins.isolated, "应当报出隔离形态");
+        assert_eq!(h.plugins.host_id.as_deref(), Some("llm-1"));
+        assert_eq!(h.plugins.host_dead, Some(false), "宿主还活着");
+
+        // **关键**：宿主死后 health 必须立刻反映。
+        // 若装配期存的是快照值而不是共享 Arc，这里会失败 ——
+        // 那种「报活着其实已经死了」比不报更糟。
+        dead.store(true, std::sync::atomic::Ordering::Relaxed);
+        let h2 = brain.health().await;
+        assert_eq!(
+            h2.plugins.host_dead,
+            Some(true),
+            "共享标记，宿主死后 health 必须看到"
+        );
+    }
+
     #[tokio::test]
     async fn clear_session_returns_turn_count() {
         let (brain, _llm) = real_handle().await;
@@ -1103,6 +1256,8 @@ mod tests {
             }),
             team: None,
             team_summary: None,
+            // 默认进程内形态（隔离开关为 false 时就是这个）。
+            plugin_health: crate::plugin_health::PluginHealthState::in_process(),
             cron_slot: crate::cron::CronSlot::new(),
             kb: crate::kb_state::KbState::Disabled,
         })

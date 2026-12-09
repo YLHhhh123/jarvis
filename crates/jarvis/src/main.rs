@@ -37,6 +37,7 @@ mod link_api;
 mod link_gates;
 mod openai_compat;
 mod persona_cmd;
+mod plugin_health;
 mod plugin_host;
 mod server_mode;
 
@@ -1415,6 +1416,7 @@ async fn run_chat(cfg: &AppConfig, cwd: PathBuf) -> Result<()> {
         switches: _,
         active_turns: _,
         plugins: _,
+        plugin_health: _,
         orch,
         llm: _llm,
         exec,
