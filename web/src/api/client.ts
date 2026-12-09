@@ -391,6 +391,7 @@ export async function streamChatCompletion(
   let reply = ''
   let frames = 0
   let sawStop = false
+  let sawDone = false
   let jarvis: JarvisExt | null = null
 
   try {
@@ -411,6 +412,7 @@ export async function streamChatCompletion(
           const payload = line.slice(5).trim()
           if (!payload) continue
           if (payload === '[DONE]') {
+            sawDone = true
             stage('done')
             continue
           }
@@ -443,7 +445,17 @@ export async function streamChatCompletion(
 
   // 流意外断了但没见到收尾帧：如实补一个 verify，让时间线不卡在 run。
   if (!sawStop) stage('verify')
-  stage('done')
+
+  // # 为什么这里要判 sawDone
+  //
+  // `[DONE]` 帧出现时已经报过 `done` 了（见上面的分支）。无条件再报一次
+  // 会让同一次调用发出两个 `done` 事件。
+  //
+  // 现在的消费方（`markStage`）有「同名阶段只记第一次」的守卫，所以重复
+  // 暂时看不出问题。但那是消费方在替生产方兜底 —— 事件流本身应该诚实：
+  // 一个阶段在一个回合里只发生一次。重复事件会让将来任何「按事件计数」
+  // 或「按事件触发动作」的消费方出错，而那种错很难追到源头。
+  if (!sawDone) stage('done')
 
   pushLog({
     method,
