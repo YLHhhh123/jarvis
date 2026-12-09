@@ -7,6 +7,12 @@
 *.rlib
 *.rmeta
 
+# 前端
+node_modules/
+web/node_modules/
+web/dist/
+web/coverage/
+
 # Python
 __pycache__/
 *.py[cod]

@@ -92,7 +92,24 @@ export function layoutPlugins(
   const n = rows.length
   if (n === 0) return []
 
-  const cols = columnsFor(n)
+  let cols = columnsFor(n)
+
+  // # 画布太窄时退化成单列
+  //
+  // 双列总宽是 `PLUG_W * 2 + COL_GAP` = 308。若画布可用宽度装不下，
+  // 后面的「钳进 [8, w-8]」只能调起点，无法解决总宽超限 ——
+  // 实测 bounds.w=320 时最右侧框右边缘到 316，而允许的上界是 312，
+  // 也就是**一定会被切掉 4px**（更窄的画布切得更多）。
+  //
+  // 与其切掉，不如少用一列：单列虽然高一些，但横向必定放得下
+  // （只要 bounds.w >= PLUG_W + 16）。
+  if (bounds) {
+    const widthOf = (c: number) => c * PLUG_W + (c - 1) * COL_GAP
+    while (cols > 1 && widthOf(cols) > bounds.w - 16) {
+      cols -= 1
+    }
+  }
+
   const perCol = Math.ceil(n / cols)
 
   const totalW = cols * PLUG_W + (cols - 1) * COL_GAP

@@ -48,8 +48,20 @@ export function uid(prefix = 'id'): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }
 
-/** 把任意值压成一行短文本（给 tooltip / 单行展示用）。 */
+/**
+ * 把任意值压成一行短文本（给 tooltip / 单行展示用）。
+ *
+ * # 为什么要处理 stringify 返回 undefined 的情况
+ *
+ * `JSON.stringify(undefined)` 返回的是 `undefined`（**不是**字符串），
+ * 对函数、Symbol 也一样。直接取 `.length` 会抛 `TypeError` ——
+ * 而这个函数的用途恰恰是「展示任意值」，其中最容易出现的就是
+ * 可选字段没值（`undefined`）或后端少给了一个字段。
+ *
+ * 展示函数抛异常是最糟的失败方式：它会把整个渲染树带崩，
+ * 而用户看到的是一片白屏，不是「这一项没值」。
+ */
 export function oneLine(v: unknown, max = 120): string {
-  const s = typeof v === 'string' ? v : JSON.stringify(v)
+  const s = typeof v === 'string' ? v : (JSON.stringify(v) ?? String(v))
   return s.length > max ? `${s.slice(0, max)}…` : s
 }

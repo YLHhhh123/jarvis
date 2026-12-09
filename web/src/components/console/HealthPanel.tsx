@@ -12,7 +12,7 @@ import { RefreshCw } from 'lucide-react'
 import type { Health } from '../../api/types'
 import { ago } from '../../lib/format'
 
-interface Row {
+export interface Row {
   key: string
   value: string
   origin: '生效值' | '配置值'
@@ -20,7 +20,14 @@ interface Row {
   configNote: string
 }
 
-function rowsOf(h: Health): Row[] {
+/**
+ * 把一份 health 摊平成面板上的键值行。
+ *
+ * 导出是为了能被测试：这里决定「哪些字段显示、缺了怎么写」。
+ * 最容易写坏的一点是**缺值不能显示成 0 或空**——
+ * 「未上报」与「真的是 0」在运维眼里是两件事。
+ */
+export function rowsOf(h: Health): Row[] {
   const rows: Row[] = [
     {
       key: 'ok',

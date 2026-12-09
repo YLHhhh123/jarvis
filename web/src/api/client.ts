@@ -93,8 +93,14 @@ export class HttpError extends Error {
   }
 }
 
-/** 从各种形状的错误体里抽出给人看的一句话。 */
-function errorText(status: number, body: unknown): string {
+/**
+ * 从各种形状的错误体里抽出给人看的一句话。
+ *
+ * 导出是为了能被测试：这是「后端报错时用户看到什么」的唯一决定点，
+ * 而它的输入形状有五种（string error / object error.message /
+ * message / 纯文本 body / 什么都没有），每种都对应过真实日志里的一种。
+ */
+export function errorText(status: number, body: unknown): string {
   if (body && typeof body === 'object') {
     const b = body as ApiErrorBody
     if (typeof b.error === 'string') return b.error
@@ -115,7 +121,7 @@ function errorText(status: number, body: unknown): string {
  *    不认这一种，开发环境下后端没起会显示成「健康检查失败：500」，
  *    而那句话对用户毫无用处 —— 他要的是「后端未连接 + 怎么起」。
  */
-function isProxyRefused(status: number, body: unknown): boolean {
+export function isProxyRefused(status: number, body: unknown): boolean {
   if (status !== 500 && status !== 502 && status !== 503 && status !== 504) return false
   const text = typeof body === 'string' ? body : JSON.stringify(body ?? '')
   return /ECONNREFUSED|ECONNRESET|proxy error|socket hang up|connect ETIMEDOUT|fetch failed/i.test(text)

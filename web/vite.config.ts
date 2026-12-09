@@ -43,4 +43,22 @@ export default defineConfig({
       '/v1': { target: BACKEND, changeOrigin: true },
     },
   },
+  // 测试配置。
+  //
+  // 与环境（node）而不是浏览器：被测试的都是纯逻辑（格式化、类型守卫、
+  // 布局算法、错误文案），没有一条需要 DOM。跑在 node 里快一个数量级，
+  // 也不需要 jsdom 那一层间接。
+  test: {
+    environment: 'node',
+    include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
+    // 覆盖率只统计「有逻辑的文件」—— 组件渲染测不了（没有 DOM），
+    // 把它们算进分母只会让数字难看且无意义。
+    coverage: {
+      provider: 'v8',
+      include: ['src/lib/**', 'src/api/**', 'src/components/flow/linkTypes.ts',
+                'src/components/flow/layerData.ts', 'src/components/flow/pluginLayout.ts',
+                'src/components/flow/useLinkGraph.ts', 'src/hooks/**'],
+      reporter: ['text', 'html'],
+    },
+  },
 })

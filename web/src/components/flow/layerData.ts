@@ -226,7 +226,20 @@ export function brainPlugins(health: Health | null): PluginRow[] {
         basis: !health ? '等 health' : teamOn ? (health.team as string) : 'health 无 team 键，团队未启用',
       }
     }
-    return { id: p.id, role: p.role, state: 'active' as const, basis: '内核默认装配' }
+    // 兜底：没被上面任何分支认领的插件。
+    //
+    // # 没有 health 时不能报 active
+    //
+    // 这里的兜底原本无条件写 `active`，理由是「内核默认装配」——
+    // 但那是**编译进二进制**的事实，不是**此刻在跑**的事实。
+    // health 为 null 说明后端都没连上，报 active 会让画布显示一个
+    // 全绿的内核，而实际什么都没在跑。
+    return {
+      id: p.id,
+      role: p.role,
+      state: !health ? ('unknown' as const) : ('active' as const),
+      basis: !health ? '等 health' : '内核默认装配',
+    }
   })
 }
 
@@ -246,12 +259,29 @@ export function execPlugins(health: Health | null): PluginRow[] {
       }
     }
     if (b.id === 'LocalProcess') {
+      // # 没有 health 就不能报 active
+      //
+      // `health === null` 的意思是「后端没连上 / 还没拉到」，此时我们对
+      // 执行部**一无所知**。原来的实现无条件报 `active`，只把依据写成
+      // 「未上报」—— 那是自相矛盾的：既然什么都不知道，凭什么说它在跑？
+      //
+      // 后果很具体：后端没起时，画布上执行部显示成绿色的 active，
+      // 用户会去查「为什么执行不了命令」，而真相是整个后端都没起来。
+      if (!health) {
+        return {
+          id: b.id,
+          role: b.role,
+          state: 'unknown' as const,
+          basis: '尚未读到 /v1/health，执行部状态未知',
+          capability: b.capability,
+        }
+      }
       return {
         id: b.id,
         role: b.role,
         state: 'active' as const,
         basis:
-          `health 回报 exec_max_concurrent=${health?.exec_max_concurrent ?? '未上报'}，` +
+          `health 回报 exec_max_concurrent=${health.exec_max_concurrent ?? '未上报'}，` +
           `shells=${shells && shells.length > 0 ? shells.join(' / ') : '未上报'}（执行部握手自报）`,
         capability: b.capability,
       }

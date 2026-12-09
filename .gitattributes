@@ -1,0 +1,35 @@
+# 全仓库统一用 LF 存储。
+#
+# # 为什么需要这个文件
+#
+# 这个仓库在 Windows 上开发和提交，但内容不依赖平台。若不显式声明，
+# 会出现两种混乱：
+#
+# 1. 编辑器各自按平台默认写 CRLF，同一个文件在不同人手里换行符不同，
+#    于是 `git diff` 显示「整个文件都改了」—— 真实改动可能只有两行。
+# 2. 我自己用脚本改文件时（Python 的 `read_text`/`write_text` 在 Windows
+#    默认做换行符转换），会把 LF 静默变成 CRLF，造成上面那种假 diff。
+#
+# 声明 `text=auto eol=lf` 之后，git 在入库时统一转成 LF，
+# 无论工作区里是什么。
+#
+# 例外：Windows 批处理必须 CRLF，否则 cmd 解析会出问题。
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制：不要做任何换行符处理，也不要在 diff 里显示内容。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.exe binary
+*.dll binary
+*.so binary
+*.rlib binary
+*.rmeta binary
