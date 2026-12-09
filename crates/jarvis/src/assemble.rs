@@ -737,31 +737,46 @@ async fn assemble_inner(
     )
     .context("装工具进注册表失败")?;
 
-    // 从注册表取回零件。取不到就用装进去的那份（`install` 成功时一定取得到，
-    // 这里的 `unwrap_or` 只是让「注册表异常」不至于让服务起不来）。
-    let recall_from_registry = plugin_registry
+    // 从注册表取回零件。**取不到就报错，不再回退到局部变量。**
+    //
+    // # 为什么删掉 fallback
+    //
+    // 上一版留了 `unwrap_or(local)`：注册表取不到就用局部变量。
+    // 那等于「两条路并存」，而 `install` 在上一步刚刚成功过 ——
+    // 取不到只可能是注册表本身坏了（并发摘除、id 冲突）。
+    //
+    // 那种情况静默回退，表现是「服务起来了，但 doctor 说不存在的插件
+    // 还在跑」—— 正是这次重构要消灭的那类不一致。
+    //
+    // 报错更好：启动时就炸，日志直接说「装了却取不出来」。
+    let recall_final = plugin_registry
         .first_of(jarvis_brain::plugin::PluginCapability::Recall)
         .and_then(|i| i.as_recall())
-        .unwrap_or_else(|| recall.clone());
-    let tools_from_registry = plugin_registry
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "召回后端刚 install 进插件注册表，却取不出来 ——                  注册表状态异常（并发摘除？id 冲突？）。                 这是内部不一致，不是配置问题。"
+            )
+        })?;
+    let tools_provider = plugin_registry
         .first_of(jarvis_brain::plugin::PluginCapability::Tools)
-        .and_then(|i| i.as_tools());
-    let (tools_final, dispatcher_final) = match tools_from_registry {
-        Some(p) => (p.registry(), p.dispatcher()),
-        None => (tool_registry_for_team.clone(), dispatcher_for_team.clone()),
-    };
+        .and_then(|i| i.as_tools())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "工具刚 install 进插件注册表，却取不出来 ——                  注册表状态异常。跑 `jarvis doctor` 看插件列表。"
+            )
+        })?;
+    let tools_final = tools_provider.registry();
+    let dispatcher_final = tools_provider.dispatcher();
 
     // 记录「装配实际从注册表取了什么」—— 这是第 3 步是否真生效的唯一可见证据。
+    // 走到这里说明三个必需零件都从注册表取到了 —— 没有 fallback。
     tracing::info!(
         registry_plugins = plugin_registry.len(),
-        recall_from_registry = plugin_registry.has(jarvis_brain::plugin::PluginCapability::Recall),
-        tools_from_registry = plugin_registry.has(jarvis_brain::plugin::PluginCapability::Tools),
-        chat_from_registry = plugin_registry.has(jarvis_brain::plugin::PluginCapability::ChatProvider),
-        "装配已从插件注册表取用零件"
+        "装配已完成：chat / recall / tools 全部取自插件注册表（无硬编码回退）"
     );
 
     let mut orch = Orchestrator::new(llm.clone(), exec.clone(), orch_cfg.clone())
-        .with_recall_backend(recall_from_registry)
+        .with_recall_backend(recall_final.clone())
         // ↓ 这一行以前不存在，`[memory] top_k` / `half_life_hours` 因此全程无效。
         .with_recall_config(recall_cfg.clone())
         .with_tools(tools_final)
@@ -855,8 +870,11 @@ async fn assemble_inner(
         );
         // 团队路径的 orch 仍然要接记忆召回 —— 委派决策与汇总都需要历史。
         // 与单大脑路径的调用顺序保持一致（recall_backend → recall_config）。
+        // 用从注册表取回的同一个 `Arc`（与单大脑路径同源）。
+        // 之前这里直接用局部 `recall` —— 那绕开了注册表，
+        // 与「装配只认注册表」的约定不一致（虽然指向同一对象）。
         let mut team_orch = team_orch
-            .with_recall_backend(recall.clone())
+            .with_recall_backend(recall_final.clone())
             .with_recall_config(recall_cfg.clone());
         if let Some(r) = stt_router.clone() {
             team_orch = team_orch.with_stt(r);
