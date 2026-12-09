@@ -472,6 +472,16 @@ pub struct Orchestrator {
     /// 内部做一次 unsize 转换（`Arc<LlmClient>` → `Arc<dyn ChatProvider>`
     /// 是免费的，不分配、不装箱）。所以现有调用点一行不用改。
     chat: Arc<dyn ChatProvider>,
+    /// 测试钩子：非零时下一次 `chat_guarded` 主动 panic。
+    ///
+    /// # 为什么生产代码里要留一个「会 panic 的开关」
+    ///
+    /// 「panic 隔离真的生效」这件事必须能被测试证明。用假 provider
+    /// 抛 panic 也行，但那测的是 mock 的行为，不是真实调用链。
+    /// 这个开关让整条链（chat_guarded → guard_async → spawn）都能被验证。
+    ///
+    /// 默认恒 0，只有测试会打开它。
+    panic_probe: std::sync::atomic::AtomicBool,
     executor: Arc<dyn TaskExecutor>,
     config: OrchestratorConfig,
     /// 可选的召回后端。
@@ -562,6 +572,7 @@ impl Orchestrator {
             // `Arc<LlmClient>` → `Arc<dyn ChatProvider>`：unsize 转换，零成本。
             // `LlmClient` 的 `ChatProvider` impl 见 `plugin/mod.rs`。
             chat: llm,
+            panic_probe: std::sync::atomic::AtomicBool::new(false),
             executor,
             config,
             recall: None,
@@ -597,6 +608,7 @@ impl Orchestrator {
     ) -> Self {
         Self {
             chat,
+            panic_probe: std::sync::atomic::AtomicBool::new(false),
             executor,
             config,
             recall: None,
@@ -654,6 +666,7 @@ impl Orchestrator {
 
         Ok(Self {
             chat,
+            panic_probe: std::sync::atomic::AtomicBool::new(false),
             executor,
             config,
             recall,
@@ -718,7 +731,7 @@ impl Orchestrator {
 
         // 用带用量的那条：`LlmUsage` 要进 `stats`，否则纯问答的消耗
         // 在统计里看不见 —— 那会让「今天花了多少」比实际少。
-        let (text, usage) = self.chat.chat_with_usage(&messages).await?;
+        let (text, usage) = self.chat_guarded(&messages).await?;
         self.stats.record_llm_success(usage);
         Ok(text)
     }
@@ -748,6 +761,63 @@ impl Orchestrator {
     }
 
     /// 取工具注册表（只读）。
+    /// 带 panic 隔离的 LLM 调用。
+    ///
+    /// # 为什么不直接在调用点包 `guard_async`
+    ///
+    /// `chat_with_usage(&messages)` 的参数是借用，而 `guard_async` 要求
+    /// `'static`（它要把 Future 丢进独立 task）。所以这里先 `clone` 一份
+    /// 消息再送出 —— 代价是一次 `Vec<Message>` 的拷贝，而 LLM 调用本身
+    /// 是百毫秒级，那点拷贝可以忽略。
+    ///
+    /// # 为什么必须有这一层
+    ///
+    /// LLM 客户端是最可能 panic 的地方之一：协议解析、JSON 修复梯级、
+    /// 第三方 provider 的各种边界。它崩了不该让整轮对话消失 ——
+    /// 应该变成「这一轮失败」，用户重试就好。
+    async fn chat_guarded(
+        &self,
+        messages: &[Message],
+    ) -> Result<(String, crate::stats::LlmUsage)> {
+        let chat = self.chat.clone();
+        let msgs: Vec<Message> = messages.to_vec();
+        // 探针必须**在 spawn 内部**触发。
+        //
+        // # 踩过的坑
+        //
+        // 第一版把 `if probe { panic!() }` 写在 guard_async **之前** ——
+        // 那是在调用方线程上 panic，`guard_async` 压根没机会捕。
+        // 测试直接挂了，而错误信息看起来像是「防护没生效」。
+        //
+        // 真实的插件 panic 发生在它自己的代码里（也就是 spawn 之后跑的
+        // 那个 Future 内部），所以探针也必须在那里，才测的是同一件事。
+        let probe = self.chat_panic_probe();
+        crate::plugin::guard::guard_async("llm-openai", async move {
+            if probe {
+                panic!("[probe] 故意的 LLM panic（仅测试用）");
+            }
+            chat.chat_with_usage(&msgs).await
+        })
+        .await
+        .map_err(|p| crate::error::BrainError::Orchestration(p.to_string()))?
+    }
+
+    /// 打开 panic 探针，让下一次 `chat_guarded` 主动崩。
+    ///
+    /// 只用于测试。生产代码永远不调用它。
+    pub fn with_panic_probe(mut self) -> Self {
+        self.panic_probe
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// 测试钩子：让下一次 `chat_guarded` 主动 panic。
+    ///
+    /// 默认恒 false。只有测试通过 `with_panic_probe()` 打开它。
+    fn chat_panic_probe(&self) -> bool {
+        self.panic_probe.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn tools(&self) -> &crate::tools::ToolRegistry {
         &self.tools
     }
@@ -1364,7 +1434,7 @@ impl Orchestrator {
         // 以前这里走 `chat`（不带用量），导致「只有内部工具的轮次」
         // 在 OpenAI 响应的 `usage` 里永远是 0 —— 即使上游明明返回了计数。
         let t0 = std::time::Instant::now();
-        match self.chat.chat_with_usage(&messages).await {
+        match self.chat_guarded(&messages).await {
             Ok((text, usage)) if !text.trim().is_empty() => {
                 self.stats.record_llm_success(usage);
                 Ok((text.trim().to_string(), usage))
@@ -1602,7 +1672,7 @@ impl Orchestrator {
 
         // 汇总要的是自然语言，不要 JSON
         let t0 = std::time::Instant::now();
-        match self.chat.chat_with_usage(&messages).await {
+        match self.chat_guarded(&messages).await {
             Ok((text, usage)) => {
                 self.stats.record_llm_success(usage);
                 self.stats.record_summarize_time(t0.elapsed());
@@ -4236,6 +4306,62 @@ mod tests {
         let out = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
 
         assert_eq!(out.usage, LlmUsage::default(), "显式 null 也回 0");
+    }
+
+    // -----------------------------------------------------------------------
+    // 插件 panic 隔离（端到端）
+    // -----------------------------------------------------------------------
+
+    /// LLM 插件 panic 之后：这一轮返回错误，**进程与编排器都还能用**。
+    ///
+    /// # 这是整个防护层的验收点
+    ///
+    /// 只测 `guard_async` 本身证明的是「那个函数能捕 panic」。
+    /// 这条测的是**真实调用链**：chat_guarded → guard_async → spawn →
+    /// tokio 的 JoinError。任何一环断了都过不了。
+    #[tokio::test]
+    async fn llm_panic_is_isolated_and_next_call_still_works() {
+        let cfg = OrchestratorConfig::default();
+        let exec = MockExecutor::accepting() as Arc<dyn TaskExecutor>;
+
+        // 第一轮：探针打开 → 必崩
+        let llm1 = Arc::new(crate::llm::LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let orch1 = Orchestrator::new(llm1, exec.clone(), cfg.clone()).with_panic_probe();
+        let msgs = vec![crate::llm::Message::user("hi")];
+        let r = orch1.chat_guarded(&msgs).await;
+        assert!(r.is_err(), "panic 应当变成 Err");
+        let msg = r.unwrap_err().to_string();
+        assert!(
+            msg.contains("panic") || msg.contains("插件"),
+            "错误信息要指向插件: {msg}"
+        );
+
+        // 第二轮：新实例（探针关）→ 正常。证明运行时没被 panic 带坏。
+        let llm2 = Arc::new(crate::llm::LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let orch2 = Orchestrator::new(llm2, exec, cfg);
+        // 这里不发真请求（127.0.0.1:1 必然失败），但**错误类型应该是
+        // 网络错误而不是 panic** —— 说明后续调用正常走了 LLM 客户端。
+        let r2 = orch2.chat_guarded(&msgs).await;
+        assert!(r2.is_err(), "连不上是预期的");
+        let msg2 = r2.unwrap_err().to_string();
+        assert!(
+            !msg2.contains("panic") || msg2.contains("连接"),
+            "第二次不该是 panic: {msg2}"
+        );
+    }
+
+    /// 不打开探针时，`chat_guarded` 不会崩。
+    #[tokio::test]
+    async fn chat_guarded_does_not_panic_without_probe() {
+        let llm = Arc::new(crate::llm::LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let exec = MockExecutor::accepting() as Arc<dyn TaskExecutor>;
+        let orch = Orchestrator::new(llm, exec, OrchestratorConfig::default());
+        let msgs = vec![crate::llm::Message::user("hi")];
+        let r = orch.chat_guarded(&msgs).await;
+        // 连不上 → Err，但不是 panic
+        assert!(r.is_err());
+        let m = r.unwrap_err().to_string();
+        assert!(!m.contains("被隔离"), "不该走 panic 隔离分支: {m}");
     }
 }
 
