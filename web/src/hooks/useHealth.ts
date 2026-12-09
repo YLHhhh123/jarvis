@@ -2,12 +2,43 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { getHealth, HttpError, OfflineError } from '../api/client'
 import type { Health } from '../api/types'
 
-/** 在线时的固定轮询间隔：10 秒看一眼「生效值」有没有被重启改掉。 */
-const POLL_MS = 10_000
-
 /** 失败后的退避起点与上限（毫秒）。 */
-const BACKOFF_MIN_MS = 1_000
-const BACKOFF_MAX_MS = 30_000
+export const BACKOFF_MIN_MS = 1_000
+export const BACKOFF_MAX_MS = 30_000
+
+/** 在线时的固定轮询间隔。导出给测试用。 */
+export const POLL_MS = 10_000
+
+/**
+ * 第 `failures` 次连续失败之后该等多久（毫秒）。
+ *
+ * 1s → 2s → 4s → 8s → 16s → 30s(封顶) → 30s → …
+ *
+ * # 为什么把公式抽成函数
+ *
+ * 原本它内联在 `catch` 里，用 `2 ** (fails - 1)` 直接算。内联的坏处是
+ * **没法单独验证**：要测它就得把整个轮询状态机跑起来，而状态机又依赖
+ * 定时器与网络桩。抽出来之后这个公式可以纯函数测试。
+ *
+ * # 为什么 `failures` 从 1 开始而不是 0
+ *
+ * 调用点在失败之后，`failures` 已经是「连续失败了几次」。
+ * `failures = 1` 表示第一次失败，应当等 1s（= MIN * 2^0）。
+ *
+ * # 为什么要 clamp 指数
+ *
+ * `2 ** n` 在 n 很大时会溢出成 Infinity。虽然 30s 封顶让实际值不会
+ * 走到那里，但万一有人改了封顶值，`Math.min` 会把 Infinity 兜住 ——
+ * 只是别让 `Math.pow` 先算出 NaN 或溢出警告。`n` 限制在 20 以内足够
+ * （2^20 秒 ≈ 12 天）。
+ */
+export function backoffFor(failures: number): number {
+  if (failures < 1) return BACKOFF_MIN_MS
+  // 先取整：`failures` 理论上总是整数，但定时器吃小数毫秒是未定义行为区，
+  // 取整比让 `2 ** 0.5` 算出 1414.21… 更安全。
+  const n = Math.min(Math.floor(failures) - 1, 20)
+  return Math.round(Math.min(BACKOFF_MAX_MS, BACKOFF_MIN_MS * 2 ** n))
+}
 
 export interface HealthState {
   health: Health | null
@@ -113,9 +144,7 @@ export function useHealth(): HealthState {
         } else {
           setOffline('健康检查失败')
         }
-        // 1s → 2s → 4s → 8s → 16s → 30s（封顶）。
-        const backoff = Math.min(BACKOFF_MAX_MS, BACKOFF_MIN_MS * 2 ** (fails - 1))
-        schedule(backoff)
+        schedule(backoffFor(fails))
       } finally {
         if (alive.current) setLoading(false)
       }
