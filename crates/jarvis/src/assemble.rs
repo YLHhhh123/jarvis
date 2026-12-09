@@ -721,9 +721,37 @@ async fn assemble_inner(
     let mut team: Option<Arc<jarvis_brain::team::Supervisor>> = None;
     let mut team_summary: Option<String> = None;
 
+    // 插件启停初值：从配置的插件节生成。
+    //
+    // 只写「显式出现的」插件 —— 没出现的走 `PluginSet` 的缺省（不启用）。
+    // 这与 `merge_configs` 的口径一致：它也只返回配置里有的那些。
+    //
+    // # 为什么不在这一步就按开关过滤插件
+    //
+    // 装配本身仍走原来的路径（见第 3 步的计划）。开关的作用点是
+    // **每轮对话取快照时** —— 那时才决定这一轮用哪些插件。
+    // 装配期过滤等于「改开关要重新装配」，那就不是热切换了。
+    let plugin_map: std::collections::HashMap<String, bool> = crate::brain_plugins::merge_configs(cfg)
+        .into_iter()
+        .map(|(id, pc)| (id, pc.enabled()))
+        .collect();
+    let switches = Arc::new(
+        jarvis_brain::plugin::switches::PluginSwitches::with_map(plugin_map),
+    );
+    tracing::info!(
+        plugins = switches.current().len(),
+        enabled = switches.current().enabled_count(),
+        "插件开关已就绪（改动在下一个任务生效）"
+    );
+
     if let Some(registry) = cfg.team.build_registry() {
         let registry = Arc::new(registry);
-        let (team_orch, factory) = jarvis_brain::team::Supervisor::wire(
+        // 传主管的插件快照：子 agent 的插件集以它为基准，
+        // 按各自 `AgentSpec.plugins` 裁剪。
+        //
+        // 用装配期的快照（`switches.current()`）——主管自己也是按快照跑的，
+        // 子 agent 不该看到比主管更新的开关状态。
+        let (team_orch, factory) = jarvis_brain::team::Supervisor::wire_with_plugins(
             llm.clone(),
             exec.clone(),
             orch_cfg.clone(),
@@ -731,6 +759,7 @@ async fn assemble_inner(
             tool_registry_for_team,
             dispatcher_for_team,
             jarvis_brain::Stats::new(),
+            switches.current(),
         );
         // 团队路径的 orch 仍然要接记忆召回 —— 委派决策与汇总都需要历史。
         // 与单大脑路径的调用顺序保持一致（recall_backend → recall_config）。
@@ -789,28 +818,6 @@ async fn assemble_inner(
         crate::brain_plugins::FallbackMode::from_policy(orch.config().on_summarize_failure),
     );
 
-    // 插件启停初值：从配置的插件节生成。
-    //
-    // 只写「显式出现的」插件 —— 没出现的走 `PluginSet` 的缺省（不启用）。
-    // 这与 `merge_configs` 的口径一致：它也只返回配置里有的那些。
-    //
-    // # 为什么不在这一步就按开关过滤插件
-    //
-    // 装配本身仍走原来的路径（见第 3 步的计划）。开关的作用点是
-    // **每轮对话取快照时** —— 那时才决定这一轮用哪些插件。
-    // 装配期过滤等于「改开关要重新装配」，那就不是热切换了。
-    let plugin_map: std::collections::HashMap<String, bool> = crate::brain_plugins::merge_configs(cfg)
-        .into_iter()
-        .map(|(id, pc)| (id, pc.enabled()))
-        .collect();
-    let switches = Arc::new(
-        jarvis_brain::plugin::switches::PluginSwitches::with_map(plugin_map),
-    );
-    tracing::info!(
-        plugins = switches.current().len(),
-        enabled = switches.current().enabled_count(),
-        "插件开关已就绪（改动在下一个任务生效）"
-    );
 
     Ok(Assembled {
         switches,

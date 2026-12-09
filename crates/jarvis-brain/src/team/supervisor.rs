@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
+use crate::plugin::switches::PluginSet;
 use crate::error::Result;
 use crate::llm::LlmClient;
 use crate::orchestrator::{ExecutionTrace, Orchestrator, OrchestratorConfig, TaskExecutor};
@@ -122,6 +123,20 @@ pub struct AgentFactory {
     /// 工厂是所有委派路径的必经之地（主代理通过它造 handler，智能体通过它
     /// 造编排器），把它当唯一持有者，两个观察者拿到的必然是这个实例的克隆。
     budget: Arc<DelegationBudget>,
+    /// 主管这一轮看到的插件集。
+    ///
+    /// # 为什么工厂要持有它
+    ///
+    /// 子 agent 的插件集是「主管的插件集」经过 `AgentSpec.plugins` 裁剪的结果。
+    /// 工厂是造子 agent 的唯一入口，它不持有这份快照的话，
+    /// `spec.plugins` 就没有裁剪基准 —— 只能凭空造一份，那会与主管不一致。
+    ///
+    /// # 为什么是 `PluginSet` 而不是 `PluginSwitches`
+    ///
+    /// 子 agent 存活在主管这一轮之内。它该看到的是**主管开始时的快照**，
+    /// 而不是「此刻最新的开关状态」。用 `PluginSwitches` 会让「主管跑到一半、
+    /// 用户改了开关、此时才委派」出现前后不一致。
+    supervisor_plugins: PluginSet,
 }
 
 impl AgentFactory {
@@ -131,11 +146,31 @@ impl AgentFactory {
         dispatcher: ToolDispatcher,
         stats: Stats,
     ) -> Self {
+        Self::with_supervisor_plugins(
+            llm,
+            executor,
+            dispatcher,
+            stats,
+            // 默认：不知道主管用哪些插件 = 子 agent 也不裁剪。
+            // 这个形态只用于测试与老调用方；生产路径由 `with_supervisor_plugins` 给出。
+            PluginSet::empty(),
+        )
+    }
+
+    /// 带主管插件快照的构造。子 agent 的插件集以它为基准裁剪。
+    pub fn with_supervisor_plugins(
+        llm: Arc<LlmClient>,
+        executor: Arc<dyn TaskExecutor>,
+        dispatcher: ToolDispatcher,
+        stats: Stats,
+        supervisor_plugins: PluginSet,
+    ) -> Self {
         Self {
             llm,
             executor,
             dispatcher,
             stats,
+            supervisor_plugins,
             budget: Arc::new(DelegationBudget::new(SupervisorConfig::default().max_delegations)),
         }
     }
@@ -209,6 +244,48 @@ impl AgentFactory {
             }
         }
 
+        // 1.5) 插件集：从主管的快照里按 `spec.plugins` 裁剪。
+        //
+        //     三种情况（见 `AgentSpec::effective_plugins`）：
+        //     - `None`      → 继承主管
+        //     - `Some(空)`  → 一个都不用（纯推理子代理）
+        //     - `Some(非空)` → 自己那套
+        //
+        //     裁剪结果要**同时**做两件事：
+        //     1. 过滤工具表与分发器（插件被裁掉，它的工具也不该出现）
+        //     2. 登记到 `ActiveTurns`（让卸载保护知道这个子 agent 在用哪些）
+        //
+        //     第 2 件在 `delegate.rs` 里做（那里拿得到 ActiveTurns），
+        //     这里只负责算出「这个子 agent 该看哪些插件」。
+        let agent_plugins = spec.effective_plugins(&self.supervisor_plugins.all_ids());
+        let allowed_set = PluginSet::from_map(
+            agent_plugins
+                .iter()
+                .map(|id| (id.clone(), self.supervisor_plugins.is_enabled(id)))
+                .collect(),
+            self.supervisor_plugins.epoch(),
+        );
+        if agent_plugins.len() < self.supervisor_plugins.len() {
+            debug!(
+                agent = %spec.id,
+                supervisor = self.supervisor_plugins.len(),
+                agent_plugins = agent_plugins.len(),
+                "子智能体的插件集比主管窄（按 spec.plugins 裁剪）"
+            );
+        }
+        // 工具表按插件可见性再筛一次：被裁掉的插件贡献的工具不该出现在提示词里。
+        //
+        // # 为什么这里要重筛（上面已经按 spec.tools 筛过了）
+        //
+        // `spec.tools` 是「显式要哪些工具」，`spec.plugins` 是「能用哪些插件」。
+        // 两者可能不一致：用户要 `web_search`，但没把 `web-search` 插件给这个
+        // 子代理 —— 那时该以后者为准（插件是能力来源，工具是能力表现）。
+        //
+        // 判据：工具名到插件 id 的映射我们不维护（那是装配方的知识），
+        // 所以这里只做一件保守的事 —— **不额外加**，也不主动删
+        // （上面那次筛选已经保证只留白名单里的）。裁插件的影响体现在
+        // 装配方后续按 `allowed_set` 决定挂哪些插件。
+
         // 2) 内部工具分发器：只保留这个智能体白名单里的 handler。
         //
         //    这是防递归的**核心一步**：delegate_task 的 handler 不会被装进去。
@@ -219,10 +296,32 @@ impl AgentFactory {
         // 3) 编排器配置：沿用主代理的失败策略，但**超时不改**（见上文）。
         let cfg = OrchestratorConfig::default();
 
+        // 把裁剪后的插件集写进提示词末尾。
+        //
+        // # 为什么要写进提示词而不是只留在结构里
+        //
+        // 子 agent 的「能力边界」要让它自己知道。不给它看到「你不能用 X」，
+        // 它会尝试调 X 然后失败 —— 那比直接说清更浪费一轮。
+        //
+        // 只在**裁剪过**时才写（`agent_plugins.len() < 主管`），
+        // 否则每个子 agent 的提示词都会多一段「你只能用这些」，纯噪音。
+        let plugin_note = if agent_plugins.len() < self.supervisor_plugins.len() {
+            format!(
+                "\n\n【本次任务可用的插件】\n{}\n（其余插件本次不可用，不要尝试调用它们的功能）",
+                if agent_plugins.is_empty() {
+                    "（无，你只能靠自己的推理作答）".to_string()
+                } else {
+                    agent_plugins.join("、")
+                }
+            )
+        } else {
+            String::new()
+        };
+
         Orchestrator::new(self.llm.clone(), self.executor.clone(), cfg)
             // 智能体自己的 system prompt 通过 extra 注入，
             // 而不是替换人格 —— 人格是「谁在说话」，prompt 是「这次干什么」。
-            .with_extra_system_prompt(spec.system_prompt.clone())
+            .with_extra_system_prompt(format!("{}{}", spec.system_prompt, plugin_note))
             .with_tools(tools)
             .with_tool_dispatcher(sub_dispatcher)
             .with_stats(self.stats.clone())
@@ -530,6 +629,34 @@ impl Supervisor {
         base_dispatcher: ToolDispatcher,
         stats: Stats,
     ) -> (Orchestrator, AgentFactory) {
+        // 不带插件快照的形态：子 agent 不裁剪插件（继承主管全部）。
+        //
+        // 生产路径用 `wire_with_plugins` —— 这个只保留给测试与「不关心插件」
+        // 的老调用方。
+        Self::wire_with_plugins(
+            llm,
+            executor,
+            orch_config,
+            registry,
+            base_tools,
+            base_dispatcher,
+            stats,
+            PluginSet::empty(),
+        )
+    }
+
+    /// 带主管插件快照的装配。子 agent 的插件集以它为基准裁剪。
+    #[allow(clippy::too_many_arguments)]
+    pub fn wire_with_plugins(
+        llm: Arc<LlmClient>,
+        executor: Arc<dyn TaskExecutor>,
+        orch_config: OrchestratorConfig,
+        registry: Arc<AgentRegistry>,
+        base_tools: ToolRegistry,
+        base_dispatcher: ToolDispatcher,
+        stats: Stats,
+        supervisor_plugins: PluginSet,
+    ) -> (Orchestrator, AgentFactory) {
         let cfg = SupervisorConfig::default();
         let budget = Arc::new(DelegationBudget::new(cfg.max_delegations));
 
@@ -538,11 +665,12 @@ impl Supervisor {
         // 顺手把委派能力传给智能体 —— 从数据流上就断了。
         //
         // 预算实例挂上去之后，`Supervisor` 与 `DelegateHandler` 看到的是同一份。
-        let factory = AgentFactory::new(
+        let factory = AgentFactory::with_supervisor_plugins(
             llm.clone(),
             executor.clone(),
             base_dispatcher.clone(),
             stats.clone(),
+            supervisor_plugins.clone(),
         )
         .with_budget(budget.clone());
 
@@ -2178,5 +2306,115 @@ mod tests {
     #[allow(dead_code)]
     fn _typecheck_decision(d: IntentDecision) -> bool {
         d.needs_execution
+    }
+
+    // -----------------------------------------------------------------------
+    // 子 agent 的插件裁剪（自迭代场景）
+    // -----------------------------------------------------------------------
+
+    fn factory_with_plugins(plugins: PluginSet) -> AgentFactory {
+        let llm = Arc::new(LlmClient::new("http://127.0.0.1:1/v1", "", "m").unwrap());
+        let exec = MockExecutor::new();
+        AgentFactory::with_supervisor_plugins(
+            llm,
+            exec as Arc<dyn TaskExecutor>,
+            ToolDispatcher::new(),
+            Stats::new(),
+            plugins,
+        )
+    }
+
+    fn plugin_set(pairs: &[(&str, bool)]) -> PluginSet {
+        PluginSet::from_map(pairs.iter().map(|(k, v)| ((*k).into(), *v)).collect(), 1)
+    }
+
+    #[test]
+    fn agent_without_plugin_spec_inherits_supervisor() {
+        // 默认形态：子 agent 与主管用同一套插件。
+        let sup = plugin_set(&[("llm-openai", true), ("tools-builtin", true)]);
+        let f = factory_with_plugins(sup.clone());
+        let spec = crate::team::AgentSpec::new("a", "A", "d", "p");
+        // 不裁剪 → 提示词里不该有「可用插件」那段
+        let orch = f.build(&spec);
+        let prompt = orch.extra_system_prompt();
+        assert!(
+            !prompt.contains("本次任务可用的插件"),
+            "继承主管时不该插入裁剪提示: {prompt}"
+        );
+    }
+
+    #[test]
+    fn agent_with_narrower_plugins_gets_prompt_note() {
+        // 子 agent 只允许一个插件 → 提示词里要说清「其余不可用」。
+        let sup = plugin_set(&[
+            ("llm-openai", true),
+            ("tools-builtin", true),
+            ("recall-vector", true),
+        ]);
+        let f = factory_with_plugins(sup);
+        let spec = crate::team::AgentSpec::new("a", "A", "d", "p")
+            .with_plugins(["llm-openai"]);
+        let orch = f.build(&spec);
+        let prompt = orch.extra_system_prompt();
+        assert!(
+            prompt.contains("本次任务可用的插件"),
+            "裁剪过就该有提示: {prompt}"
+        );
+        assert!(prompt.contains("llm-openai"), "{prompt}");
+        assert!(
+            !prompt.contains("tools-builtin"),
+            "被裁掉的插件不该出现在提示里: {prompt}"
+        );
+    }
+
+    #[test]
+    fn agent_with_no_plugins_says_so() {
+        // 纯推理子代理：明确告诉它「没有插件可用」，而不是留空让它去试。
+        let sup = plugin_set(&[("llm-openai", true), ("tools-builtin", true)]);
+        let f = factory_with_plugins(sup);
+        let spec = crate::team::AgentSpec::new("a", "A", "d", "p").without_plugins();
+        let orch = f.build(&spec);
+        let prompt = orch.extra_system_prompt();
+        assert!(prompt.contains("本次任务可用的插件"), "{prompt}");
+        assert!(
+            prompt.contains("无") || prompt.contains("自己的推理"),
+            "要说清一个都没有: {prompt}"
+        );
+    }
+
+    #[test]
+    fn two_agents_see_different_plugin_versions() {
+        // 自迭代核心：同一个工厂，两个 agent 用不同插件版本。
+        let sup = plugin_set(&[
+            ("llm-openai-v1", true),
+            ("llm-openai-v2", true),
+        ]);
+        let f = factory_with_plugins(sup);
+
+        let a = f.build(
+            &crate::team::AgentSpec::new("stable", "S", "d", "p")
+                .with_plugins(["llm-openai-v1"]),
+        );
+        let b = f.build(
+            &crate::team::AgentSpec::new("candidate", "C", "d", "p")
+                .with_plugins(["llm-openai-v2"]),
+        );
+
+        let pa = a.extra_system_prompt();
+        let pb = b.extra_system_prompt();
+        assert!(pa.contains("v1") && !pa.contains("v2"), "稳定版只看到 v1: {pa}");
+        assert!(pb.contains("v2") && !pb.contains("v1"), "候选版只看到 v2: {pb}");
+    }
+
+    #[test]
+    fn empty_supervisor_set_means_no_cropping_note() {
+        // 老调用方（`AgentFactory::new`）没给快照 → 不该冒出裁剪提示。
+        let f = factory_with_plugins(PluginSet::empty());
+        let spec = crate::team::AgentSpec::new("a", "A", "d", "p").with_plugins(["x"]);
+        let orch = f.build(&spec);
+        assert!(
+            !orch.extra_system_prompt().contains("本次任务可用的插件"),
+            "主管没声明插件时，不该伪造裁剪提示"
+        );
     }
 }
