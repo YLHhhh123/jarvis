@@ -664,6 +664,32 @@ impl Orchestrator {
             .first_of(PluginCapability::Tools)
             .and_then(|i| i.as_tools());
 
+        // 防护：取工具表与分发器都是插件同步方法，崩了不该让装配失败。
+        // 取不到就降级成空表（对话仍可用，只是没有工具）。
+        let (tools_reg, tools_disp) = match &tools {
+            Some(t) => {
+                let reg = crate::plugin::guard::guard_sync("tools-provider", || t.registry())
+                    .unwrap_or_else(|p| {
+                        tracing::error!(
+                            message = %p.message,
+                            "取工具表崩溃，降级为空表（对话仍可用，只是没有工具）"
+                        );
+                        crate::tools::ToolRegistry::new()
+                    });
+                let disp =
+                    crate::plugin::guard::guard_sync("tools-provider", || t.dispatcher())
+                        .unwrap_or_else(|p| {
+                            tracing::error!(
+                                message = %p.message,
+                                "取分发器崩溃，降级为空分发器"
+                            );
+                            ToolDispatcher::new()
+                        });
+                (reg, disp)
+            }
+            None => (crate::tools::ToolRegistry::new(), ToolDispatcher::new()),
+        };
+
         Ok(Self {
             chat,
             panic_probe: std::sync::atomic::AtomicBool::new(false),
@@ -671,15 +697,9 @@ impl Orchestrator {
             config,
             recall,
             recaller: Recaller::default(),
-            tools: tools
-                .as_ref()
-                .map(|t| t.registry())
-                .unwrap_or_else(crate::tools::ToolRegistry::new),
+            tools: tools_reg,
             stats: crate::stats::Stats::new(),
-            dispatcher: tools
-                .as_ref()
-                .map(|t| t.dispatcher())
-                .unwrap_or_else(ToolDispatcher::new),
+            dispatcher: tools_disp,
             stt: None,
             extra_system_prompt: String::new(),
         })

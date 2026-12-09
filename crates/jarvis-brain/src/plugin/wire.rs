@@ -156,8 +156,31 @@ pub fn collect_parts(registry: &PluginRegistry) -> Result<PluginParts, WireError
         let Some(PluginInstance::Tools(provider)) = registry.get(&id) else {
             continue;
         };
-        tools.merge(&provider.registry());
-        dispatcher_mut.merge(&provider.dispatcher());
+        // 防护：`registry()` / `dispatcher()` 是插件实现的同步方法。
+        //
+        // # 为什么纯取句柄也要防
+        //
+        // 它们不该 panic，但「不该」不等于「不会」—— 第三方实现里
+        // 一个 RwLock 用错、一个 `expect` 写错就会。而这里一崩，
+        // 整个装配就中断了，服务根本起不来。
+        //
+        // 所以：单个插件取句柄失败 → 跳过它并留痕，其余插件照常合并。
+        let reg = match super::guard::guard_sync(&id, || provider.registry()) {
+            Ok(v) => v,
+            Err(p) => {
+                notes.push(format!("插件 {id} 取工具表时崩溃，已跳过：{}", p.message));
+                continue;
+            }
+        };
+        let disp = match super::guard::guard_sync(&id, || provider.dispatcher()) {
+            Ok(v) => v,
+            Err(p) => {
+                notes.push(format!("插件 {id} 取分发器时崩溃，已跳过：{}", p.message));
+                continue;
+            }
+        };
+        tools.merge(&reg);
+        dispatcher_mut.merge(&disp);
         tool_plugin_count += 1;
     }
     if tool_plugin_count == 0 {
@@ -631,5 +654,86 @@ mod tests {
         let r = PluginRegistry::new();
         install_tools(&r, "tools-a", vec!["alpha"]);
         assert!(wire(&r, noop_exec(), orch_cfg()).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // 取句柄时的崩溃防护
+    // -----------------------------------------------------------------------
+
+    /// 取 `registry()` 就 panic 的坏插件。
+    struct PanicToolsPlugin;
+
+    struct PanicToolsHandle;
+
+    impl crate::plugin::ToolProvider for PanicToolsHandle {
+        fn registry(&self) -> ToolRegistry {
+            panic!("取工具表时故意的崩溃");
+        }
+        fn dispatcher(&self) -> ToolDispatcher {
+            ToolDispatcher::new()
+        }
+        fn name(&self) -> &str {
+            "panic-tools"
+        }
+    }
+
+    impl crate::plugin::BrainPlugin for PanicToolsPlugin {
+        fn id(&self) -> &str {
+            "tools-panic"
+        }
+        fn version(&self) -> &str {
+            "0"
+        }
+        fn description(&self) -> &str {
+            "坏插件"
+        }
+        fn capability(&self) -> PluginCapability {
+            PluginCapability::Tools
+        }
+        fn config_schema(&self) -> Vec<ConfigField> {
+            Vec::new()
+        }
+        fn build(&self, _c: &PluginConfig) -> crate::Result<PluginInstance> {
+            Ok(PluginInstance::Tools(Arc::new(PanicToolsHandle)))
+        }
+    }
+
+    /// 一个插件取工具表时崩了，**其余插件照常合并**。
+    ///
+    /// # 为什么这条重要
+    ///
+    /// 装配是启动期一次性动作。一个坏插件让装配中断，等于「装了个坏插件
+    /// 就再也起不来服务」—— 而用户可能根本不知道是它的问题。
+    /// 跳过它并留痕，才是可用的行为。
+    #[test]
+    fn panicking_tool_plugin_is_skipped_others_still_merge() {
+        crate::plugin::guard::reset_panic_count();
+        let r = minimal_chat_registry();
+
+        // 先装一个坏的
+        let bad: Arc<dyn crate::plugin::BrainPlugin> = Arc::new(PanicToolsPlugin);
+        r.install(
+            bad,
+            PluginInstance::Tools(Arc::new(PanicToolsHandle)),
+        )
+        .unwrap();
+        // 再装一个好的
+        install_tools(&r, "tools-good", vec!["good_tool"]);
+
+        let parts = collect_parts(&r).expect("坏插件不该让收集失败");
+
+        // 好的那个进来了
+        assert!(
+            parts.tools.get("good_tool").is_some(),
+            "好插件的工具必须在"
+        );
+        // 坏的留下痕迹
+        let notes = parts.notes.join("\n");
+        assert!(
+            notes.contains("崩溃") || notes.contains("跳过"),
+            "坏插件要留痕: {notes}"
+        );
+        // panic 被记了
+        assert!(crate::plugin::guard::total_panics() > 0);
     }
 }
