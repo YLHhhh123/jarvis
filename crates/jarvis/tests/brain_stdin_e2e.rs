@@ -184,13 +184,30 @@ struct TempDir {
 
 impl TempDir {
     fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
+
+        // # 为什么需要这个计数器（而不只靠时间戳）
+        //
+        // 原来只用 `SystemTime::now().as_nanos()` 做唯一化。Windows 上那是
+        // **不可靠**的：时钟分辨率约 100ns 级，多个并行测试在同一时间片里
+        // 调用会拿到**完全相同的纳秒值**，于是撞到同一个目录。
+        //
+        // 后果不是「目录名重复」这么简单：两个测试共享 `data/`，后写的
+        // `jarvis.toml` 覆盖前者，于是第一个测试的子进程连到了第二个测试
+        // 的 mock LLM 端口 —— `hits()` 计数就乱了。
+        //
+        // 症状是「单独跑全绿、并行跑偶发失败」，最难查的那一类。
+        // 计数器保证进程内唯一，时间戳继续负责跨进程唯一。
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
-            "nexus-e2e-{tag}-{}-{nanos}",
+            "nexus-e2e-{tag}-{}-{nanos}-{seq}",
             std::process::id()
         ));
         std::fs::create_dir_all(&path).expect("建临时目录");

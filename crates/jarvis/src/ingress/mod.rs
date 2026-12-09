@@ -115,6 +115,19 @@ pub struct PluginHealth {
     /// `Some(true)` 是**告警**：宿主崩了，所有对话调用会快速失败。
     /// 非隔离时是 `None`（这个概念不适用）。
     pub host_dead: Option<bool>,
+    /// 累计重启次数。
+    ///
+    /// # 为什么要报
+    ///
+    /// 重启是**正常**的自愈（崩了就再起一个），但「重启了 50 次」是
+    /// 告警信号 —— 有个稳定复现的崩溃在反复发生。只看 `host_dead: false`
+    /// 会把这种情况显示成完全健康。
+    pub restarts: u64,
+    /// 是否已放弃重启。
+    ///
+    /// 放弃后所有对话调用直接失败，直到人工介入。**必须报** ——
+    /// 否则从外部看只是「对话不好用了」，没人知道是重启到了上限。
+    pub given_up: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -396,6 +409,8 @@ impl BrainHandle {
                 isolated: d.plugin_health.is_isolated(),
                 host_id: d.plugin_health.host_id().map(|s| s.to_string()),
                 host_dead: d.plugin_health.host_dead(),
+                restarts: d.plugin_health.restarts(),
+                given_up: d.plugin_health.given_up(),
             },
         }
     }

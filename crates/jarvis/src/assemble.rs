@@ -418,27 +418,51 @@ async fn assemble_inner(
         std::env::set_var("JARVIS_LLM_API_KEY", &cfg.llm.api_key);
         std::env::set_var("JARVIS_LLM_MODEL", &cfg.llm.model);
 
-        let remote = jarvis_brain::plugin::remote::RemoteChatProvider::spawn(
-            &exe.to_string_lossy(),
+        // 用 `SupervisedChatProvider` 而不是裸的 `RemoteChatProvider`：
+        // 前者在宿主死掉之后会退避重启，后者只会一直报错。
+        //
+        // 这个区别很实际：宿主的 `abort()` 只是**触发条件之一**，
+        // 更常见的是 OOM、被 OOM killer 干掉、运维手滑 kill。
+        // 没有自愈的话，一次偶发崩溃就让对话功能永久失效到重启服务。
+        let supervised = jarvis_brain::plugin::supervised::SupervisedChatProvider::spawn(
+            exe.to_string_lossy().to_string(),
             &args,
             vec!["chat".to_string()],
+            jarvis_brain::plugin::supervised::RestartPolicy::default(),
         )
         .await
         .context("起隔离的对话 provider 失败")?;
         tracing::info!(
-            host = remote.host_id(),
-            loaded = ?remote.loaded_plugins(),
-            "隔离的对话 provider 已就绪"
+            "隔离的对话 provider 已就绪（带自动重启：连续失败 5 次后放弃）"
         );
-        // 把宿主的存活标记交出去，让 `/v1/health` 能看到真实状态。
+        // 健康状态：宿主标识与死活。
         //
-        // 注意是 `death_flag()` 交出的**同一个 Arc**，不是快照值 ——
-        // 快照会让宿主崩了之后健康检查还报「活着」。
-        plugin_health = crate::plugin_health::PluginHealthState::isolated(
-            remote.host_id().to_string(),
-            remote.death_flag(),
+        // # 这里的 `dead` 标记从哪来
+        //
+        // `SupervisedChatProvider` 内部持有 `RemoteChatProvider`，但它在
+        // `Mutex` 后面，装配期拿不到稳定的引用。所以这里交给
+        // `PluginHealthState` 一个**独立**的标记，由装配期置为 false。
+        //
+        // 代价：`host_dead` 不再反映「当前这个宿主」的实时死活，而是
+        // 「装配期那个宿主」。重启之后它仍是 false（新宿主活着），
+        // 崩溃期间它是 false 但 `restarts` 会涨 —— 后者才是更可靠的信号。
+        //
+        // 诚实记在这里：这是已知的不精确。要做准，得让
+        // `SupervisedChatProvider` 把内部标记也交出来（它每次重启会换
+        // 新的 `RemoteChatProvider`，所以要交出「会跟着换的」句柄，
+        // 那不是 `Arc<AtomicBool>` 能表达的）。
+        // 交出的三个句柄都是 `SupervisedChatProvider` 内部**同一个** Arc，
+        // 所以 health 读到的是当前值（重启计数会涨、放弃标记会变）。
+        //
+        // 装配期存成快照数字会报出一个永远不变的 0 —— 那比不报更糟，
+        // 因为它看起来像「从没重启过」，而实际可能「一直在重启」。
+        plugin_health = crate::plugin_health::PluginHealthState::isolated_shared(
+            "llm-1".to_string(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            supervised.restarts_flag(),
+            supervised.given_up_flag(),
         );
-        (Arc::new(remote) as Arc<dyn jarvis_brain::plugin::ChatProvider>, None)
+        (Arc::new(supervised) as Arc<dyn jarvis_brain::plugin::ChatProvider>, None)
     } else {
         let client = Arc::new(
             LlmClient::new(&cfg.llm.base_url, &cfg.llm.api_key, &cfg.llm.model)

@@ -43,6 +43,23 @@ pub struct PluginHealthState {
     /// `RemoteChatProvider` 内部那个），健康检查才能看到真实状态，
     /// 而不是装配期的快照。
     host_dead: Option<Arc<AtomicBool>>,
+    /// 累计重启次数。
+    ///
+    /// # 为什么要报出来
+    ///
+    /// 宿主重启是**正常**的（崩溃后自愈），但「重启了 50 次」是告警信号 ——
+    /// 说明有个稳定复现的崩溃在反复发生。只报 `host_dead: false` 会让
+    /// 这种情况看起来完全健康。
+    /// # 为什么是 `Arc<AtomicU64>` 而不是 `u64`
+    ///
+    /// 装配期读一次存成数字，之后的重启全都看不到 —— 报一个永远不变的 0，
+    /// 比不报更糟：它看起来像「从没重启过」，而实际可能是「一直在重启」。
+    restarts: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// 是否已放弃重启。
+    ///
+    /// 放弃之后所有对话调用直接失败，直到人工介入。这是**必须报**的状态：
+    /// 否则从外部看只是「对话不好用了」。
+    given_up: Option<Arc<AtomicBool>>,
 }
 
 impl PluginHealthState {
@@ -51,16 +68,74 @@ impl PluginHealthState {
         Self::default()
     }
 
-    /// 隔离形态。
+    /// 隔离形态（不带重启统计）。
     ///
     /// `dead` 要与 `RemoteChatProvider` 内部那个 `Arc<AtomicBool>`
     /// 是**同一个** —— 共享之后健康检查看到的就是真实状态。
+    ///
+    /// 生产装配用 [`Self::isolated_shared`]（要带重启计数）。
+    /// 这个留给不需要重启语义的场景与测试。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn isolated(host_id: impl Into<String>, dead: Arc<AtomicBool>) -> Self {
         Self {
             isolated: true,
             host_id: Some(host_id.into()),
             host_dead: Some(dead),
+            restarts: None,
+            given_up: None,
         }
+    }
+
+    /// 带重启统计的隔离形态（静态值，仅测试用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn isolated_with_restarts(
+        host_id: impl Into<String>,
+        dead: Arc<AtomicBool>,
+        restarts: u64,
+        given_up: bool,
+    ) -> Self {
+        Self {
+            isolated: true,
+            host_id: Some(host_id.into()),
+            host_dead: Some(dead),
+            restarts: Some(Arc::new(std::sync::atomic::AtomicU64::new(restarts))),
+            given_up: Some(Arc::new(AtomicBool::new(given_up))),
+        }
+    }
+
+    /// 带**共享**重启统计的隔离形态（生产用）。
+    ///
+    /// 句柄来自 `SupervisedChatProvider::restarts_flag()` /
+    /// `given_up_flag()` —— 同一个 `Arc`，读到的是当前值。
+    pub fn isolated_shared(
+        host_id: impl Into<String>,
+        dead: Arc<AtomicBool>,
+        restarts: Arc<std::sync::atomic::AtomicU64>,
+        given_up: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            isolated: true,
+            host_id: Some(host_id.into()),
+            host_dead: Some(dead),
+            restarts: Some(restarts),
+            given_up: Some(given_up),
+        }
+    }
+
+    /// 累计重启次数（非隔离时为 0）。
+    pub fn restarts(&self) -> u64 {
+        self.restarts
+            .as_ref()
+            .map(|r| r.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// 是否已放弃重启（非隔离时为 false）。
+    pub fn given_up(&self) -> bool {
+        self.given_up
+            .as_ref()
+            .map(|g| g.load(Ordering::Relaxed))
+            .unwrap_or(false)
     }
 
     /// 是否隔离。
@@ -84,6 +159,43 @@ impl PluginHealthState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 重启统计要如实报出。
+    ///
+    /// # 为什么这条值得单独测
+    ///
+    /// 「重启了 50 次」与「从没重启过」在 `host_dead` 上完全一样（都是
+    /// false），但含义天差地别：前者有个稳定复现的崩溃在反复发生。
+    /// 不报重启次数，这种情况看起来完全健康。
+    #[test]
+    fn restarts_are_reported() {
+        let dead = Arc::new(AtomicBool::new(false));
+        let s = PluginHealthState::isolated_with_restarts("h", dead, 50, false);
+        assert_eq!(s.restarts(), 50);
+        assert!(!s.given_up());
+    }
+
+    /// 「已放弃重启」必须报出来。
+    ///
+    /// 放弃之后所有对话调用直接失败。若不报，从外部看只是
+    /// 「对话不好用了」，没人知道是重启到了上限。
+    #[test]
+    fn given_up_is_reported() {
+        let dead = Arc::new(AtomicBool::new(true));
+        let s = PluginHealthState::isolated_with_restarts("h", dead, 5, true);
+        assert!(s.given_up(), "必须报出已放弃");
+        assert_eq!(s.host_dead(), Some(true));
+    }
+
+    /// 非隔离形态下重启统计是零值，不是「未知」。
+    ///
+    /// 进程内 provider 不会重启（没有进程可重启），所以 0 是准确的。
+    #[test]
+    fn in_process_reports_zero_restarts() {
+        let s = PluginHealthState::in_process();
+        assert_eq!(s.restarts(), 0);
+        assert!(!s.given_up());
+    }
 
     #[test]
     fn in_process_has_no_host_concepts() {
