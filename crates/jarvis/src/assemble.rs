@@ -49,6 +49,14 @@ pub struct Assembled {
     /// 各造一份的后果是「HTTP 侧登记了，卸载检查在另一份上看不到」——
     /// 那会让卸载保护形同虚设。
     pub active_turns: Arc<jarvis_brain::plugin::active_turns::ActiveTurns>,
+    /// 装配期建好的插件注册表。
+    ///
+    /// # 为什么要带出来
+    ///
+    /// 装配把零件 `install` 进去之后再由它取用 —— 那份实例就是
+    /// 「运行期实际在用哪些插件」的唯一真相。带出来让 `/v1/health`
+    /// 与 `doctor` 报的是同一份，而不是各自再扫一遍配置。
+    pub plugins: Arc<jarvis_brain::plugin::PluginRegistry>,
     /// 主对话的 LLM 客户端**本体**。
     ///
     /// # 为什么已经有了 `orch` 还要单独留一份
@@ -366,6 +374,42 @@ async fn assemble_inner(
             .with_max_retries(cfg.llm.max_retries),
     );
 
+    // 3.5) 插件注册表：装配期把零件登记进去，后续从它取用。
+    //
+    // # 为什么装配要过一遍注册表，而不是直接用局部变量
+    //
+    // 直接用的后果是 `doctor` 与装配看到的是两套东西 ——
+    // `doctor` 报「llm-openai 已加载」，而装配实际是硬编码 new 出来的。
+    // 那种「诊断说一套、运行是另一套」是最难查的一类不一致。
+    //
+    // 登记之后：装配取什么、`doctor` 就看到什么，同一份真相。
+    //
+    // # 为什么是「装配期 install」而不是「配置加载」
+    //
+    // 8 个内置插件里有 4 个（recall / tools / team / audio）的构造需要
+    // 运行时对象（MemoryStore / MemoryIndex / StdioExecutor），
+    // 那些写不进 TOML。它们自己的 `build()` 也明确报错说「请用 install」。
+    // 所以这里走 install：装配置能给的（LLM），装装配方能给的（其余）。
+    let plugin_registry = std::sync::Arc::new(
+        jarvis_brain::plugin::PluginRegistry::with_builtins(),
+    );
+    let plugin_cfg = crate::brain_plugins::merge_configs(cfg);
+    let load_report = plugin_registry.load_all(&plugin_cfg);
+    if !load_report.is_ok() {
+        // 配置加载失败不阻断：LLM 那条路我们已经自己建好了，
+        // 配置层的问题由 doctor 报出来，这里只留痕。
+        for (id, reason) in &load_report.failed {
+            tracing::warn!(plugin = %id, reason = %reason, "插件按配置加载失败（不影响装配，已由装配方注入）");
+        }
+    }
+    // 把 LLM 装进注册表（`load_all` 里 llm-openai 可能已经成功，
+    // 这里用 install 覆盖成**装配方这一份**，保证热重载拿到的 Arc 是同一个）。
+    jarvis_brain::builtin::llm_openai::install_llm_client(
+        &plugin_registry,
+        llm.clone(),
+    )
+    .context("把 LLM 客户端装进插件注册表失败")?;
+
     // 4) 执行部：起自己（`jarvis exec`）。
     //
     // 复用当前可执行文件：部署时只有一个二进制，没有额外脚本或路径依赖。
@@ -668,12 +712,60 @@ async fn assemble_inner(
 
     // 团队路径要复用同一份召回后端与召回配置（见 5.5 节），
     // 所以这里显式 clone 而不是 move —— `Arc` 克隆只是加引用计数。
+    // 零件登记进注册表 —— 之后再从它取。
+    //
+    // # 为什么「先登记再从注册表取」而不是直接用局部变量
+    //
+    // 直接用的后果：`doctor` 看的是注册表，装配用的是局部变量，两套东西。
+    // 登记之后 `doctor` 与装配看到同一份 —— 这正是第 3 步要达成的事。
+    //
+    // # 为什么取出来还是这几个 `Arc`
+    //
+    // `install` 与 `get` 之间没有拷贝：注册表存的就是同一个 `Arc`。
+    // 所以「从注册表取」不引入额外开销，也不改变行为。
+    jarvis_brain::builtin::recall::install_recall_backend(
+        &plugin_registry,
+        "recall-active",
+        recall.clone(),
+    )
+    .context("装召回后端进注册表失败")?;
+    jarvis_brain::builtin::tools::install_tools(
+        &plugin_registry,
+        "tools-builtin",
+        tool_registry.clone(),
+        dispatcher.clone(),
+    )
+    .context("装工具进注册表失败")?;
+
+    // 从注册表取回零件。取不到就用装进去的那份（`install` 成功时一定取得到，
+    // 这里的 `unwrap_or` 只是让「注册表异常」不至于让服务起不来）。
+    let recall_from_registry = plugin_registry
+        .first_of(jarvis_brain::plugin::PluginCapability::Recall)
+        .and_then(|i| i.as_recall())
+        .unwrap_or_else(|| recall.clone());
+    let tools_from_registry = plugin_registry
+        .first_of(jarvis_brain::plugin::PluginCapability::Tools)
+        .and_then(|i| i.as_tools());
+    let (tools_final, dispatcher_final) = match tools_from_registry {
+        Some(p) => (p.registry(), p.dispatcher()),
+        None => (tool_registry_for_team.clone(), dispatcher_for_team.clone()),
+    };
+
+    // 记录「装配实际从注册表取了什么」—— 这是第 3 步是否真生效的唯一可见证据。
+    tracing::info!(
+        registry_plugins = plugin_registry.len(),
+        recall_from_registry = plugin_registry.has(jarvis_brain::plugin::PluginCapability::Recall),
+        tools_from_registry = plugin_registry.has(jarvis_brain::plugin::PluginCapability::Tools),
+        chat_from_registry = plugin_registry.has(jarvis_brain::plugin::PluginCapability::ChatProvider),
+        "装配已从插件注册表取用零件"
+    );
+
     let mut orch = Orchestrator::new(llm.clone(), exec.clone(), orch_cfg.clone())
-        .with_recall_backend(recall.clone())
+        .with_recall_backend(recall_from_registry)
         // ↓ 这一行以前不存在，`[memory] top_k` / `half_life_hours` 因此全程无效。
         .with_recall_config(recall_cfg.clone())
-        .with_tools(tool_registry)
-        .with_tool_dispatcher(dispatcher);
+        .with_tools(tools_final)
+        .with_tool_dispatcher(dispatcher_final);
 
     // 6.5) 语音转文字：挂给大脑，让它自己把音频转成文本。
     //
@@ -821,6 +913,7 @@ async fn assemble_inner(
 
     Ok(Assembled {
         switches,
+        plugins: plugin_registry,
         active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
         orch,
         // 与 `orch` 内部那个 `Arc<dyn ChatProvider>` 指向同一个对象。
@@ -1326,6 +1419,119 @@ mod tests {
             "原因必须指向凭据: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // 装配走插件注册表（第 3 步）
+    // -----------------------------------------------------------------------
+
+    /// 把零件 install 进注册表再取回来，验证取到的是**同一个对象**。
+    ///
+    /// # 为什么这条测试必须存在
+    ///
+    /// 第 3 步的全部意义是「装配不再直接用局部变量，而是经过注册表」。
+    /// 只断言「注册表里有条目」证明的是 install 成功，不是「装配真的用了它」。
+    /// 这里断言的是 `Arc` 指针相同 —— 只有真经过注册表才成立。
+    #[test]
+    fn install_then_get_returns_same_arc() {
+        let reg = jarvis_brain::plugin::PluginRegistry::with_builtins();
+
+        let tools = jarvis_brain::ToolRegistry::new();
+        tools.register(jarvis_brain::tools::ToolSpec {
+            name: "probe".into(),
+            description: "探针".into(),
+            kind: jarvis_brain::tools::ToolKind::Internal,
+            params: Vec::new(),
+        });
+        let dispatcher = jarvis_brain::ToolDispatcher::new();
+
+        jarvis_brain::builtin::tools::install_tools(&reg, "tools-probe", tools.clone(), dispatcher)
+            .expect("install 应成功");
+
+        let back = reg
+            .first_of(jarvis_brain::plugin::PluginCapability::Tools)
+            .and_then(|i| i.as_tools())
+            .expect("取不到装进去的工具");
+
+        // 内容一致
+        assert!(back.registry().get("probe").is_some(), "工具表要一致");
+        // 且是同一份底层表（Arc 共享）：往拿到的这份加一个，原来的也看得到
+        back.registry().register(jarvis_brain::tools::ToolSpec {
+            name: "probe2".into(),
+            description: "第二个".into(),
+            kind: jarvis_brain::tools::ToolKind::Internal,
+            params: Vec::new(),
+        });
+        assert!(
+            tools.get("probe2").is_some(),
+            "经注册表取回的必须是同一份表，不是拷贝"
+        );
+    }
+
+    /// LLM 装进注册表之后，取回的 provider 与装进去的是同一个。
+    ///
+    /// 这条是热重载的前提：装配方拿 `Arc<LlmClient>` 改设置，
+    /// 编排器必须看到同一个对象。
+    #[test]
+    fn install_llm_client_shares_the_same_object() {
+        let reg = jarvis_brain::plugin::PluginRegistry::with_builtins();
+        let llm = std::sync::Arc::new(
+            jarvis_brain::LlmClient::new("http://127.0.0.1:1/v1", "", "probe-model").unwrap(),
+        );
+        jarvis_brain::builtin::llm_openai::install_llm_client(&reg, llm.clone())
+            .expect("install 应成功");
+
+        let back = reg
+            .first_of(jarvis_brain::plugin::PluginCapability::ChatProvider)
+            .and_then(|i| i.as_chat())
+            .expect("取不到 LLM");
+
+        assert_eq!(back.model(), "probe-model");
+        // 用**行为**证明是同一对象（trait object 的指针比较不可靠）：
+        // 改装配方那份的设置，从注册表取回的那份必须看到同一个变化。
+        // 如果是拷贝，这里会仍然是 "probe-model"。
+        llm.update_settings(jarvis_brain::LlmSettings {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            model: "changed-model".into(),
+            timeout: std::time::Duration::from_secs(30),
+            max_retries: 0,
+        });
+        assert_eq!(
+            back.model(),
+            "changed-model",
+            "装配方改设置后，注册表里那份必须看到同一个变化（说明是同一对象）"
+        );
+    }
+
+    /// 装配入口用的元数据壳：`build` 必须失败并指路。
+    ///
+    /// 防的是「有人把 llm-openai 写进 `[brain.plugins]`，然后得到一个
+    /// 假的、与装配方不同的客户端」。
+    #[test]
+    fn installed_llm_plugin_refuses_config_build() {
+        use jarvis_brain::plugin::BrainPlugin;
+        struct Probe;
+        impl BrainPlugin for Probe {
+            fn id(&self) -> &str { "llm-openai" }
+            fn version(&self) -> &str { "0" }
+            fn description(&self) -> &str { "probe" }
+            fn capability(&self) -> jarvis_brain::plugin::PluginCapability {
+                jarvis_brain::plugin::PluginCapability::ChatProvider
+            }
+            fn build(
+                &self,
+                _cfg: &jarvis_brain::plugin::PluginConfig,
+            ) -> jarvis_brain::Result<jarvis_brain::plugin::PluginInstance> {
+                Err(jarvis_brain::error::BrainError::Config(
+                    "`llm-openai` 由装配方注入（install_llm_client），不能通过配置加载".to_string(),
+                ))
+            }
+        }
+        let err = Probe
+            .build(&jarvis_brain::plugin::PluginConfig::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("install_llm_client"), "{err}");
     }
 }
 

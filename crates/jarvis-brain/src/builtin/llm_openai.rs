@@ -106,6 +106,51 @@ impl ChatProvider for OpenAiChatProvider {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LlmOpenAiPlugin;
 
+/// 把装配方建好的 `LlmClient` 装进注册表。
+///
+/// # 为什么需要它（而不是让 `build` 自己建）
+///
+/// 装配方要拿到那个 `Arc<LlmClient>` 做热重载（`update_settings`）——
+/// 它必须是**同一个对象**。`build` 内部 new 一个的话，热重载改的是
+/// 装配方手里那份，而编排器用的是 `build` 建的另一份，改了不生效。
+///
+/// 所以：装配方 new 一次，install 进来，注册表与编排器指向同一个 `Arc`。
+pub fn install_llm_client(
+    registry: &crate::plugin::PluginRegistry,
+    client: Arc<LlmClient>,
+) -> Result<()> {
+    registry.install(
+        Arc::new(InstalledLlm),
+        PluginInstance::Chat(client as Arc<dyn crate::plugin::ChatProvider>),
+    )
+}
+
+/// 装配入口用的元数据壳。`build` 永远失败 —— 它只走 `install`。
+///
+/// 与 `recall` / `tools` / `team` / `audio` 的同名结构同一个套路：
+/// 「这个插件存在，但只能由装配方注入」。
+struct InstalledLlm;
+
+impl BrainPlugin for InstalledLlm {
+    fn id(&self) -> &str {
+        "llm-openai"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn description(&self) -> &str {
+        "OpenAI 兼容对话（由装配方注入客户端）"
+    }
+    fn capability(&self) -> crate::plugin::PluginCapability {
+        crate::plugin::PluginCapability::ChatProvider
+    }
+    fn build(&self, _cfg: &PluginConfig) -> Result<PluginInstance> {
+        Err(crate::error::BrainError::Config(
+            "`llm-openai` 由装配方注入（install_llm_client），不能通过配置加载".to_string(),
+        ))
+    }
+}
+
 impl BrainPlugin for LlmOpenAiPlugin {
     fn id(&self) -> &str {
         "llm-openai"

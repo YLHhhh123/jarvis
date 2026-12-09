@@ -1396,6 +1396,7 @@ async fn run_chat(cfg: &AppConfig, cwd: PathBuf) -> Result<()> {
     let assemble::Assembled {
         switches: _,
         active_turns: _,
+        plugins: _,
         orch,
         llm: _llm,
         exec,
