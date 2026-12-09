@@ -281,4 +281,59 @@ Windows 时钟分辨率约 100ns 级，并行测试在同一时间片里调用�
    内部 `RemoteChatProvider`，所以它的死活标记是「会跟着换的」句柄，
    那不是 `Arc<AtomicBool>` 能表达的。目前 `host_dead` 反映的是装配期
    那个宿主。更可靠的信号是 `restarts`（会涨）。这一点写在代码注释里。
-3. **team / audio 装进注册表** —— 装配里目前只有 recall/tools/llm 走了注册表。
+3. **`audio` 的合成路径没进注册表** —— 目前只接了识别（`SttRouter`）。
+   TTS 仍走 `openai_compat` 里那条路，不进插件体系。
+
+## 九、team / audio 也进注册表了
+
+此前装配里只有 recall / tools / llm 走注册表，**team 与 audio 是绕开的**：
+`[team]` 直接构造 `Supervisor` 塞进 `Deps.team`，`[audio.stt]` 直接构造
+`SttRouter` 挂给 orch。后果是 `jarvis doctor` 与 `/v1/plugins` 里看不到它们，
+运维问「团队开了没、语音配了没」只能翻配置。
+
+### audio：让路由本身实现 `AudioBackend`
+
+注册表的 `PluginInstance::Audio` 装的是**单个** `Arc<dyn AudioBackend>`，
+而真实部署的语音能力是一个**路由**（多后端按优先级降级）。两种做法：
+
+1. 让注册表能装多个 Audio 实例，装配方自己挑 —— 等于把降级逻辑搬到装配方，
+   而装配方不该知道「谁先谁后」这种运行期策略。
+2. 让路由自身满足 `AudioBackend` —— 从注册表视角看它就是「一个能转写的后端」，
+   降级是它的内部事务。
+
+选 2。约 20 行实现，换来「语音也是一个插件」，与 recall / tools / llm 形态一致。
+另加 `install_audio_backend`（直接收 `AudioBackend`）—— 原有的
+`install_stt_backend` 收的是 `SttBackend` 并包一层 `SttAsAudio`，
+那会把路由拆成单后端、丢掉降级。
+
+### team：`AgentRegistry` 是 `Arc` 内部，clone 不深拷贝
+
+`AgentRegistry` 内部是 `Arc<RwLock<Vec<AgentSpec>>>`，所以 `clone()` 只加
+引用计数 —— 注册表里那份与 `Supervisor` 手里那份是**同一个**对象，
+运行期增删智能体两边都看得见。有测试守着这条（往装配方那份加一个，
+注册表那份必须看到）。
+
+### 踩到一个静默降级的坑
+
+最初用 `first_of(Audio)` 取回刚装进去的 `stt-router`。但 `first_of`
+按 id **字典序**取第一个，而配置里同时有 `audio-openai`（`load_all`
+加载的单后端）—— `audio-openai` < `stt-router`，于是取到的是单后端。
+
+**后果是静默降级**：日志显示「语音已接入」，实际行为从「多后端
+按优先级降级」退化成「单后端硬扛」。不报错、不告警，只在第一个
+后端挂掉时才暴露。
+
+改成按 id 精确取（`get("stt-router")` / `get("team-default")`）。
+并加测试 `first_of_picks_by_lexical_order_not_by_intent` 把这个陷阱
+钉死 —— 那条测试**故意**断言 `first_of` 取到错的那个，就是为了让
+将来想「用 first_of 简化一下」的人看到证据。
+
+实测：
+
+```
+INFO 语音转文字已接入大脑（经插件注册表） plugin="stt-router"
+INFO [team] 多智能体团队已装配 agents=3 max_delegations=3
+INFO 团队已登记进插件注册表 agents=3 max_delegations=3
+```
+
+`plugin="stt-router"` 这个值就是证据：取到的是路由本体，不是单后端。

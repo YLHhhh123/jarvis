@@ -259,6 +259,32 @@ pub fn install_stt_backend(
     registry.install(plugin, PluginInstance::Audio(Arc::new(SttAsAudio::stt_only(backend))))
 }
 
+/// 把**已经是** `AudioBackend` 的对象登记进注册表。
+///
+/// 与 [`install_stt_backend`] 的区别：那个接受 `SttBackend` 并包一层
+/// [`SttAsAudio`]（只做识别）；这个直接收 `AudioBackend` —— 用于
+/// 本身就已经同时具备（或明确不具备）识别与合成能力的对象，
+/// 比如 `SttRouter`（多后端降级，无合成）。
+///
+/// # 为什么需要两个入口
+///
+/// `SttAsAudio` 的语义是「把纯 STT 后端适配成 Audio 后端」，它**主动**
+/// 声明 `has_tts() == false`。如果先包一层再装，`SttRouter` 就要被
+/// 拆成单个后端（丢掉降级能力）。
+///
+/// 直接收 `AudioBackend`，路由作为一个整体进注册表 —— 从注册表视角
+/// 看它就是「一个后端」，降级是它自己的事。
+pub fn install_audio_backend(
+    registry: &crate::plugin::PluginRegistry,
+    id: &str,
+    backend: Arc<dyn crate::plugin::AudioBackend>,
+) -> crate::error::Result<()> {
+    let plugin: Arc<dyn BrainPlugin> = Arc::new(InstalledAudio {
+        id: id.to_string(),
+    });
+    registry.install(plugin, PluginInstance::Audio(backend))
+}
+
 /// 装配入口用的元数据壳。`build` 永远失败 —— 它只走 `install`。
 struct InstalledAudio {
     id: String,

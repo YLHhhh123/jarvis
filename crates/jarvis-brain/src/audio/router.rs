@@ -146,6 +146,51 @@ impl SttRouter {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 当作单个 AudioBackend 使用
+// ---------------------------------------------------------------------------
+
+/// # 为什么让路由本身也实现 `AudioBackend`
+///
+/// 插件注册表里 `PluginInstance::Audio` 装的是 **单个** `Arc<dyn AudioBackend>`。
+/// 而真实部署的「语音能力」是一个**路由**（多个后端按优先级降级）。
+///
+/// 两种做法：
+///
+/// 1. 让注册表能装多个 Audio 实例，装配方自己去挑 —— 那等于把降级逻辑
+///    搬到装配方，而装配方本来就不该知道「谁先谁后」这种运行期策略。
+/// 2. 让路由自身满足 `AudioBackend` —— 从注册表的视角看，它就是
+///    「一个能转写的后端」，降级是它的内部事务。
+///
+/// 选 2。这条实现的代价约 20 行，换来的是「语音也是一个插件」，
+/// 与 recall / tools / llm 的装配形态一致 —— 装配方只需要 `first_of(Audio)`
+/// 然后取回来用，不必区分「这是单个后端还是路由」。
+#[async_trait::async_trait]
+impl crate::plugin::AudioBackend for SttRouter {
+    async fn transcribe(
+        &self,
+        req: SttRequest,
+    ) -> std::result::Result<SttResponse, crate::audio::AudioError> {
+        // 直接转给上面的降级实现 —— 不重复写一遍「试、失败、再试」。
+        self.transcribe(req).await
+    }
+
+    fn name(&self) -> &str {
+        "stt-router"
+    }
+
+    fn has_stt(&self) -> bool {
+        self.has_available()
+    }
+
+    fn model(&self) -> Option<&str> {
+        // 路由没有单一模型名 —— 每个后端各有一个。返回 `None` 比返回
+        // 第一个后端的名更诚实：doctor 那边会显示「stt-router」，
+        // 具体后端要靠 `backend_names()` 看。
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

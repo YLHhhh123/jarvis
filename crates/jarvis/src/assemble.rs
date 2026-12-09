@@ -945,10 +945,50 @@ async fn assemble_inner(
     // 实例（见 5.5 节），它也要挂同一个路由，否则「开了团队，语音就坏了」。
     let mut stt_router = None;
     if let Some(router) = cfg.audio.stt.as_ref().and_then(|s| s.build_router()) {
+        // 走注册表：装进去再取回来。
+        //
+        // # 为什么路由也要装
+        //
+        // 语音此前是唯一一个**绕开注册表**的零件（`[audio.stt]` 直接构造
+        // `SttRouter` 然后挂给 orch）。后果是 `jarvis doctor` 与
+        // `/v1/plugins` 里看不到语音，运维问「语音配了没」只能翻配置。
+        //
+        // `SttRouter` 已实现 `AudioBackend`（见 router.rs），所以从注册表
+        // 的视角看它就是「一个能转写的后端」，降级是它的内部事务。
+        jarvis_brain::builtin::audio::install_audio_backend(
+            &plugin_registry,
+            "stt-router",
+            Arc::new(router.as_ref().clone()) as Arc<dyn jarvis_brain::plugin::AudioBackend>,
+        )
+        .context("装语音后端进注册表失败")?;
+
+        // 取回来 —— **按 id 精确取**，不用 `first_of`。
+        //
+        // # 为什么这里不能 `first_of`
+        //
+        // `first_of` 按 id **字典序**取第一个。语音这个能力上可能同时有
+        // `audio-openai`（配置加载进来的单后端）与 `stt-router`（装配方
+        // 注入的路由）—— 字典序里 `audio-openai` 在前，于是取到的是**单后端**，
+        // 把降级能力悄悄丢了。
+        //
+        // 这个 bug 的可怕之处是它不报错：日志显示「语音已接入」，
+        // 实际行为从「多后端降级」退化成「单后端硬扛」。所以装配方
+        // 必须按自己的 id 取，而不是「随便拿一个该能力的」。
+        let audio_final = plugin_registry
+            .get("stt-router")
+            .and_then(|i| i.as_audio())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "语音后端刚 install 进插件注册表，却取不出来 —— \
+                     注册表状态异常。跑 `jarvis doctor` 看插件列表。"
+                )
+            })?;
+
         tracing::info!(
             backends = ?router.backend_names(),
             available = router.has_available(),
-            "语音转文字已接入大脑"
+            plugin = audio_final.name(),
+            "语音转文字已接入大脑（经插件注册表）"
         );
         orch = orch.with_stt(router.clone());
         stt_router = Some(router);
@@ -1048,6 +1088,42 @@ async fn assemble_inner(
 
         team_summary = Some(cfg.team.summary());
         tracing::info!(summary = ?team_summary, "[team] 多智能体团队已装配");
+
+        // 走注册表：装进去再取回来。
+        //
+        // # 为什么团队也要装
+        //
+        // 团队此前与语音一样，是绕开注册表的零件（直接构造 `Supervisor`
+        // 然后塞进 `Deps.team`）。后果是 `jarvis doctor` 看不到
+        // `team-default`，运维问「团队开了没、有几个智能体」只能翻配置。
+        //
+        // `AgentRegistry` 内部是 `Arc<RwLock<Vec<_>>>`，`clone()` 只加引用
+        // 计数 —— 所以注册表里那份与 `Supervisor` 手里那份是**同一个**
+        // 对象，运行期增删智能体两边都看得见。
+        jarvis_brain::builtin::team::install_team(
+            &plugin_registry,
+            "team-default",
+            registry.as_ref().clone(),
+            cfg.team.max_delegations,
+        )
+        .context("装团队进注册表失败")?;
+
+        // 取回来确认 —— 取不到说明注册表状态异常，与 recall / tools 同一口径。
+        let team_final = plugin_registry
+            .get("team-default")
+            .and_then(|i| i.as_team())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "团队刚 install 进插件注册表，却取不出来 —— \
+                     注册表状态异常。跑 `jarvis doctor` 看插件列表。"
+                )
+            })?;
+        tracing::info!(
+            agents = team_final.agents().map(|a| a.len()).unwrap_or(0),
+            max_delegations = team_final.max_delegations(),
+            "团队已登记进插件注册表"
+        );
+
         team = Some(Arc::new(sup));
     } else {
         tracing::debug!("[team] 未启用，走单大脑路径");
@@ -1603,6 +1679,163 @@ mod tests {
     // -----------------------------------------------------------------------
     // 装配走插件注册表（第 3 步）
     // -----------------------------------------------------------------------
+
+    /// 假 STT 后端：只报名字，不真转写。
+    struct FakeStt {
+        name: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl jarvis_brain::SttBackend for FakeStt {
+        async fn transcribe(
+            &self,
+            _req: jarvis_brain::audio::SttRequest,
+        ) -> std::result::Result<
+            jarvis_brain::audio::SttResponse,
+            jarvis_brain::audio::AudioError,
+        > {
+            Ok(jarvis_brain::audio::SttResponse {
+                text: format!("{} 转写结果", self.name),
+                language: None,
+                duration_ms: None,
+                backend: self.name.to_string(),
+            })
+        }
+
+        fn name(&self) -> &str {
+            self.name
+        }
+    }
+
+    /// **`first_of` 按字典序取，会选错插件 —— 装配必须按 id 取。**
+    ///
+    /// # 这条测试守的是一个真实发生过的 bug
+    ///
+    /// 语音那一路最初用 `first_of(Audio)` 取回刚装进去的 `stt-router`。
+    /// 但配置里同时有 `audio-openai`（`load_all` 加载的单后端），
+    /// 而 `first_of` 按 id **字典序**取第一个 —— `audio-openai` < `stt-router`，
+    /// 于是取到的是单后端。
+    ///
+    /// 后果是**静默降级**：日志显示「语音已接入」，实际行为从
+    /// 「多后端按优先级降级」退化成「单后端硬扛」。不报错、不告警，
+    /// 只在第一个后端挂掉时才暴露。
+    ///
+    /// 所以这条测试不是测「注册表能用」，而是测「装配用对了取法」。
+    #[test]
+    fn first_of_picks_by_lexical_order_not_by_intent() {
+        let reg = jarvis_brain::plugin::PluginRegistry::with_builtins();
+
+        // 装一个 id 字典序在前的 Audio，再装一个在后的
+        let early: Arc<dyn jarvis_brain::plugin::AudioBackend> =
+            Arc::new(jarvis_brain::builtin::audio::SttAsAudio::stt_only(Arc::new(
+                FakeStt { name: "early" },
+            )));
+        let late: Arc<dyn jarvis_brain::plugin::AudioBackend> =
+            Arc::new(jarvis_brain::builtin::audio::SttAsAudio::stt_only(Arc::new(
+                FakeStt { name: "late" },
+            )));
+
+        jarvis_brain::builtin::audio::install_audio_backend(&reg, "aaa-first", early)
+            .expect("装第一个");
+        jarvis_brain::builtin::audio::install_audio_backend(&reg, "zzz-second", late)
+            .expect("装第二个");
+
+        // `first_of` 拿到的必然是字典序最小的那个
+        let picked = reg
+            .first_of(jarvis_brain::plugin::PluginCapability::Audio)
+            .and_then(|i| i.as_audio())
+            .expect("应当有一个 Audio");
+        assert_eq!(
+            picked.name(),
+            "early",
+            "first_of 按字典序取 —— 这就是为什么装配不能用它"
+        );
+
+        // 按 id 取才能拿到想要的那个
+        let by_id = reg
+            .get("zzz-second")
+            .and_then(|i| i.as_audio())
+            .expect("按 id 应当取得到");
+        assert_eq!(by_id.name(), "late", "按 id 取才准确");
+    }
+
+    /// 语音路由装进注册表后，取回的是**路由本身**而不是被拆开的单后端。
+    ///
+    /// 这条守的是「降级能力没有在装配过程中丢掉」。
+    #[test]
+    fn audio_router_survives_registry_roundtrip() {
+        let reg = jarvis_brain::plugin::PluginRegistry::with_builtins();
+
+        let router = jarvis_brain::SttRouter::new(vec![
+            Arc::new(FakeStt { name: "primary" }),
+            Arc::new(FakeStt { name: "backup" }),
+        ]);
+        let router_arc = Arc::new(router.clone());
+
+        jarvis_brain::builtin::audio::install_audio_backend(
+            &reg,
+            "stt-router",
+            router_arc as Arc<dyn jarvis_brain::plugin::AudioBackend>,
+        )
+        .expect("装路由");
+
+        let back = reg
+            .get("stt-router")
+            .and_then(|i| i.as_audio())
+            .expect("按 id 取回");
+
+        // 路由整体进的注册表：名字是 stt-router，不是 primary/backup
+        assert_eq!(
+            back.name(),
+            "stt-router",
+            "取回的应当是路由本体，不是被拆开的某个后端"
+        );
+        assert!(back.has_stt(), "路由有可用后端时应当声明有 STT");
+    }
+
+    /// 团队登记后，注册表里那份与 `Supervisor` 手里那份是**同一个**
+    /// `AgentRegistry`（内部 `Arc`）。
+    ///
+    /// # 为什么这条重要
+    ///
+    /// 若 install 时深拷贝了智能体列表，运行期增删智能体就只影响其中一边 ——
+    /// 表现是「doctor 说有 3 个智能体，实际只能委派 2 个」这种对不上。
+    #[test]
+    fn installed_team_shares_the_same_agent_registry() {
+        let reg = jarvis_brain::plugin::PluginRegistry::with_builtins();
+
+        let agents = jarvis_brain::team::AgentRegistry::new();
+        let before = agents.len();
+
+        jarvis_brain::builtin::team::install_team(&reg, "team-default", agents.clone(), 3)
+            .expect("装团队");
+
+        let back = reg
+            .get("team-default")
+            .and_then(|i| i.as_team())
+            .expect("按 id 取回");
+
+        let shared = back.agents().expect("启用态应当有 agents");
+        assert_eq!(shared.len(), before, "初值一致");
+
+        // 往**装配方手里那份**加一个，注册表那份必须看到 ——
+        // 证明两者是同一个对象，不是拷贝。
+        agents.register(jarvis_brain::team::AgentSpec {
+            id: "probe-agent".into(),
+            name: "探针".into(),
+            description: "测试用".into(),
+            system_prompt: "你是探针".into(),
+            tools: Vec::new(),
+            plugins: None,
+            max_turns: 1,
+            timeout: std::time::Duration::from_secs(30),
+        });
+        assert_eq!(
+            shared.len(),
+            before + 1,
+            "注册表那份必须看到装配方的增删 —— 否则就是深拷贝了"
+        );
+    }
 
     /// 把零件 install 进注册表再取回来，验证取到的是**同一个对象**。
     ///
