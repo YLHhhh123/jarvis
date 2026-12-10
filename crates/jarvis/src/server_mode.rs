@@ -807,18 +807,39 @@ pub(crate) async fn run_turn_streaming(
                 i.audio = audio;
                 i
             };
-            jarvis_brain::handle_team_turn_in_session(
-                sup,
-                session,
-                evolve,
-                &deps.evolve_cfg,
-                &deps.guard,
-                deps.reflector.as_deref(),
-                &persona.core,
-                persona,
-                input,
-            )
-            .await
+            // 团队路径同样支持流式：sink 只接主代理的最终生成，
+            // 子智能体的产出照旧汇总成 delegations（见 supervisor 文档）。
+            match sink.as_mut() {
+                Some(s) => {
+                    jarvis_brain::handle_team_turn_in_session_streaming(
+                        sup,
+                        session,
+                        evolve,
+                        &deps.evolve_cfg,
+                        &deps.guard,
+                        deps.reflector.as_deref(),
+                        &persona.core,
+                        persona,
+                        input,
+                        &mut **s,
+                    )
+                    .await
+                }
+                None => {
+                    jarvis_brain::handle_team_turn_in_session(
+                        sup,
+                        session,
+                        evolve,
+                        &deps.evolve_cfg,
+                        &deps.guard,
+                        deps.reflector.as_deref(),
+                        &persona.core,
+                        persona,
+                        input,
+                    )
+                    .await
+                }
+            }
             .map(|out| TurnResult {
                 outcome: out.clone().into_turn_outcome(),
                 delegations: out.delegations,

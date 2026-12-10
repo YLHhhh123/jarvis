@@ -810,6 +810,97 @@ impl Supervisor {
         })
     }
 
+    /// 流式版的 [`Self::handle_turn_with_items`]。
+    ///
+    /// # 只有主代理的最终生成走流式
+    ///
+    /// 委派出去的子智能体**不流式**，这是刻意的：
+    ///
+    /// * 它们的输出是**给主代理的上下文**，不是给用户的话。用户不该看到
+    ///   子智能体在内部自言自语；
+    /// * 一次委派可能并发多个子智能体，把它们的增量混进同一个 sink，
+    ///   用户会看到几段不同的话交错喷出来。
+    ///
+    /// 所以 sink 只接主代理那一次 `summarize`。子智能体的产出照旧通过
+    /// `budget` 汇总成 `delegations`，最后随收尾帧一起交给前端。
+    ///
+    /// # 退化路径同样透传
+    ///
+    /// `enable_delegation == false` 或注册表为空时，整轮就是一次普通编排。
+    /// 那条路径把 sink 直接交给编排器 —— 它是**最能**流式的一条，因为
+    /// 中间没有任何委派开销。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_turn_with_items_streaming(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        extra_items: Vec<crate::memory::MemoryItem>,
+        sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> Result<TeamOutcome> {
+        let started = Instant::now();
+
+        self.budget.reset();
+        self.announce_once();
+
+        // 退化路径：与 `handle_turn_with_items` 逐字相同，只是多带 sink。
+        if !self.config.enable_delegation || self.registry.is_empty() {
+            let outcome = self
+                .orchestrator
+                .handle_turn_with_recall_and_items_streaming(
+                    persona, user_text, extra_items, sink,
+                )
+                .await?;
+            return Ok(TeamOutcome {
+                reply: outcome.reply,
+                executed: outcome.executed,
+                delegations: Vec::new(),
+                trace: outcome.trace,
+                total_elapsed_ms: started.elapsed().as_millis() as u64,
+                task_id: outcome.task_id,
+                decision: outcome.decision,
+                transcription: outcome.transcription,
+                usage: outcome.usage,
+            });
+        }
+
+        // 正常路径：主代理自己决定要不要委派。它的最终生成走流式。
+        let outcome = self
+            .orchestrator
+            .handle_turn_with_recall_and_items_streaming(persona, user_text, extra_items, sink)
+            .await?;
+
+        let delegations = self.budget.drain();
+        let total_elapsed_ms = started.elapsed().as_millis() as u64;
+
+        if !delegations.is_empty() {
+            let ok = delegations.iter().filter(|d| d.is_ok()).count();
+            info!(
+                count = delegations.len(),
+                ok,
+                failed = delegations.len() - ok,
+                total_elapsed_ms,
+                "本轮委派完成（流式）"
+            );
+        }
+
+        let mut usage = outcome.usage;
+        for d in &delegations {
+            usage.add(&d.usage);
+        }
+
+        Ok(TeamOutcome {
+            reply: outcome.reply,
+            executed: outcome.executed,
+            delegations,
+            trace: outcome.trace,
+            total_elapsed_ms,
+            task_id: outcome.task_id,
+            decision: outcome.decision,
+            transcription: outcome.transcription,
+            usage,
+        })
+    }
+
     /// 带媒体的版本：先让主代理自己的编排器转写音频，再走团队逻辑。
     ///
     /// # 为什么转写放在主管这一层，而不是交给智能体
@@ -2415,6 +2506,185 @@ mod tests {
         assert!(
             !orch.extra_system_prompt().contains("本次任务可用的插件"),
             "主管没声明插件时，不该伪造裁剪提示"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 14) 流式：退化路径把 sink 透给编排器
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn streaming_disabled_delegation_still_reports_reply() {
+        // 关掉委派时整轮就是一次普通编排。sink 应该收到回复，
+        // 且返回值与非流式版一致 —— 否则界面上看到的（来自 sink）
+        // 和记进历史的（来自返回值）会是两段不同的话。
+        let llm = MockLlm::start(vec![decision_json("流式直接答", "[]")]).await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory))
+            .with_config(SupervisorConfig::disabled());
+
+        let mut got = String::new();
+        let out = sup
+            .handle_turn_with_items_streaming(
+                &persona(),
+                "你好",
+                Vec::new(),
+                &mut |d: &str| got.push_str(d),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.reply, "流式直接答");
+        assert_eq!(got, out.reply, "sink 与返回值必须一致");
+        assert!(out.delegations.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // 15) 流式：不委派时 sink 收到主代理的回复
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn streaming_no_delegation_reports_main_reply() {
+        let llm = MockLlm::start(vec![decision_json("我自己答", "[]")]).await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        let mut got = String::new();
+        let out = sup
+            .handle_turn_with_items_streaming(
+                &persona(),
+                "1+1",
+                Vec::new(),
+                &mut |d: &str| got.push_str(d),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.reply, "我自己答");
+        assert_eq!(got, out.reply);
+        assert!(out.delegations.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // 16) 流式与非流式的返回值必须一致
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn streaming_and_plain_paths_agree() {
+        // # 这条守住两条路径不漂移
+        //
+        // 同一个输入走流式与非流式，`reply` / `executed` / `delegations.len()`
+        // 必须完全一致。若哪天有人只改了其中一条路径，这条会立刻红。
+        let mk = || async {
+            let llm = MockLlm::start(vec![decision_json("一致的答复", "[]")]).await;
+            let exec = MockExecutor::new();
+            let registry = Arc::new(AgentRegistry::with_builtins());
+            let (orch, factory) = Supervisor::wire(
+                llm.client(),
+                exec as Arc<dyn TaskExecutor>,
+                orch_cfg(),
+                registry.clone(),
+                ToolRegistry::with_builtins(),
+                ToolDispatcher::new(),
+                Stats::new(),
+            );
+            Supervisor::new(Arc::new(orch), registry, Arc::new(factory))
+        };
+
+        let sup1 = mk().await;
+        let plain = sup1
+            .handle_turn_with_items(&persona(), "问题", Vec::new())
+            .await
+            .unwrap();
+
+        let sup2 = mk().await;
+        let streamed = sup2
+            .handle_turn_with_items_streaming(&persona(), "问题", Vec::new(), &mut |_: &str| {})
+            .await
+            .unwrap();
+
+        assert_eq!(plain.reply, streamed.reply);
+        assert_eq!(plain.executed, streamed.executed);
+        assert_eq!(plain.delegations.len(), streamed.delegations.len());
+    }
+
+    // ------------------------------------------------------------------
+    // 17) 流式：委派场景下 sink 不混入子智能体的话
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn streaming_does_not_leak_subagent_output() {
+        // # 子智能体的产出不该进用户的 sink
+        //
+        // 子智能体的输出是**给主代理的上下文**，不是给用户的话。
+        // 若它漏进 sink，用户会看到内部自言自语 —— 这是最尴尬的一种 bug。
+        //
+        // 用一次真实委派来测：让主代理调 delegate_task，子智能体返回
+        // 一段独特文本，断言它不出现在 sink 里。
+        let llm = MockLlm::start(vec![
+            // 1) 主代理 decide：要调 delegate_task
+            decision_json("", r#"[{"tool":"delegate_task","args":{"agent":"coder","task":"写个函数"}}]"#),
+            // 2) coder 的 decide：直接答
+            decision_json("子智能体的内部产出", "[]"),
+            // 3) 主代理 summarize_internal：组织最终回复
+            decision_json("给用户的最终答复", "[]"),
+        ])
+        .await;
+        let exec = MockExecutor::new();
+        let registry = Arc::new(AgentRegistry::with_builtins());
+
+        let (orch, factory) = Supervisor::wire(
+            llm.client(),
+            exec as Arc<dyn TaskExecutor>,
+            orch_cfg(),
+            registry.clone(),
+            ToolRegistry::with_builtins(),
+            ToolDispatcher::new(),
+            Stats::new(),
+        );
+        let sup = Supervisor::new(Arc::new(orch), registry, Arc::new(factory));
+
+        let mut got = String::new();
+        let out = sup
+            .handle_turn_with_items_streaming(
+                &persona(),
+                "帮我写个函数",
+                Vec::new(),
+                &mut |d: &str| got.push_str(d),
+            )
+            .await
+            .unwrap();
+
+        // 子智能体的话绝不能出现在用户看到的内容里
+        assert!(
+            !got.contains("子智能体的内部产出"),
+            "子智能体输出漏进了 sink: {got:?}"
+        );
+        assert!(
+            !out.reply.contains("子智能体的内部产出"),
+            "子智能体输出漏进了最终回复"
         );
     }
 }

@@ -516,7 +516,41 @@ pub async fn handle_team_turn_in_session(
         persona_core,
         persona,
     };
-    ctx.run(supervisor, input).await
+    ctx.run(supervisor, input, None).await
+}
+
+/// 流式版的 [`handle_team_turn_in_session`]。
+///
+/// # 会话历史的写入时机没有变
+///
+/// 仍然在**整轮结束之后**才 `session.push`。不能因为「流式」就提前写 ——
+/// 那时的 `reply` 还不完整，写进去会让下一轮看到半句话。
+///
+/// 代价是：若这一轮中途失败，历史里没有这一轮（与非流式版一致）。
+/// 这个行为是对的：失败的轮次不该污染上下文。
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_team_turn_in_session_streaming(
+    supervisor: &crate::team::Supervisor,
+    session: &mut Session,
+    evolve: &mut EvolveState,
+    evolve_cfg: &EvolveConfig,
+    guard: &Guard,
+    reflector: Option<&Reflector>,
+    persona_core: &str,
+    persona: &Persona,
+    input: crate::orchestrator::TurnInput,
+    sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
+) -> Result<crate::team::TeamOutcome> {
+    let ctx = TeamTurnContext {
+        session,
+        evolve,
+        evolve_cfg,
+        guard,
+        reflector,
+        persona_core,
+        persona,
+    };
+    ctx.run(supervisor, input, Some(sink)).await
 }
 
 /// 把团队一轮的六个借入参数打包，避免 `async fn` 参数表爆炸。
@@ -542,6 +576,7 @@ impl TeamTurnContext<'_> {
         self,
         supervisor: &crate::team::Supervisor,
         input: crate::orchestrator::TurnInput,
+        mut sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
     ) -> Result<crate::team::TeamOutcome> {
         // 1) 转写（由主管内部的编排器完成，见 `Supervisor::handle_turn_with_media`）
         let (user_text, transcription) = if input.has_audio() {
@@ -564,10 +599,24 @@ impl TeamTurnContext<'_> {
             ));
         }
 
-        // 3) 跑一轮（分诊 + 委派 + 汇总）
-        let mut outcome = supervisor
-            .handle_turn_with_items(self.persona, &user_text, items)
-            .await?;
+        // 3) 跑一轮（分诊 + 委派 + 汇总）。有 sink 走流式入口。
+        let mut outcome = match sink.as_mut() {
+            Some(s) => {
+                supervisor
+                    .handle_turn_with_items_streaming(
+                        self.persona,
+                        &user_text,
+                        items,
+                        &mut **s,
+                    )
+                    .await?
+            }
+            None => {
+                supervisor
+                    .handle_turn_with_items(self.persona, &user_text, items)
+                    .await?
+            }
+        };
         outcome.transcription = transcription;
 
         // 4) 记入历史（记转写后文本，与单大脑路径同口径）
@@ -593,7 +642,8 @@ impl TeamTurnContext<'_> {
     }
 }
 
-/// 「该不该反思」+「反思一次」的全部逻辑。///
+/// 「该不该反思」+「反思一次」的全部逻辑。
+///
 /// 抽成独立函数而不是内联：它没有返回值、没有错误传播，是一段
 /// **纯副作用**。独立成函数的价值是让 `handle_turn_in_session` 的主干
 /// 保持「取历史 → 调编排 → 记入会话 → 返回」这四步可读，
