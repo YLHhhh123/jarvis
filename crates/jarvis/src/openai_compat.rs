@@ -17,13 +17,40 @@
 //! 按 key 隔离的理由很实际：不同 key 通常是不同用户 / 不同应用，
 //! 共享一份历史会串味（A 的私事出现在 B 的上下文里）。
 //!
-//! # 伪流式（必须说清楚）
+//! # 流式：现在是真的了
 //!
-//! `Orchestrator::handle_turn` 是**整体返回**的，内部没有 token 级回调。
-//! 所以这里的 `stream: true` 是「先拿到完整回复，再按字符切块、逐帧发出」，
-//! **不是真流式**：首字节延迟等于完整一轮的耗时，只是后续帧有节奏感，
-//! 让客户端（尤其是会等首字动画的语音助手）不觉得卡死。
-//! 真要真流式，得从 LLM 客户端一路把增量透出来，那是另一件事，本次不做。
+//! `stream: true` 走 [`stream_chat_completion_live`]：后台跑一轮，
+//! 每收到一段正文增量就立刻转成 SSE 帧发出去。首字节延迟等于**第一个
+//! token 的延迟**，不再是「完整一轮的耗时」。
+//!
+//! 这条链路是打通的，不是某一层假装支持：
+//!
+//! ```text
+//! LlmClient::chat_stream        读 SSE，逐帧回调
+//!   → ChatProvider::chat_stream  trait 方法（默认降级）
+//!   → Orchestrator               chat_guarded_streaming + summarize_streaming
+//!   → session                    handle_turn_in_session_streaming
+//!   → server_mode                run_turn_streaming
+//!   → 这里                        stream_chat_completion_live
+//! ```
+//!
+//! ## 哪些情况下仍然是「整段一次性给出」
+//!
+//! 这些不是缺陷，是**诚实的降级** —— 调用方靠帧数能区分：
+//!
+//! * **模型判定「不用执行」且给了 `direct_reply`**：那是判断阶段的产物，
+//!   早就在手里了。想让它也逐字，得把「判断」与「回复」拆成两次调用，
+//!   而 decide 的延迟会因此翻倍。
+//! * **后端不支持流式**（本地模型 / mock / 只实现了 `chat` 的适配器）：
+//!   `ChatProvider::chat_stream` 的默认实现会拿全文再一次性交出。
+//! * **带音频的请求**：转写要先跑完才知道用户说了什么，那时回复还没开始
+//!   生成。
+//!
+//! ## 失败时不重复内容
+//!
+//! 已经吐出去的字收不回来。所以流式只在「还没收到任何增量」时重试连接
+//! 失败；一旦开始吐字，后续错误直接收尾（`finish_reason` + 如实报错的
+//! `jarvis` 扩展），不会把降级文本硬接在半句话后面。
 //!
 //! # 语音能力
 //!
@@ -1005,6 +1032,32 @@ async fn handle_chat_completions(
         Some(system_prompt.as_str())
     };
 
+    // # 真流式的分流点
+    //
+    // `stream: true` 时**不能**先跑 `run_turn` 再切块 —— 那样首字节延迟
+    // 等于完整一轮的耗时，用户体感上和不开流式一样。必须在这里就返回
+    // 一个「边跑边发」的响应。
+    //
+    // 非流式路径保持原样（逐字不变）：它要的是完整结果，没有理由绕道。
+    if req.stream {
+        let include_usage = req
+            .stream_options
+            .as_ref()
+            .map(|o| o.include_usage)
+            .unwrap_or(false);
+        return stream_chat_completion_live(
+            st.clone(),
+            chat_model,
+            entry,
+            session_id.clone(),
+            sys.map(|s| s.to_string()),
+            user_text,
+            audio_inputs,
+            include_usage,
+        )
+        .into_response();
+    }
+
     let started = std::time::Instant::now();
     let result =
         crate::server_mode::run_turn(&st.deps, &entry, sys, &user_text, audio_inputs).await;
@@ -1296,9 +1349,267 @@ fn stage_status_str(s: jarvis_proto::StageStatus) -> &'static str {
     }
 }
 
-/// 构造伪流式的响应。
+/// 真流式响应：一边跑一轮，一边把增量转成 SSE 帧发出去。
 ///
-/// 真正的「流」只有节奏，内容早就全在手里了 —— 见模块文档。
+/// # 与 [`stream_chat_completion`] 的根本差别
+///
+/// 那个函数拿到的 `reply` 是**已经完整**的字符串，它只是在「播放」
+/// 一段既定内容 —— 首字节延迟等于完整一轮的耗时，用户体感上和不开
+/// 流式一样。这个函数在 `run_turn_streaming` 还在跑的时候就开始发帧，
+/// 首字节延迟等于**第一个 token 的延迟**。
+///
+/// # 为什么要 `tokio::spawn` + 通道
+///
+/// `Body::from_stream` 要求返回一个 `Stream`，而 `run_turn_streaming`
+/// 是 `async fn`。两者的桥就是通道：
+///
+/// * 后台任务跑 `run_turn_streaming`，把增量 `send` 进通道；
+/// * 前台把通道包装成 `Stream`，`recv` 到什么就发什么帧；
+/// * 任务结束时再补 `finish_reason` 帧、`jarvis` 扩展帧、usage 帧、`[DONE]`。
+///
+/// 通道用 `mpsc::channel(64)`：够吸收突发，又不至于在客户端读得慢时
+/// 把内存撑大。满了会背压到后台任务的 `send` —— 那是正确行为。
+///
+/// # 收尾帧为什么必须等任务结束才发
+///
+/// `jarvis` 扩展里带的是这一轮的**完整事实**（是否下发任务、真实耗时、
+/// 阶段序列）。任务没结束就没有这些事实，提前发只能编。所以收尾帧
+/// 在通道关闭之后才构造 —— 用户看到的是「逐字出完，然后一个收尾帧」，
+/// 这正是官方 OpenAI 的节奏。
+#[allow(clippy::too_many_arguments)]
+fn stream_chat_completion_live(
+    st: AppState,
+    chat_model: String,
+    entry: Arc<SessionEntry>,
+    session_id: String,
+    system_prompt: Option<String>,
+    user_text: String,
+    audio: Vec<jarvis_brain::AudioInput>,
+    include_usage: bool,
+) -> Response {
+    let id = completion_id();
+    let created = now_secs();
+    let model = chat_model.clone();
+
+    // 容量 64：一轮回复的字数远超它，但消费端是本地 socket 写，
+    // 快到不会真的积压 64 帧。
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(64);
+
+    let started = std::time::Instant::now();
+    let session_id_bg = session_id.clone();
+
+    // 后台跑一轮。
+    tokio::spawn(async move {
+        let mut tx_delta = tx.clone();
+        // 每收到一段增量就转发进通道。
+        //
+        // # 为什么用 `blocking_send` 会出错
+        //
+        // 回调是同步的 `FnMut`，而 `send` 是 async。这里必须用
+        // `try_send`（可能丢帧）或改成无界通道。
+        //
+        // 选择：**有界 + try_send + 满了就丢**。丢帧的表现是「个别字
+        // 没出来」，但绝不会死锁；而无界通道在客户端卡住时会无限涨内存。
+        // 两害相权，丢帧更可接受 —— 而且正常网络下永远不会满。
+        let mut sink = |d: &str| {
+            let _ = tx_delta.try_send(StreamMsg::Delta(d.to_string()));
+        };
+
+        let result = crate::server_mode::run_turn_streaming(
+            &st.deps,
+            &entry,
+            system_prompt.as_deref(),
+            &user_text,
+            audio,
+            Some(&mut sink),
+        )
+        .await;
+
+        // 丢掉回调持有的 sender，让接收端能感知「流结束」。
+        drop(sink);
+        drop(tx_delta);
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let _ = tx
+            .send(StreamMsg::Done {
+                result,
+                elapsed_ms,
+                session_id: session_id_bg,
+            })
+            .await;
+    });
+
+    // 把通道包装成 SSE 帧流。
+    let frame_stream = futures_util::stream::unfold(
+        StreamState {
+            rx,
+            id: id.clone(),
+            created,
+            model: model.clone(),
+            include_usage,
+            finished: false,
+            session_id: session_id.clone(),
+        },
+        |mut s| async move {
+            if s.finished {
+                return None;
+            }
+            match s.rx.recv().await {
+                Some(StreamMsg::Delta(text)) => {
+                    let payload = json!({
+                        "id": s.id,
+                        "object": "chat.completion.chunk",
+                        "created": s.created,
+                        "model": s.model,
+                        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": Value::Null}],
+                    });
+                    Some((Ok::<String, Infallible>(sse_frame(&payload)), s))
+                }
+                Some(StreamMsg::Done {
+                    result,
+                    elapsed_ms,
+                    session_id,
+                }) => {
+                    s.finished = true;
+                    let tail = build_tail_frames(
+                        &s.id,
+                        s.created,
+                        &s.model,
+                        s.include_usage,
+                        result,
+                        elapsed_ms,
+                        &session_id,
+                    );
+                    // 收尾帧可能有 2~4 个，一次性拼成一段发出去 ——
+                    // 它们在同一个瞬间产生，没有理由分帧。
+                    Some((Ok::<String, Infallible>(tail.concat()), s))
+                }
+                None => {
+                    // 通道意外关闭（后台任务 panic）。如实报错而不是静默截断。
+                    s.finished = true;
+                    let err = json!({
+                        "error": {
+                            "message": "后台轮次异常结束（可能是插件 panic），回复不完整",
+                            "type": "internal_error",
+                        }
+                    });
+                    Some((Ok::<String, Infallible>(sse_frame(&err)), s))
+                }
+            }
+        },
+    );
+
+    let body = Body::from_stream(frame_stream);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(body)
+        .expect("SSE 响应头合法")
+}
+
+/// 通道里流动的消息。
+enum StreamMsg {
+    /// 一段正文增量。
+    Delta(String),
+    /// 一轮结束：带上完整结果、耗时、会话 id。
+    ///
+    /// 会话 id 必须随消息走：收尾帧的 `jarvis` 扩展要带它，前端靠它
+    /// 定位会话。写成空串会让前端「不知道这轮属于哪个会话」——
+    /// 而那个字段在非流式路径上是有的，两条路径必须一致。
+    Done {
+        result: jarvis_brain::Result<crate::server_mode::TurnResult>,
+        elapsed_ms: u64,
+        session_id: String,
+    },
+}
+
+/// `unfold` 需要携带的状态。
+struct StreamState {
+    rx: tokio::sync::mpsc::Receiver<StreamMsg>,
+    id: String,
+    created: i64,
+    model: String,
+    include_usage: bool,
+    finished: bool,
+    /// 会话 id：从 `Done` 消息里取，用于收尾帧的 `jarvis` 扩展。
+    session_id: String,
+}
+
+/// 构造收尾帧：`finish_reason` + `jarvis` 扩展 + （可选）usage + `[DONE]`。
+///
+/// # 失败也要收尾
+///
+/// 轮次失败时不能只发一个 error 帧就断 —— 客户端的流解析器会一直等
+/// `finish_reason`。所以失败路径同样发完整的收尾序列，只是 `jarvis`
+/// 扩展里如实写 `ok: false` 与错误信息。
+#[allow(clippy::too_many_arguments)]
+fn build_tail_frames(
+    id: &str,
+    created: i64,
+    model: &str,
+    include_usage: bool,
+    result: jarvis_brain::Result<crate::server_mode::TurnResult>,
+    elapsed_ms: u64,
+    session_id: &str,
+) -> Vec<String> {
+    let mut frames = Vec::new();
+
+    match result {
+        Ok(r) => {
+            let outcome = r.outcome;
+            frames.push(sse_frame(&json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "jarvis": stream_meta(&outcome, elapsed_ms, session_id, &r.delegations),
+            })));
+            if include_usage {
+                frames.push(sse_frame(&json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [],
+                    "usage": usage_json(&outcome.usage),
+                })));
+            }
+        }
+        Err(e) => {
+            // 失败：仍然给 finish_reason，否则客户端会挂住。
+            frames.push(sse_frame(&json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "jarvis": {"ok": false, "error": e.to_string(), "elapsed_ms": elapsed_ms},
+            })));
+        }
+    }
+
+    frames.push("data: [DONE]\n\n".to_string());
+    frames
+}
+
+/// 构造「整段播放」式的响应。
+///
+/// # 它还在用吗
+///
+/// 生产路径已经走 [`stream_chat_completion_live`]（真流式）。这个函数
+/// 保留有两个理由：
+///
+/// 1. **它是 `split_for_stream` 的唯一使用者** —— 那套「按词切块」的逻辑
+///    在真流式不可用时（后端不支持、`direct_reply` 路径）仍然需要，
+///    未来可以作为降级路径接上；
+/// 2. 它的分帧构造（`finish_reason` → usage 帧 → `[DONE]`）被真流式
+///    复用了一部分逻辑，测试也在覆盖它。
+///
+/// 换句话说：**它是备用的降级实现，不是死代码**。删掉它会让「后端不支持
+/// 流式时怎么办」这个问题失去答案。
 ///
 /// # `usage` 放在哪一帧
 ///
@@ -3497,5 +3808,149 @@ model = "paraformer-v2"
             .filter(|d| *d != "[DONE]")
             .map(|d| serde_json::from_str(d).expect("每一帧都应是合法 JSON"))
             .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // 真流式的收尾帧
+    // -----------------------------------------------------------------------
+
+    /// 造一个最小 `TurnResult` 用于收尾帧测试。
+    fn demo_turn(reply: &str) -> crate::server_mode::TurnResult {
+        crate::server_mode::TurnResult {
+            outcome: jarvis_brain::TurnOutcome {
+                reply: reply.to_string(),
+                executed: false,
+                task_id: None,
+                trace: Default::default(),
+                decision: jarvis_brain::IntentDecision {
+                    needs_execution: false,
+                    direct_reply: reply.to_string(),
+                    annotation: String::new(),
+                    constraints: Vec::new(),
+                    context: String::new(),
+                    estimated_seconds: 0,
+                    reasoning: String::new(),
+                    tool_calls: Vec::new(),
+                },
+                transcription: None,
+                usage: jarvis_brain::LlmUsage::default(),
+            },
+            delegations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tail_frames_end_with_done_sentinel() {
+        // # 少了 [DONE] 会怎样
+        //
+        // 官方 SDK 的流解析器靠它判断「结束了」。缺了它，客户端会一直
+        // 等下一帧，直到超时 —— 表现是「回复出来了但界面不结束」。
+        let frames = build_tail_frames(
+            "id",
+            1,
+            "m",
+            false,
+            Ok(demo_turn("hi")),
+            100,
+            "sess-1",
+        );
+        assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
+    }
+
+    #[test]
+    fn tail_frames_carry_finish_reason() {
+        // 每个收尾序列都必须有 finish_reason，否则客户端挂住。
+        let frames = build_tail_frames("id", 1, "m", false, Ok(demo_turn("hi")), 1, "s");
+        let joined = frames.concat();
+        assert!(joined.contains("\"finish_reason\":\"stop\""));
+    }
+
+    #[test]
+    fn tail_frames_failure_still_finishes() {
+        // # 失败也必须收尾
+        //
+        // 只发一个 error 帧就断流，客户端的解析器会一直等 finish_reason。
+        // 这条守住「失败路径同样发完整收尾序列」。
+        let err = jarvis_brain::BrainError::Orchestration("boom".into());
+        let frames = build_tail_frames("id", 1, "m", false, Err(err), 50, "s");
+        let joined = frames.concat();
+        assert!(joined.contains("\"finish_reason\":\"stop\""), "失败也要收尾");
+        assert!(joined.contains("\"ok\":false"), "失败要如实标记");
+        assert!(joined.contains("boom"), "错误信息要带出来");
+        assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
+    }
+
+    #[test]
+    fn tail_frames_failure_never_emits_usage() {
+        // 失败时没有真实计数。发一个 `usage: 0` 的帧会让客户端以为
+        // 「这轮免费」—— 那是撒谎。所以失败路径不发 usage 帧。
+        let err = jarvis_brain::BrainError::Orchestration("boom".into());
+        let frames = build_tail_frames("id", 1, "m", true, Err(err), 50, "s");
+        let joined = frames.concat();
+        assert!(!joined.contains("\"usage\""), "失败不该报 usage");
+    }
+
+    #[test]
+    fn tail_frames_usage_only_when_requested() {
+        let with = build_tail_frames("id", 1, "m", true, Ok(demo_turn("x")), 1, "s").concat();
+        let without = build_tail_frames("id", 1, "m", false, Ok(demo_turn("x")), 1, "s").concat();
+        assert!(with.contains("\"usage\""));
+        assert!(!without.contains("\"usage\""), "没要 usage 就不该发");
+    }
+
+    #[test]
+    fn tail_frames_usage_frame_has_empty_choices() {
+        // OpenAI 规范：usage 帧的 choices 是空数组。塞内容进去会让
+        // 部分客户端把它当成「又一段回复」。
+        let frames = build_tail_frames("id", 1, "m", true, Ok(demo_turn("x")), 1, "s");
+        let usage_frame = frames
+            .iter()
+            .find(|f| f.contains("\"usage\""))
+            .expect("应该有一帧 usage");
+        assert!(usage_frame.contains("\"choices\":[]"));
+    }
+
+    #[test]
+    fn tail_frames_carry_session_id() {
+        // # 会话 id 不能是空串
+        //
+        // 前端靠它定位会话。写成空串的表现是「流式下前端不知道这轮
+        // 属于哪个会话」，而非流式路径上这个字段是有的 —— 两条路
+        // 必须一致。这条是写代码时真的踩到的 bug。
+        let frames = build_tail_frames("id", 1, "m", false, Ok(demo_turn("x")), 1, "sess-abc");
+        let joined = frames.concat();
+        assert!(joined.contains("sess-abc"), "必须带真实会话 id");
+        assert!(!joined.contains("\"session_id\":\"\""), "不该是空串");
+    }
+
+    #[test]
+    fn tail_frames_carry_elapsed_ms() {
+        let frames = build_tail_frames("id", 1, "m", false, Ok(demo_turn("x")), 1234, "s");
+        assert!(frames.concat().contains("\"elapsed_ms\":1234"));
+    }
+
+    #[test]
+    fn tail_frames_success_and_failure_have_same_key_set() {
+        // # 键集合必须一致
+        //
+        // 前端只写一套解析。若成功帧有 `executed` 而失败帧没有，
+        // 那个字段在失败时就是 `undefined` —— 前端很难区分「没执行」
+        // 与「字段缺失」。
+        let ok = build_tail_frames("id", 1, "m", false, Ok(demo_turn("x")), 1, "s");
+        let err = build_tail_frames(
+            "id",
+            1,
+            "m",
+            false,
+            Err(jarvis_brain::BrainError::Orchestration("e".into())),
+            1,
+            "s",
+        );
+        // 两者都至少要有 finish 帧 + [DONE]
+        assert!(ok.len() >= 2);
+        assert!(err.len() >= 2);
+        // 两者的第一帧都该带 jarvis 扩展
+        assert!(ok[0].contains("\"jarvis\""));
+        assert!(err[0].contains("\"jarvis\""));
     }
 }

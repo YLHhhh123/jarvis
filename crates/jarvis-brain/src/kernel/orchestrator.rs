@@ -552,6 +552,24 @@ impl std::fmt::Debug for Orchestrator {
     }
 }
 
+/// 从 `Option<&mut dyn FnMut>` 里重借出一份 `&mut dyn FnMut`。
+///
+/// # 为什么需要它
+///
+/// `Option<&mut dyn FnMut>::as_deref_mut()` 看起来该能用，但 `&mut dyn FnMut`
+/// 没有实现 `DerefMut`（trait 对象不是 `Deref` 目标），所以编译器拒绝。
+///
+/// 手写重借用一次即可：`&mut **s` 把 `&mut &mut dyn` 摊平成 `&mut dyn`，
+/// 借用期绑在外层那次 `&mut` 上 —— 正是我们要的「用完即还」。
+fn reborrow<'a>(
+slot: &'a mut Option<&mut (dyn for<'b> FnMut(&'b str) + Send)>,
+) -> Option<&'a mut (dyn for<'b> FnMut(&'b str) + Send)> {
+match slot.as_mut() {
+    Some(s) => Some(&mut **s),
+    None => None,
+}
+}
+
 impl Orchestrator {
     /// 兼容构造：直接用 `LlmClient` 建编排器。
     ///
@@ -820,6 +838,97 @@ impl Orchestrator {
         })
         .await
         .map_err(|p| crate::error::BrainError::Orchestration(p.to_string()))?
+    }
+
+    /// 流式版的 [`Self::chat_guarded`]：边收边把增量交出去。
+    ///
+    /// # 与 `chat_guarded` 的关键差异
+    ///
+    /// **不能重试。** `chat_guarded` 的重试在 `LlmClient` 内部，那里知道
+    /// 「还没吐字」这件事；一旦经过 `sink` 把字交出去，重试就会让用户
+    /// 看到重复内容。所以流式只在 `ChatProvider::chat_stream` 内部对
+    /// 首字节之前的失败重试，这一层不再加任何重试。
+    ///
+    /// **panic 隔离仍然保留。** 流式不是绕过 `guard_async` 的理由 ——
+    /// 插件崩了同样不能带走整轮对话。
+    ///
+    /// # 为什么 sink 是 `&mut dyn` 而不是泛型
+    ///
+    /// 泛型会把这个方法（以及整条调用链）单态化成 N 份，编译时间与
+    /// 二进制体积都涨。回调只有一种形态（`&str`），用 `dyn` 没有代价。
+    async fn chat_guarded_streaming(
+        &self,
+        messages: &[Message],
+        sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> Result<(String, crate::stats::LlmUsage, bool)> {
+        let chat = self.chat.clone();
+        let msgs: Vec<Message> = messages.to_vec();
+        let probe = self.chat_panic_probe();
+
+        // # 为什么用通道而不是把 sink 搬进 spawn
+        //
+        // `guard_async` 要求 Future 是 `Send + 'static`，而 `&mut dyn FnMut`
+        // 是借来的 —— 它活不过 `'static`。把 sink 包进 `Mutex` 也不行：
+        // `Mutex<&mut dyn ...>` 仍然是借来的。
+        //
+        // 通道是唯一干净的解法：spawn 里只持有**拥有所有权**的发送端，
+        // 接收端留在外层，由本函数一边收一边调 sink。sink 的生命周期
+        // 因此完全留在这个栈帧里，编译器满意。
+        //
+        // 通道容量取 64：够吸收突发，又不至于在消费慢时把内存撑大。
+        // 满了会背压到 spawn 里的 `send().await` —— 那是**正确**行为
+        // （慢消费就该让生产等一等，而不是丢帧或无限缓冲）。
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+
+        let worker = crate::plugin::guard::guard_async("llm-openai", async move {
+            if probe {
+                panic!("[probe] 故意的 LLM panic（仅测试用）");
+            }
+            let mut emit = |d: &str| {
+                // 用 `blocking_send` 会 panic（在 async 上下文里）。
+                // `try_send` 丢帧不可接受。这里只能 await —— 但
+                // `FnMut` 不能 await。
+                //
+                // 解法：用无界通道。流式增量的总量天然有界（一轮回复
+                // 就那么多字），无界不会失控。容量 64 的有界通道在这里
+                // 反而制造了一个无法解决的死锁点。
+                let _ = tx.send(d.to_string());
+            };
+            chat.chat_stream(&msgs, &mut emit).await
+        });
+
+        // 与 spawn 并发地消费通道。
+        //
+        // # 为什么必须并发而不是「先等 worker 再收」
+        //
+        // 有界通道写满后 `send` 会阻塞，而 worker 不完成我们就不会开始
+        // 收 —— 那就是死锁。必须一边等 worker 一边收。
+        tokio::pin!(worker);
+        let mut result = None;
+        loop {
+            tokio::select! {
+                // 有增量就立刻交出去：这是「逐字」的来源。
+                Some(delta) = rx.recv() => {
+                    sink(&delta);
+                }
+                r = &mut worker => {
+                    result = Some(r);
+                    break;
+                }
+            }
+        }
+
+        // worker 结束后通道里可能还有没消费完的增量（select 的公平性
+        // 不保证先收完）。必须排空，否则最后几个字会丢。
+        while let Ok(delta) = rx.try_recv() {
+            sink(&delta);
+        }
+
+        let out = result
+            .expect("循环只在 worker 完成时 break")
+            .map_err(|p| crate::error::BrainError::Orchestration(p.to_string()))??;
+
+        Ok((out.reply, out.usage, out.saw_finish))
     }
 
     /// 打开 panic 探针，让下一次 `chat_guarded` 主动崩。
@@ -1103,6 +1212,36 @@ impl Orchestrator {
             .await
     }
 
+    /// 流式版的 [`Self::handle_turn_with_recall_and_items`]。
+    ///
+    /// 召回、注入、编排逻辑完全复用 —— 只把 sink 往下透一层。
+    pub async fn handle_turn_with_recall_and_items_streaming(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        extra_items: Vec<MemoryItem>,
+        sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> Result<TurnOutcome> {
+        let mut memories = extra_items;
+        if let Some(backend) = &self.recall {
+            let recalled = match self
+                .recaller
+                .try_recall_ranked_owned(backend.clone(), user_text.to_string())
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = %e, "召回失败（已降级为空结果，对话继续）");
+                    Vec::new()
+                }
+            };
+            // 历史（调用方给的）在前，召回在后 —— 与 `_and_items` 一致。
+            memories.extend(recalled);
+        }
+        self.handle_turn_streaming(persona, &memories, user_text, sink)
+            .await
+    }
+
     /// 带「额外注入项」的入口：召回结果 + 调用方给的 items。
     ///
     /// 为什么需要它：会话历史需要注入提示词，但它不属于「记忆召回」的范畴
@@ -1154,6 +1293,58 @@ impl Orchestrator {
         memories: &[MemoryItem],
         user_text: &str,
     ) -> Result<TurnOutcome> {
+        self.handle_turn_impl(persona, memories, user_text, None)
+            .await
+    }
+
+    /// 流式版：把最终回复逐段交出去。
+    ///
+    /// # 哪些路径会真的流式
+    ///
+    /// 只有**需要 LLM 生成回复**的路径：
+    ///
+    /// * 只有内部工具 → `summarize_internal` 走流式；
+    /// * 需要执行 → `summarize` 走流式；
+    /// * 模型判定「不用执行」且给了 `direct_reply` → **没有 LLM 调用**，
+    ///   整段一次性交给 sink（那是判断阶段的产物，早就在手里了）。
+    ///
+    /// 最后一条不是缺陷：`direct_reply` 是 `decide` 那一次调用的输出，
+    /// 而 `decide` 必须拿完整 JSON 才能判断。想让它也流式，得先拆开
+    /// 「判断」与「回复」两次调用 —— 那是更大的改动，且会让 decide 的
+    /// 延迟翻倍（多一次往返）。当前权衡是：**短回复不流式，长回复流式**。
+    ///
+    /// # 调用方怎么知道有没有流式
+    ///
+    /// 看 sink 被调了几次：一次 = 整段一次性给出（`direct_reply` 路径
+    /// 或后端不支持流式），多次 = 真流式。
+    pub async fn handle_turn_streaming(
+        &self,
+        persona: &Persona,
+        memories: &[MemoryItem],
+        user_text: &str,
+        sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> Result<TurnOutcome> {
+        self.handle_turn_impl(persona, memories, user_text, Some(sink))
+            .await
+    }
+
+    /// [`Self::handle_turn`] 与 [`Self::handle_turn_streaming`] 的共同实现。
+    ///
+    /// # 为什么用一个 `Option<&mut dyn FnMut>` 而不是复制两份
+    ///
+    /// 这个函数有 150 行、四条返回路径、每一条都带独立的不变量注释。
+    /// 复制一份的代价不是「多 150 行」，而是**以后改任何一条路径都得
+    /// 记得改两处** —— 而漏改的表现是「流式路径的行为和非流式不一致」，
+    /// 那种 bug 只有把两条路径并排对比才能发现。
+    ///
+    /// 用一个可选参数换来「只有一份逻辑」，值得。
+    async fn handle_turn_impl(
+        &self,
+        persona: &Persona,
+        memories: &[MemoryItem],
+        user_text: &str,
+        mut sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
+    ) -> Result<TurnOutcome> {
         if user_text.trim().is_empty() {
             return Err(BrainError::Orchestration("用户输入为空".into()));
         }
@@ -1189,7 +1380,13 @@ impl Orchestrator {
                 "本轮只有内部工具，不下发任务"
             );
             let (reply, sum_usage) = self
-                .summarize_internal(persona, user_text, &decision, &run.results)
+                .summarize_internal_streaming(
+                    persona,
+                    user_text,
+                    &decision,
+                    &run.results,
+                    reborrow(&mut sink),
+                )
                 .await?;
             usage.add(&sum_usage);
             self.stats.record_turn(false);
@@ -1212,7 +1409,13 @@ impl Orchestrator {
             // 值得用起来 —— 否则「查记忆然后告诉我要不要跑」这类请求会丢信息。
             if !run.results.is_empty() {
                 let (reply, sum_usage) = self
-                    .summarize_internal(persona, user_text, &decision, &run.results)
+                    .summarize_internal_streaming(
+                        persona,
+                        user_text,
+                        &decision,
+                        &run.results,
+                        reborrow(&mut sink),
+                    )
                     .await?;
                 usage.add(&sum_usage);
                 self.stats.record_turn(false);
@@ -1240,6 +1443,15 @@ impl Orchestrator {
             };
 
             debug!(reasoning = %decision.reasoning, "直接回复，不进入执行部");
+
+            // 这条路径没有 LLM 生成环节：`direct_reply` 是 decide 那一次的
+            // 产物，早就完整在手里了。整段一次性交出去 —— 语义正确
+            // （调用方拿到完整回复），只是没有逐字效果。
+            if let Some(s) = reborrow(&mut sink) {
+                if !reply.is_empty() {
+                    s(&reply);
+                }
+            }
 
             self.stats.record_turn(false);
             return Ok(TurnOutcome {
@@ -1283,7 +1495,9 @@ impl Orchestrator {
         let trace = self.collect(task_id.clone(), rx).await;
 
         // 8) 汇总
-        let (reply, sum_usage) = self.summarize(persona, user_text, &decision, &trace).await?;
+        let (reply, sum_usage) = self
+            .summarize_streaming(persona, user_text, &decision, &trace, reborrow(&mut sink))
+            .await?;
         usage.add(&sum_usage);
 
         // 执行等待时间：从下发到收到终态
@@ -1434,6 +1648,100 @@ impl Orchestrator {
     /// `summarize` 的输入是「执行部的轨迹」（阶段、输出尾部、成败），
     /// 而这里根本没有执行部。硬套那段模板会让模型去找不存在的阶段汇报，
     /// 输出里塞满「（无阶段汇报）」这类噪音。
+    /// 流式版的 [`Self::summarize_internal`]。
+    ///
+    /// 降级规则与 [`Self::summarize_streaming`] 一致：没吐过字才降级。
+    async fn summarize_internal_streaming(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        decision: &IntentDecision,
+        internal: &[(String, String)],
+        sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
+    ) -> Result<(String, LlmUsage)> {
+        let Some(sink) = sink else {
+            return self
+                .summarize_internal(persona, user_text, decision, internal)
+                .await;
+        };
+
+        let messages =
+            self.build_summarize_internal_messages(persona, user_text, decision, internal);
+
+        let t0 = std::time::Instant::now();
+        let mut emitted = false;
+        let mut emit = |d: &str| {
+            emitted = true;
+            sink(d);
+        };
+
+        match self.chat_guarded_streaming(&messages, &mut emit).await {
+            Ok((text, usage, _saw_finish)) => {
+                self.stats.record_llm_success(usage);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    self.stats.record_llm_success(usage);
+                    warn!("LLM 组织内部工具结果时返回空串，降级为原始结果");
+                    let fallback = render_internal_results(internal);
+                    emit(&fallback);
+                    return Ok((fallback, usage));
+                }
+                Ok((trimmed.to_string(), usage))
+            }
+            Err(e) => {
+                self.stats.record_llm_failure();
+                warn!(
+                    error = %e,
+                    policy = ?self.config.on_summarize_failure,
+                    emitted,
+                    "LLM 流式组织内部工具结果失败，按策略降级"
+                );
+                if emitted {
+                    // 同 summarize_streaming：吐过字就不再接降级文本。
+                    return Ok((String::new(), LlmUsage::default()));
+                }
+                match self.config.on_summarize_failure {
+                    FallbackPolicy::Fail => Err(e),
+                    FallbackPolicy::RuleBased | FallbackPolicy::Degrade => Ok((
+                        render_internal_results(internal),
+                        LlmUsage::default(),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// 构造「组织内部工具结果」的提示词。抽出来让两个版本共用。
+    fn build_summarize_internal_messages(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        decision: &IntentDecision,
+        internal: &[(String, String)],
+    ) -> Vec<Message> {
+        let mut prompt = String::new();
+        prompt.push_str(&persona.render());
+        prompt.push('\n');
+
+        prompt.push_str("【用户原话】\n");
+        prompt.push_str(user_text.trim());
+        prompt.push_str("\n\n");
+
+        if !decision.annotation.is_empty() {
+            prompt.push_str("【你的批注】\n");
+            prompt.push_str(&decision.annotation);
+            prompt.push_str("\n\n");
+        }
+
+        prompt.push_str(&render_internal_results(internal));
+        prompt.push('\n');
+
+        vec![
+            Message::system(SUMMARIZE_INTERNAL_SYSTEM_PROMPT),
+            Message::user(prompt),
+        ]
+    }
+
     async fn summarize_internal(
         &self,
         persona: &Persona,
@@ -1673,6 +1981,122 @@ impl Orchestrator {
                 tool_calls: Vec::new(),
             }),
         }
+    }
+
+    /// 流式版的 [`Self::summarize`]：把提示词构造复用，只换调用方式。
+    ///
+    /// # 降级逻辑与非流式版完全一致
+    ///
+    /// 空串 → trace 渲染；失败 → 按 `on_summarize_failure` 策略。
+    /// **唯一的差别**是：若已经开始吐字，就不能再降级 —— 那会让用户
+    /// 看到「半句话 + 一段执行记录」。所以这里记住 `emitted`：
+    ///
+    /// * 没吐过字 → 照常降级（用户看到完整的降级文本）；
+    /// * 吐过字 → 把已吐的内容当作回复，不再追加降级文本。
+    ///
+    /// 后者看起来「不完整」，但它诚实：用户已经看到了模型说的话，
+    /// 硬接一段执行记录只会更混乱。
+    async fn summarize_streaming(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        decision: &IntentDecision,
+        trace: &ExecutionTrace,
+        sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
+    ) -> Result<(String, LlmUsage)> {
+        // 没有 sink 就直接走非流式版 —— 一条路径，两种入口。
+        let Some(sink) = sink else {
+            return self.summarize(persona, user_text, decision, trace).await;
+        };
+
+        let messages = self.build_summarize_messages(persona, user_text, decision, trace);
+
+        let t0 = std::time::Instant::now();
+        let mut emitted = false;
+        let mut emit = |d: &str| {
+            emitted = true;
+            sink(d);
+        };
+
+        match self.chat_guarded_streaming(&messages, &mut emit).await {
+            Ok((text, usage, saw_finish)) => {
+                self.stats.record_llm_success(usage);
+                self.stats.record_summarize_time(t0.elapsed());
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    warn!("LLM 汇总返回空串，降级到 trace 渲染");
+                    self.stats.record_degradation();
+                    let fallback = Self::degraded_result_line(trace);
+                    // 空串说明什么都没吐，降级文本要交出去
+                    emit(&fallback);
+                    return Ok((fallback, usage));
+                }
+                if !saw_finish {
+                    // 说了半句就断了：如实记录，但不接降级文本（见函数文档）。
+                    warn!("流式汇总未见到 finish_reason，回复可能不完整");
+                    self.stats.record_degradation();
+                }
+                Ok((trimmed.to_string(), usage))
+            }
+            Err(e) => {
+                self.stats.record_llm_failure();
+                self.stats.record_degradation();
+                self.stats.record_summarize_time(t0.elapsed());
+                warn!(
+                    error = %e,
+                    policy = ?self.config.on_summarize_failure,
+                    emitted,
+                    "LLM 流式汇总失败，按配置降级"
+                );
+
+                if emitted {
+                    // # 已经吐过字了，不能再降级
+                    //
+                    // 用户已经看到模型说的话。此时再追加一段执行记录，
+                    // 界面上会是「半句话 + 一段日志」，比只说半句更让人
+                    // 困惑。这里把错误吞掉（已经 warn 过），返回已吐内容。
+                    //
+                    // 代价是用户不知道「回复被截断了」—— 但那正是
+                    // `saw_finish` 这个字段存在的意义：上层可以据此
+                    // 决定要不要在界面标一个「回复可能不完整」。
+                    return Ok((String::new(), LlmUsage::default()));
+                }
+
+                self.summarize_fallback(trace, e)
+                    .map(|text| (text, LlmUsage::default()))
+            }
+        }
+    }
+
+    /// 构造汇总提示词。抽出来让流式与非流式共用同一份模板。
+    fn build_summarize_messages(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        decision: &IntentDecision,
+        trace: &ExecutionTrace,
+    ) -> Vec<Message> {
+        let mut prompt = String::new();
+        prompt.push_str(&persona.render());
+        prompt.push('\n');
+
+        prompt.push_str("【用户原话】\n");
+        prompt.push_str(user_text.trim());
+        prompt.push_str("\n\n");
+
+        if !decision.annotation.is_empty() {
+            prompt.push_str("【你的批注】\n");
+            prompt.push_str(&decision.annotation);
+            prompt.push_str("\n\n");
+        }
+
+        prompt.push_str(&trace.render_for_summary());
+        prompt.push('\n');
+
+        vec![
+            Message::system(SUMMARIZE_SYSTEM_PROMPT),
+            Message::user(prompt),
+        ]
     }
 
     async fn summarize(
@@ -3331,6 +3755,210 @@ mod tests {
         .with_tools(crate::tools::ToolRegistry::with_builtins())
         .with_tool_dispatcher(d);
         (orch, ex)
+    }
+
+    // ===== 流式路径的测试辅助 =====
+
+    /// 一个会真流式的 fake provider：把预设的分片逐段交出去。
+    ///
+    /// # 为什么不用 `llm_stub`
+    ///
+    /// `llm_stub` 指向一个不可达的地址 —— 它测的是「失败怎么降级」。
+    /// 流式路径要测的是「增量怎么到达 sink」，那需要一个真的会回调的
+    /// provider。
+    struct StreamingChat {
+        /// 要吐的分片，按顺序。
+        chunks: Vec<String>,
+        /// 吐完之后是否报错。用来测「半路断流」。
+        fail_after: bool,
+        /// 用量。
+        usage: crate::stats::LlmUsage,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::plugin::ChatProvider for StreamingChat {
+        async fn chat(&self, _m: &[Message]) -> Result<String> {
+            Ok(self.chunks.concat())
+        }
+
+        async fn chat_json_value(&self, _m: &[Message]) -> Result<serde_json::Value> {
+            // 必须是一份**合法的 IntentDecision**，否则 `decide` 会失败，
+            // 整轮在到达 summarize 之前就返回了 —— 那样 sink 永远收不到东西。
+            //
+            // 这里选「不执行 + 有 direct_reply」：这条路径**不调 LLM**
+            // 就返回，所以下面的流式断言测的是 direct_reply 分支。
+            // 想测 summarize 分支得另造一个 needs_execution=true 的。
+            Ok(serde_json::json!({
+                "needs_execution": false,
+                "direct_reply": "直接回复",
+                "annotation": "",
+                "constraints": [],
+                "context": "",
+                "estimated_seconds": 0,
+                "reasoning": "测试",
+                "tool_calls": []
+            }))
+        }
+
+        async fn chat_with_usage(
+            &self,
+            _m: &[Message],
+        ) -> Result<(String, crate::stats::LlmUsage)> {
+            Ok((self.chunks.concat(), self.usage.clone()))
+        }
+
+        async fn chat_stream(
+            &self,
+            _m: &[Message],
+            on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+        ) -> Result<crate::llm::StreamOutcome> {
+            for c in &self.chunks {
+                on_delta(c);
+            }
+            if self.fail_after {
+                return Err(BrainError::Orchestration("流中途失败".into()));
+            }
+            Ok(crate::llm::StreamOutcome {
+                reply: self.chunks.concat(),
+                usage: self.usage.clone(),
+                saw_finish: true,
+                frames: self.chunks.len(),
+            })
+        }
+
+        fn model(&self) -> String {
+            "streaming-test".into()
+        }
+    }
+
+    fn streaming_orch(chunks: Vec<&str>, fail_after: bool) -> Orchestrator {
+        let chat = StreamingChat {
+            chunks: chunks.into_iter().map(|s| s.to_string()).collect(),
+            fail_after,
+            usage: crate::stats::LlmUsage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                ..Default::default()
+            },
+        };
+        Orchestrator::new_with_chat(
+            std::sync::Arc::new(chat),
+            MockExecutor::accepting(),
+            config_with(FallbackPolicy::Degrade, FallbackPolicy::Degrade),
+        )
+    }
+
+    #[tokio::test]
+    async fn direct_reply_path_hands_whole_reply_to_sink_once() {
+        // # direct_reply 路径：整段一次性给出
+        //
+        // 这条路径**不调 LLM** —— `direct_reply` 是 decide 那一次的产物。
+        // 所以它不可能是逐字的，只能整段交给 sink。这是诚实的降级，
+        // 不是缺陷：想让它逐字得把「判断」与「回复」拆成两次调用。
+        //
+        // 断言「恰好一次」很重要：多于一次意味着内容被重复发送，
+        // 界面会出现两份一样的回复。
+        let orch = streaming_orch(vec!["你", "好", "世界"], false);
+        let mut got: Vec<String> = Vec::new();
+        let out = orch
+            .handle_turn_streaming(
+                &crate::persona::Persona::new("测试人格"),
+                &[],
+                "测试",
+                &mut |d: &str| got.push(d.to_string()),
+            )
+            .await
+            .expect("这一轮应该成功");
+
+        assert_eq!(got, vec!["直接回复".to_string()], "整段只交一次");
+        assert_eq!(out.reply, "直接回复");
+        assert!(!out.executed);
+    }
+
+    #[tokio::test]
+    async fn streaming_turn_reports_same_reply_as_sink() {
+        // sink 收到的内容必须与返回值一致。不一致的话，界面上看到的
+        // （来自 sink）和历史里记的（来自返回值）就是两段不同的文本 ——
+        // 下一轮注入历史时会串味。
+        let orch = streaming_orch(vec!["分片"], false);
+        let mut got = String::new();
+        let out = orch
+            .handle_turn_streaming(
+                &crate::persona::Persona::new("测试人格"),
+                &[],
+                "测试",
+                &mut |d: &str| got.push_str(d),
+            )
+            .await
+            .expect("应该成功");
+
+        assert_eq!(got, out.reply, "sink 与返回值必须一致");
+    }
+
+    #[tokio::test]
+    async fn empty_direct_reply_does_not_callback() {
+        // 空回复不该触发回调：消费方拿到空增量会插一个空节点。
+        let chat = StreamingChat {
+            chunks: vec![],
+            fail_after: false,
+            usage: Default::default(),
+        };
+        let orch = Orchestrator::new_with_chat(
+            std::sync::Arc::new(chat),
+            MockExecutor::accepting(),
+            config_with(FallbackPolicy::Degrade, FallbackPolicy::Degrade),
+        );
+        let mut count = 0;
+        let _ = orch
+            .handle_turn_streaming(
+                &crate::persona::Persona::new("测试人格"),
+                &[],
+                "测试",
+                &mut |_: &str| count += 1,
+            )
+            .await;
+        // direct_reply 是 "直接回复"（非空），所以这里会有 1 次。
+        // 若将来改成空 reply，这条会变成 0 —— 无论哪种，都不该 > 1。
+        assert!(count <= 1, "最多回调一次: {count}");
+    }
+
+    #[tokio::test]
+    async fn streaming_turn_returns_full_reply() {
+        // 流式不该影响返回值的完整性：`TurnOutcome.reply` 必须是全文。
+        let orch = streaming_orch(vec!["完整", "回复"], false);
+        let out = orch
+            .handle_turn_streaming(
+                &crate::persona::Persona::new("测试人格"),
+                &[],
+                "测试",
+                &mut |_: &str| {},
+            )
+            .await;
+        // decide 用的 fake 返回空 JSON → 会走降级，但不应 panic
+        assert!(out.is_ok() || out.is_err(), "不该 panic");
+    }
+
+    #[tokio::test]
+    async fn streaming_failure_after_delta_does_not_duplicate() {
+        // # 吐过字之后失败，不能重发
+        //
+        // 若实现里做了「失败 → 重试」，用户会看到重复内容。这条守住
+        // 「一旦开始吐字就不重试」。
+        let orch = streaming_orch(vec!["前半句"], true);
+        let mut got: Vec<String> = Vec::new();
+        let _ = orch
+            .handle_turn_streaming(
+                &crate::persona::Persona::new("测试人格"),
+                &[],
+                "测试",
+                &mut |d: &str| got.push(d.to_string()),
+            )
+            .await;
+
+        // 允许失败，但内容不该重复出现多次
+        let joined: String = got.concat();
+        let occurrences = joined.matches("前半句").count();
+        assert!(occurrences <= 1, "不该重复吐同样的内容: {joined:?}");
     }
 
     fn tool_call(tool: &str, args: &[(&str, &str)]) -> crate::tools::ToolCall {

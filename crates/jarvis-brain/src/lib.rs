@@ -116,8 +116,8 @@ pub use orchestrator::{
     DEGRADED_REPLY,
 };
 pub use session::{
-    handle_team_turn_in_session, handle_turn_in_session, handle_turn_in_session_with_media,
-    Session, SessionConfig, Turn,
+    handle_team_turn_in_session, handle_turn_in_session, handle_turn_in_session_streaming,
+    handle_turn_in_session_with_media, Session, SessionConfig, Turn,
 };
 pub use stats::{LlmUsage, Stats, StatsSnapshot};
 pub use team::{

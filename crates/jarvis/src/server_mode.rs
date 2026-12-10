@@ -703,6 +703,33 @@ pub(crate) async fn run_turn(
     user_text: &str,
     audio: Vec<jarvis_brain::AudioInput>,
 ) -> jarvis_brain::Result<TurnResult> {
+    run_turn_streaming(deps, entry, system_prompt, user_text, audio, None).await
+}
+
+/// 带流式的一轮。
+///
+/// # `sink` 为 `None` 时行为与 [`run_turn`] 逐字相同
+///
+/// 这不是巧合 —— `run_turn` 就是它的薄包装。这样两条路径的会话历史、
+/// 反思、活跃轮次登记全部走同一份代码，不存在「流式下漏了什么」的
+/// 分叉风险。
+///
+/// # 哪些分支能真流式
+///
+/// * **团队路径**：透传给 `handle_team_turn_in_session_streaming`；
+/// * **纯文本路径**：透传给 `handle_turn_in_session_streaming`；
+/// * **带音频路径**：**不能** —— 转写要先跑完才知道用户说了什么，
+///   而那时回复还没开始生成。这里退化成非流式，拿到结果后整段交给
+///   sink。语音用户看不到逐字效果，但他本来就等了一段转写时间。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_turn_streaming(
+    deps: &Deps,
+    entry: &SessionEntry,
+    system_prompt: Option<&str>,
+    user_text: &str,
+    audio: Vec<jarvis_brain::AudioInput>,
+    mut sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
+) -> jarvis_brain::Result<TurnResult> {
     // 每轮按需拼一份人格副本：`Persona` 只有几个字段 + 一个小 Vec，
     // clone 的代价远小于在共享 `Deps` 上挂一把可写锁。
     let persona_owned;
@@ -799,19 +826,39 @@ pub(crate) async fn run_turn(
         }
         None => {
             if audio.is_empty() {
-                // 纯文本：保持改造前的路径与行为（逐字不变）。
-                jarvis_brain::handle_turn_in_session(
-                    &deps.orch,
-                    session,
-                    evolve,
-                    &deps.evolve_cfg,
-                    &deps.guard,
-                    deps.reflector.as_deref(),
-                    &persona.core,
-                    persona,
-                    user_text,
-                )
-                .await
+                // 纯文本。有 sink 走流式入口，没有就走原来的 ——
+                // 两条路的会话历史/反思逻辑在同一份代码里（见 session.rs）。
+                match sink.as_deref_mut() {
+                    Some(s) => {
+                        jarvis_brain::handle_turn_in_session_streaming(
+                            &deps.orch,
+                            session,
+                            evolve,
+                            &deps.evolve_cfg,
+                            &deps.guard,
+                            deps.reflector.as_deref(),
+                            &persona.core,
+                            persona,
+                            jarvis_brain::TurnInput::text(user_text),
+                            s,
+                        )
+                        .await
+                    }
+                    None => {
+                        jarvis_brain::handle_turn_in_session(
+                            &deps.orch,
+                            session,
+                            evolve,
+                            &deps.evolve_cfg,
+                            &deps.guard,
+                            deps.reflector.as_deref(),
+                            &persona.core,
+                            persona,
+                            user_text,
+                        )
+                        .await
+                    }
+                }
                 .map(|outcome| TurnResult {
                     outcome,
                     delegations: Vec::new(),

@@ -349,6 +349,73 @@ pub async fn handle_turn_in_session(
 ///
 /// 代价是审计时分不清打字与说话，所以 `TurnOutcome.transcription`
 /// 如实带出后端与耗时（见 [`crate::orchestrator::TranscriptionInfo`]）。
+/// 流式版的 [`handle_turn_in_session`]：把最终回复逐段交出去。
+///
+/// # 其余行为与非流式版完全一致
+///
+/// 会话历史、反思、进化状态的处理都走同一份代码 —— 只有「怎么把回复
+/// 交给调用方」不同。这一点很重要：如果流式版自己维护一份历史逻辑，
+/// 两条路径迟早会不一致，而那种 bug（「流式下历史少了一轮」）只有把
+/// 两条路径并排跑才能发现。
+///
+/// # 为什么 sink 是 `&mut dyn` 而不是泛型
+///
+/// 同 [`Orchestrator::chat_guarded_streaming`]：泛型会把整条调用链
+/// 单态化，而回调只有一种形态。
+pub async fn handle_turn_in_session_streaming(
+    orch: &Orchestrator,
+    session: &mut Session,
+    evolve: &mut EvolveState,
+    evolve_cfg: &EvolveConfig,
+    guard: &Guard,
+    reflector: Option<&Reflector>,
+    persona_core: &str,
+    persona: &Persona,
+    input: crate::orchestrator::TurnInput,
+    sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
+) -> Result<TurnOutcome> {
+    // 0) 解析输入（有音频才真的转写）
+    let (user_text, transcription) = orch.resolve_turn_input(input).await?;
+
+    // 1) 取历史快照
+    let history = session.render_history();
+
+    // 2) 组装 memories：历史在前，真实记忆在后
+    let mut items: Vec<crate::memory::MemoryItem> = Vec::new();
+    if !history.is_empty() {
+        items.push(crate::memory::MemoryItem::new(
+            "__session_history__",
+            history,
+            "session",
+            1.0,
+            0.0,
+        ));
+    }
+
+    // 3) 调编排器的流式入口
+    let mut outcome = orch
+        .handle_turn_with_recall_and_items_streaming(persona, &user_text, items, sink)
+        .await?;
+    outcome.transcription = transcription;
+
+    // 4) 记入会话 —— 与流式无关，必须照做
+    session.push(Turn::new(&user_text, &outcome.reply, outcome.executed));
+
+    // 5) 反思：副作用，失败只影响日志
+    maybe_evolve(
+        evolve,
+        evolve_cfg,
+        guard,
+        reflector,
+        persona_core,
+        persona,
+        session,
+    )
+    .await;
+
+    Ok(outcome)
+}
+
 pub async fn handle_turn_in_session_with_media(
     orch: &Orchestrator,
     session: &mut Session,
