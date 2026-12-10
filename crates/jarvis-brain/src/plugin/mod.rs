@@ -264,6 +264,50 @@ pub trait ChatProvider: Send + Sync {
     fn base_url(&self) -> Option<String> {
         None
     }
+
+    /// 真流式：边收边把增量交出来。
+    ///
+    /// # 为什么必须有默认实现
+    ///
+    /// 不是每个后端都能流式：本地模型、回放、mock、以及「只实现了
+    /// `chat` 的第三方适配器」都做不到。要求它们实现这个方法等于
+    /// **把它们全挡在门外** —— 而它们中的大多数恰恰是最需要被接进来的
+    /// （本地模型是隐私场景的唯一选择）。
+    ///
+    /// 默认实现退化成「先拿全文，再一次性交出去」：语义仍然正确
+    /// （调用方拿到的是完整回复），只是没有逐字的效果。这是**诚实**的
+    /// 降级 —— 比假装支持、实际一个字都不吐要好。
+    ///
+    /// # 调用方怎么知道是真流式
+    ///
+    /// 看 `StreamOutcome::frames`：默认实现永远只产生 1 帧（整段一次性
+    /// 给出），真流式会产生多帧。需要区分时看这个数，不要靠
+    /// `name()` 猜。
+    ///
+    /// # 回调约定
+    ///
+    /// `on_delta` 会被调用零次或多次。零次意味着模型什么都没说
+    /// （不是错误 —— 空回复是合法结果）。回调里不要做阻塞操作：
+    /// 它跑在读 socket 的任务上。
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> Result<crate::llm::StreamOutcome> {
+        // 降级：拿全文，一次性给出。
+        let (text, usage) = self.chat_with_usage(messages).await?;
+        let frames = if text.is_empty() { 0 } else { 1 };
+        if !text.is_empty() {
+            on_delta(&text);
+        }
+        Ok(crate::llm::StreamOutcome {
+            frames,
+            reply: text,
+            usage,
+            // 降级路径拿到的是一份完整响应，它必然已经结束了。
+            saw_finish: true,
+        })
+    }
 }
 
 /// [`ChatProvider`] 的泛型便利层。
@@ -680,6 +724,110 @@ mod tests {
         fn model(&self) -> String {
             self.model.clone()
         }
+    }
+
+    // ===== chat_stream 的默认降级 =====
+
+    #[tokio::test]
+    async fn default_chat_stream_degrades_to_whole_reply() {
+        // # 这是默认实现存在的意义
+        //
+        // `EchoChat` 只实现了 `chat`，没碰 `chat_stream`。它必须**能编译、
+        // 能跑**，否则所有「只知道怎么一次性回复」的后端（本地模型、
+        // 回放、mock、第三方适配器）全被挡在门外。
+        let chat = EchoChat {
+            model: "echo".into(),
+        };
+        let mut got = Vec::new();
+        let out = chat
+            .chat_stream(&[Message::user("你好")], &mut |d: &str| {
+                got.push(d.to_string());
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(out.reply, "你好");
+        assert_eq!(got, vec!["你好".to_string()], "降级路径只回调一次");
+    }
+
+    #[tokio::test]
+    async fn default_chat_stream_reports_one_frame() {
+        // 调用方靠 frames 区分真流式与降级：降级永远只有 1 帧。
+        let chat = EchoChat {
+            model: "echo".into(),
+        };
+        let out = chat
+            .chat_stream(&[Message::user("x")], &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(out.frames, 1, "整段一次性给出 = 1 帧");
+    }
+
+    #[tokio::test]
+    async fn default_chat_stream_marks_finished() {
+        // 降级路径拿到的是一份完整响应，它必然已经结束了。
+        // 报 `false` 会让调用方以为「流被掐断」，从而做多余的重试。
+        let chat = EchoChat {
+            model: "echo".into(),
+        };
+        let out = chat
+            .chat_stream(&[Message::user("x")], &mut |_| {})
+            .await
+            .unwrap();
+        assert!(out.saw_finish, "降级路径必然是完整的");
+    }
+
+    #[tokio::test]
+    async fn default_chat_stream_empty_reply_does_not_callback() {
+        // 空回复是合法结果，但**不该**触发一次空字符串回调 ——
+        // 消费方（界面）拿到空增量会插入一个空的 DOM 节点。
+        let chat = EchoChat {
+            model: "echo".into(),
+        };
+        let mut count = 0;
+        // 空消息 → EchoChat 返回空串
+        let out = chat
+            .chat_stream(&[], &mut |_| count += 1)
+            .await
+            .unwrap();
+
+        assert_eq!(count, 0, "空回复不该回调");
+        assert_eq!(out.frames, 0);
+        assert!(out.reply.is_empty());
+        assert!(out.saw_finish, "即使空回复也是完整的");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_is_usable_through_dyn_trait_object() {
+        // # 对象安全
+        //
+        // 内核持有的是 `Arc<dyn ChatProvider>`。若 `chat_stream` 破坏了
+        // 对象安全，整个装配层都得改 —— 这条守住它。
+        let chat: std::sync::Arc<dyn ChatProvider> = std::sync::Arc::new(EchoChat {
+            model: "echo".into(),
+        });
+        let mut got = String::new();
+        let out = chat
+            .chat_stream(&[Message::user("hi")], &mut |d: &str| got.push_str(d))
+            .await
+            .unwrap();
+        assert_eq!(out.reply, "hi");
+        assert_eq!(got, "hi");
+    }
+
+    #[tokio::test]
+    async fn default_chat_stream_carries_usage() {
+        // `EchoChat` 不覆盖 `chat_with_usage`，走默认实现 → 零用量。
+        // 这是诚实的：不知道就是 0，不是瞎猜。
+        let chat = EchoChat {
+            model: "echo".into(),
+        };
+        let out = chat
+            .chat_stream(&[Message::user("x")], &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(out.usage.prompt_tokens, 0);
+        assert_eq!(out.usage.completion_tokens, 0);
     }
 
     #[derive(Debug)]

@@ -61,6 +61,30 @@ pub struct ChatRequest {
     /// 严格 JSON 模式。兼容层不支持时会忽略或报错，客户端对 400 有降级重试。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormat>,
+    /// 要上游按 SSE 逐帧返回增量。
+    ///
+    /// `skip_serializing_if` 是为了**非流式请求的字节数一个都不变**：
+    /// 老路径的请求体里不该多出 `"stream": false` 这种字段 —— 某些
+    /// 严格校验的自建网关会因此拒绝请求，而那些网关恰恰是最难改的。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    /// 流式时顺带要用量。
+    ///
+    /// 上游规范：`stream: true` 时**默认不发 usage**（因为它要等整轮结束
+    /// 才知道总数）。OpenAI 用 `stream_options.include_usage` 打开，
+    /// 打开后会多出一个 `choices: []` 而 `usage` 有值的收尾帧。
+    ///
+    /// 只在流式时发送：非流式请求本来就带 usage，多发这个字段没有意义，
+    /// 还可能被严格网关拒掉。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
+}
+
+/// 流式请求的附加选项。
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamOptions {
+    /// 让上游在最后一帧里带上 `usage`。
+    pub include_usage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +156,46 @@ pub struct Usage {
     /// 所以要原样透传给客户端，让它自己能算对钱。
     #[serde(default)]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+/// 流式的一帧（`choices[0].delta` 形态）。
+///
+/// # 与 [`ChatResponse`] 的三处结构差异
+///
+/// 1. 内容是 `delta` 而不是 `message`：增量只有「这一帧新增的那几个字」，
+///    没有 `role`（首帧才有，且可能缺失）。
+/// 2. `finish_reason` 与 `delta` **在最后一帧里同时出现**（delta 为空）。
+/// 3. usage 帧的 `choices` 是**空数组**，只有 `usage` 有值 —— 这是
+///    `stream_options.include_usage` 的产物，必须单独处理，否则会被
+///    当成「没有内容」而丢掉用量。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatStreamChunk {
+    #[serde(default)]
+    pub choices: Vec<StreamChoice>,
+    /// 只在 `include_usage` 的收尾帧里出现。
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    /// 部分兼容层把错误塞在 200 的流里。
+    #[serde(default)]
+    pub error: Option<ApiErrorBody>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamChoice {
+    #[serde(default)]
+    pub delta: Option<StreamDelta>,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamDelta {
+    /// 增量正文。首帧常常是空串，收尾帧是 `None`。
+    #[serde(default)]
+    pub content: Option<String>,
+    /// 推理模型的思维链增量。**不进正文** —— 它是过程不是答案。
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
 }
 
 /// `completion_tokens_details`：目前只取推理量，其余字段忽略。

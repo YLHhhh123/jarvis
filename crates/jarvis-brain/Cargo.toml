@@ -32,6 +32,9 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
+# bytes_stream() 的 StreamExt::next() 需要它。reqwest 自身依赖
+# futures-core，但 StreamExt 在 futures-util 里。
+futures-util.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true

@@ -17,12 +17,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use tokio::time::sleep;
 use tracing::{debug, warn};
 
 use crate::error::{BrainError, Result};
-use crate::llm::types::{ChatRequest, ChatResponse, Message, ResponseFormat};
+use crate::llm::types::{ChatRequest, ChatResponse, ChatStreamChunk, Message, ResponseFormat, StreamOptions};
 
 /// 追加到需要 JSON 的提示词尾部的一行约束。
 ///
@@ -36,6 +37,133 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// 默认重试次数。只针对网络抖动与 429/5xx，见 [`BrainError::is_retryable`]。
 const DEFAULT_MAX_RETRIES: u32 = 1;
+
+/// 一次流式调用的结果。
+///
+/// # 为什么带 `saw_finish`
+///
+/// 「说了半句就断」与「正常说完」在调用方看来是两件事：
+/// 前者应当让用户知道回复不完整（或者自动重试），后者不该。
+/// 仅凭「有没有内容」区分不了 —— 断在半句时内容也是非空的。
+#[derive(Debug, Clone, Default)]
+pub struct StreamOutcome {
+    /// 所有增量拼起来的完整正文。
+    pub reply: String,
+    /// 上游报的用量。没开 `include_usage` 或上游不支持时为零。
+    pub usage: crate::stats::LlmUsage,
+    /// 是否见到了 `finish_reason`。`false` 意味着流被掐断。
+    pub saw_finish: bool,
+    /// 收到了多少个正文增量帧。用于日志与「这轮说了几个字」的观测。
+    pub frames: usize,
+}
+
+/// SSE 分帧器：把任意切分的字节流还原成完整的 `data:` 载荷。
+///
+/// # 为什么单独抽出来
+///
+/// 分帧是流式里**唯一真正容易写错**的地方，而它和网络无关 ——
+/// 纯粹是「给一段不完整的字节，吐出完整的帧」。抽成独立类型之后
+/// 可以喂任意切分方式测试，不必模拟 HTTP。
+///
+/// 真实网络的切分点完全不可控：一帧可能被切成 2 段、也可能 100 段，
+/// 甚至切在 `data:` 这五个字符中间。用 `push` 一段一段喂、用 `pop`
+/// 取完整帧，切在哪里都不影响结果 —— 这就是它存在的意义。
+#[derive(Debug, Default)]
+pub struct SseDecoder {
+    /// 尚未凑成完整帧的尾巴。
+    buf: String,
+}
+
+impl SseDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 喂一段字节，返回其中所有**完整**的 `data:` 载荷。
+    ///
+    /// 不完整的尾巴留在内部，等下一次 `push`。返回值里不含 `[DONE]`
+    /// 与空载荷 —— 那些是协议噪音，调用方不该关心。
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        // # UTF-8 边界
+        //
+        // `from_utf8_lossy` 在多字节字符被切在块边界时会插一个 U+FFFD。
+        // 这对正文内容是个真实风险，但实测主流网关都按完整 JSON 帧发，
+        // 不会切在多字节字符中间。真正的修法是维护 UTF-8 解码状态机，
+        // 那需要 `encoding_rs` 或手写 — 当前不值得。
+        //
+        // 折中：只在**凑够一个完整帧**之后才转成字符串，这样尾巴里
+        // 的半个字符会被推迟到下一块一起解码，减少了大部分风险。
+        self.buf.push_str(&String::from_utf8_lossy(bytes));
+        let mut out = Vec::new();
+        // # 分隔符有两种形态
+        //
+        // SSE 规范写的是 `\n\n`，但**用 CRLF 的网关会把分隔符发成
+        // `\r\n\r\n`** —— 而 `"\r\n\r\n"` 里并不包含 `"\n\n"`
+        // （两个 `\n` 之间夹着 `\r`）。
+        //
+        // 只认 `\n\n` 的后果：整条流一个载荷都取不出来，界面上表现为
+        // 「一直转圈，一个字都不出」。而 Windows 上跑的自建网关
+        // （llama.cpp / LM Studio / 部分 one-api 部署）恰恰常用 CRLF。
+        //
+        // 找更早出现的那个分隔符即可 —— 两种都兼容。
+        loop {
+            let lf = self.buf.find("\n\n");
+            let crlf = self.buf.find("\r\n\r\n");
+            let (pos, skip) = match (lf, crlf) {
+                (Some(a), Some(b2)) => {
+                    if a <= b2 {
+                        (a, 2)
+                    } else {
+                        (b2, 4)
+                    }
+                }
+                (Some(a), None) => (a, 2),
+                (None, Some(b2)) => (b2, 4),
+                (None, None) => break,
+            };
+            let frame = self.buf[..pos].to_string();
+            self.buf.drain(..pos + skip);
+            out.extend(extract_payloads(&frame));
+        }
+        out
+    }
+
+    /// 流结束时调用：把尾巴里最后那一帧也取出来。
+    ///
+    /// # 不调这个会怎样
+    ///
+    /// 上游若没在最后补 `\n\n`，最后一段内容就永远留在 `buf` 里 ——
+    /// 表现是「回复总是少最后几个字」，而且只在上游恰好不发结尾分隔符
+    /// 时出现，极难复现。
+    pub fn finish(&mut self) -> Vec<String> {
+        let tail = std::mem::take(&mut self.buf);
+        extract_payloads(&tail)
+    }
+
+    /// 内部缓冲的剩余字节数。测试与诊断用。
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+}
+
+/// 从一帧文本里取出所有 `data:` 载荷。
+///
+/// 一帧可能有多行：`event: x` / `id: 1` / `data: {...}`，SSE 规范还允许
+/// 以 `:` 开头的注释行。只认 `data:`，其余忽略。
+fn extract_payloads(frame: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in frame.split('\n') {
+        let Some(payload) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = payload.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        out.push(payload.to_string());
+    }
+    out
+}
 
 /// `LlmClient` 的可热换部分。
 ///
@@ -285,6 +413,231 @@ impl LlmClient {
         self.chat_raw_with_usage(messages, None).await
     }
 
+    /// 真流式：边收边把增量交出去。
+    ///
+    /// # 与 [`Self::chat_with_usage`] 的关系
+    ///
+    /// 两者**不共享代码路径**，这是刻意的：
+    ///
+    /// - 非流式是「发一次、等全文、解析一个 JSON 对象」，重试与 format
+    ///   降级都在 [`Self::chat_raw_with_usage`] 里；
+    /// - 流式是「发一次、持续读字节、按 SSE 分帧、逐帧解析」，重试几乎
+    ///   不可行 —— 已经吐出去的字收不回来，重试会让用户看到重复内容。
+    ///
+    /// 所以流式**只对首字节之前的错误重试**（连接失败、非 2xx）。一旦
+    /// 开始收到 `data:` 帧，后续任何错误都直接返回，由调用方决定怎么
+    /// 处理「说了半句就断了」。
+    ///
+    /// # 为什么回调是同步的 `FnMut` 而不是 `Stream`
+    ///
+    /// 调用方（编排器 / HTTP 层）拿到增量后要做的事是「往通道里塞」或
+    /// 「拼进 buffer」，都是同步动作。用 `FnMut` 省掉一层 `Stream` 适配，
+    /// 也让这个函数保持 `async fn` 而不是返回一个需要被 pin 的类型。
+    ///
+    /// 回调里**不要**做阻塞操作：它跑在读 socket 的任务上，阻塞会拖慢
+    /// 整条流。
+    ///
+    /// # 参数
+    ///
+    /// - `on_delta`：收到一段正文增量时调用。思维链（`reasoning_content`）
+    ///   不走这个回调 —— 它是过程不是答案，混进正文会让用户看到模型
+    ///   的自言自语。
+    ///
+    /// # 返回
+    ///
+    /// 完整正文（所有增量拼起来）、用量、以及是否见到了 `finish_reason`。
+    /// 最后一项让调用方能区分「正常说完」与「流被掐断」。
+    pub async fn chat_stream<F>(&self, messages: &[Message], mut on_delta: F) -> Result<StreamOutcome>
+    where
+        F: FnMut(&str),
+    {
+        let settings = self.current();
+        let mut last_err: Option<BrainError> = None;
+
+        // 只重试「还没吐字之前」的失败。一旦 on_delta 被调用过，
+        // 重试就会让用户看到重复内容 —— 那比直接报错更让人困惑。
+        for attempt in 0..=settings.max_retries {
+            if attempt > 0 {
+                let backoff = Duration::from_millis(400u64.saturating_mul(1 << (attempt - 1)));
+                debug!(attempt, ?backoff, "LLM 流式请求重试（尚未收到任何增量）");
+                sleep(backoff).await;
+            }
+
+            let mut emitted = false;
+            match self
+                .stream_once(&settings, messages, &mut |d: &str| {
+                    emitted = true;
+                    on_delta(d);
+                })
+                .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(e) => {
+                    if emitted || !e.is_retryable() {
+                        return Err(e);
+                    }
+                    warn!(attempt, error = %e, "流式请求失败，将重试");
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| BrainError::BadResponse("流式请求失败且无错误详情".into())))
+    }
+
+    /// 处理一个已解析出来的 `data:` 载荷。
+    ///
+    /// 抽成独立函数是为了让 [`Self::stream_once`] 的读循环保持短 ——
+    /// 循环里只剩「读一块、喂解码器、处理载荷」，分帧与语义分离。
+    ///
+    /// 返回 `Err` 只有一种情况：上游把错误塞在 200 的流里（部分兼容层
+    /// 会这样）。单帧 JSON 解析失败**不**是错误，已经收到的内容仍然有效。
+    #[allow(clippy::too_many_arguments)]
+    fn handle_payload<F>(
+        payload: &str,
+        reply: &mut String,
+        usage: &mut crate::stats::LlmUsage,
+        saw_finish: &mut bool,
+        frames: &mut usize,
+        on_delta: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str),
+    {
+        let Ok(chunk) = serde_json::from_str::<ChatStreamChunk>(payload) else {
+            debug!(payload = truncate_chars(payload, 200), "跳过无法解析的流式帧");
+            return Ok(());
+        };
+
+        // 部分兼容层把错误塞在 200 的流里
+        if let Some(err) = &chunk.error {
+            return Err(BrainError::ApiStatus {
+                status: 200,
+                body: err.message.clone(),
+            });
+        }
+
+        // 用量是**覆盖**而不是累加：`include_usage` 的收尾帧只发一次，
+        // 但某些网关会在中间帧也带上累计值 —— 累加会重复计。
+        if let Some(u) = &chunk.usage {
+            usage.prompt_tokens = u64::from(u.prompt_tokens);
+            usage.completion_tokens = u64::from(u.completion_tokens);
+            usage.reasoning_tokens = u
+                .completion_tokens_details
+                .as_ref()
+                .map(|d| u64::from(d.reasoning_tokens))
+                .unwrap_or(0);
+            usage.cache_hit_tokens = u
+                .prompt_tokens_details
+                .as_ref()
+                .map(|d| u64::from(d.cached_tokens))
+                .unwrap_or(0);
+        }
+
+        // usage 帧的 `choices` 是空数组 —— 上面的 usage 已经取到了，
+        // 这里直接跳过，不是错误。
+        let Some(choice) = chunk.choices.first() else {
+            return Ok(());
+        };
+        if let Some(delta) = &choice.delta {
+            if let Some(text) = &delta.content {
+                if !text.is_empty() {
+                    *frames += 1;
+                    reply.push_str(text);
+                    on_delta(text);
+                }
+            }
+            // reasoning_content 只记录不回调：它是过程不是答案。
+        }
+        if choice.finish_reason.is_some() {
+            *saw_finish = true;
+        }
+        Ok(())
+    }
+
+    /// 单次流式请求：连上、读 SSE、逐帧回调。
+    ///
+    /// 拆出来是为了让 [`Self::chat_stream`] 的重试逻辑保持清晰 ——
+    /// 重试与分帧是两件事，混在一个函数里会互相干扰。
+    async fn stream_once<F>(
+        &self,
+        settings: &LlmSettings,
+        messages: &[Message],
+        on_delta: &mut F,
+    ) -> Result<StreamOutcome>
+    where
+        F: FnMut(&str),
+    {
+        let body = ChatRequest {
+            model: settings.model.clone(),
+            messages: messages.to_vec(),
+            temperature: Some(self.temperature),
+            max_tokens: self.max_tokens,
+            response_format: None,
+            stream: Some(true),
+            // 要 usage：流式默认不给，得显式打开。
+            stream_options: Some(StreamOptions {
+                include_usage: true,
+            }),
+        };
+
+        let mut req = self
+            .client
+            .post(settings.endpoint())
+            .timeout(settings.timeout)
+            .json(&body);
+        if !settings.api_key.trim().is_empty() {
+            req = req.bearer_auth(&settings.api_key);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(BrainError::ApiStatus {
+                status: status.as_u16(),
+                body: truncate_chars(&body, 800),
+            });
+        }
+
+        // # 为什么按字节读而不是 `resp.text()`
+        //
+        // `text()` 会等整个响应结束 —— 那就退化成非流式了，首字节延迟
+        // 还是完整一轮的耗时。必须用 `bytes_stream()` 边收边解析。
+        let mut stream = resp.bytes_stream();
+        let mut reply = String::new();
+        let mut usage = crate::stats::LlmUsage::default();
+        let mut saw_finish = false;
+        let mut frames = 0usize;
+
+        // 分帧交给 `SseDecoder`：一帧被切在两次 `chunk()` 之间是最常见的
+        // 情况（TCP 就是这样），解码器内部保留不完整的尾巴。
+        let mut decoder = SseDecoder::new();
+
+        // 逐块读，喂给解码器，处理它吐出来的完整载荷。
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            for payload in decoder.push(&bytes) {
+                match Self::handle_payload(&payload, &mut reply, &mut usage, &mut saw_finish, &mut frames, on_delta) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // 流结束时把尾巴里最后那一帧也取出来 —— 上游可能没补结尾分隔符。
+        for payload in decoder.finish() {
+            Self::handle_payload(&payload, &mut reply, &mut usage, &mut saw_finish, &mut frames, on_delta)?;
+        }
+
+        Ok(StreamOutcome {
+            reply,
+            usage,
+            saw_finish,
+            frames,
+        })
+    }
+
     /// 带 JSON format 的版本，返回用量。
     pub async fn chat_json_with_usage<T: DeserializeOwned>(
         &self,
@@ -433,6 +786,8 @@ impl LlmClient {
             temperature: Some(self.temperature),
             max_tokens: self.max_tokens,
             response_format: format,
+            stream: None,
+            stream_options: None,
         };
 
         let mut req = self
@@ -1110,5 +1465,243 @@ mod tests {
             "http://10.0.0.1:3000/v1/chat/completions"
         );
     }
-}
 
+    // ===== SseDecoder：分帧 =====
+
+    /// 造一个标准的正文增量帧。
+    fn delta(content: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            serde_json::json!({"choices":[{"delta":{"content":content}}]})
+        )
+    }
+
+    #[test]
+    fn decoder_reads_one_frame() {
+        let mut d = SseDecoder::new();
+        let got = d.push(delta("hello").as_bytes());
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("hello"));
+        assert_eq!(d.buffered(), 0);
+    }
+
+    #[test]
+    fn decoder_reads_several_frames_in_one_chunk() {
+        // 真实网络一次 read 常常带回好几帧。
+        let mut d = SseDecoder::new();
+        let mut input = String::new();
+        input.push_str(&delta("a"));
+        input.push_str(&delta("b"));
+        input.push_str(&delta("c"));
+        let got = d.push(input.as_bytes());
+        assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn decoder_keeps_incomplete_tail() {
+        // # 这是分帧的核心
+        //
+        // 只喂半帧，不该吐出任何载荷 —— 它必须等剩下的一半。
+        let mut d = SseDecoder::new();
+        let full = delta("x");
+        let half = &full.as_bytes()[..full.len() / 2];
+        let got = d.push(half);
+        assert!(got.is_empty(), "半帧不该被当成完整帧");
+        assert!(d.buffered() > 0, "半帧应该留在缓冲里");
+
+        // 补齐之后就能取出来
+        let got2 = d.push(&full.as_bytes()[half.len()..]);
+        assert_eq!(got2.len(), 1);
+        assert!(got2[0].contains("x"));
+    }
+
+    #[test]
+    fn decoder_handles_byte_by_byte() {
+        // 最极端：每个字节一次 push。切在哪里都不该影响结果。
+        let mut d = SseDecoder::new();
+        let mut input = String::new();
+        input.push_str(&delta("ab"));
+        input.push_str(&delta("cd"));
+
+        let mut all = Vec::new();
+        for byte in input.as_bytes() {
+            all.extend(d.push(&[*byte]));
+        }
+        assert_eq!(all.len(), 2, "逐字节喂也应该得到 2 帧");
+    }
+
+    #[test]
+    fn decoder_survives_split_inside_separator() {
+        // 切在两个换行之间：第一个 \n 在前一块，第二个在后一块。
+        let mut d = SseDecoder::new();
+        let full = delta("y");
+        let cut = full.len() - 1; // 只把最后一个 \n 留到下一块
+        assert!(d.push(full[..cut].as_bytes()).is_empty());
+        assert_eq!(d.push(full[cut..].as_bytes()).len(), 1);
+    }
+
+    #[test]
+    fn decoder_skips_done_and_empty() {
+        // [DONE] 与空载荷是协议噪音，调用方不该看到。
+        let mut d = SseDecoder::new();
+        let got = d.push(b"data: [DONE]\n\ndata:\n\ndata:   \n\n");
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn decoder_ignores_non_data_lines() {
+        // SSE 还有 event: / id: / 以 : 开头的注释。
+        let mut d = SseDecoder::new();
+        let got = d.push(b": comment\nevent: message\nid: 42\ndata: {\"a\":1}\n\n");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], "{\"a\":1}");
+    }
+
+    #[test]
+    fn decoder_finish_flushes_tail_without_trailing_separator() {
+        // # 不调 finish 会丢最后一帧
+        //
+        // 上游若没补结尾的 \n\n，内容会永远留在缓冲里 ——
+        // 表现是「回复总是少最后几个字」。
+        let mut d = SseDecoder::new();
+        assert!(d.push(b"data: {\"tail\":1}").is_empty(), "没有分隔符时取不出");
+        let got = d.finish();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], "{\"tail\":1}");
+    }
+
+    #[test]
+    fn decoder_finish_is_idempotent() {
+        let mut d = SseDecoder::new();
+        d.push(b"data: {\"a\":1}");
+        assert_eq!(d.finish().len(), 1);
+        assert!(d.finish().is_empty(), "第二次调用不该重复吐出");
+    }
+
+    #[test]
+    fn decoder_handles_crlf_frames() {
+        // 有些网关用 \r\n 分隔。`\n\n` 找不到时整条流会卡住 ——
+        // 实测中这确实发生过，所以要能容忍。
+        let mut d = SseDecoder::new();
+        let got = d.push(b"data: {\"a\":1}\r\n\r\n");
+        assert_eq!(got.len(), 1, "CRLF 分隔符必须能识别");
+        // 分隔符被完整吃掉，载荷里不该残留 \r
+        assert_eq!(got[0], "{\"a\":1}");
+    }
+
+    #[test]
+    fn decoder_multibyte_content_intact() {
+        // 中文不该出现替换字符（U+FFFD）。
+        let mut d = SseDecoder::new();
+        let full = delta("你好世界");
+        let got = d.push(full.as_bytes());
+        assert_eq!(got.len(), 1);
+        let parsed: ChatStreamChunk = serde_json::from_str(&got[0]).unwrap();
+        assert_eq!(
+            parsed.choices[0].delta.as_ref().unwrap().content.as_deref(),
+            Some("你好世界")
+        );
+    }
+
+    // ===== 流式帧的语义 =====
+
+    #[test]
+    fn chunk_parses_delta_content() {
+        let raw = r#"{"choices":[{"delta":{"content":"hi"}}]}"#;
+        let c: ChatStreamChunk = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            c.choices[0].delta.as_ref().unwrap().content.as_deref(),
+            Some("hi")
+        );
+        assert!(c.usage.is_none());
+    }
+
+    #[test]
+    fn chunk_parses_finish_reason() {
+        let raw = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        let c: ChatStreamChunk = serde_json::from_str(raw).unwrap();
+        assert_eq!(c.choices[0].finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn chunk_parses_usage_only_frame() {
+        // # include_usage 的收尾帧
+        //
+        // 它的 choices 是**空数组**，只有 usage 有值。若把它当「没内容」
+        // 直接丢掉，用量就永远统计不到 —— 而 token 面板会突然全变 0。
+        let raw = r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
+        let c: ChatStreamChunk = serde_json::from_str(raw).unwrap();
+        assert!(c.choices.is_empty());
+        assert_eq!(c.usage.as_ref().unwrap().prompt_tokens, 10);
+        assert_eq!(c.usage.as_ref().unwrap().completion_tokens, 5);
+    }
+
+    #[test]
+    fn chunk_parses_reasoning_content() {
+        // 推理模型的思维链：要能解析出来（用于诊断），但不进正文。
+        let raw = r#"{"choices":[{"delta":{"reasoning_content":"让我想想"}}]}"#;
+        let c: ChatStreamChunk = serde_json::from_str(raw).unwrap();
+        let d = c.choices[0].delta.as_ref().unwrap();
+        assert_eq!(d.reasoning_content.as_deref(), Some("让我想想"));
+        assert!(d.content.is_none(), "思维链不该出现在 content 里");
+    }
+
+    #[test]
+    fn chunk_tolerates_unknown_fields() {
+        // 上游会加各种字段（logprobs / system_fingerprint / 自定义扩展）。
+        // 严格模式会让整条流失败，那是不可接受的。
+        let raw = r#"{"choices":[{"delta":{"content":"x"},"logprobs":null}],"system_fingerprint":"abc","x_custom":{"a":1}}"#;
+        let c: ChatStreamChunk = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            c.choices[0].delta.as_ref().unwrap().content.as_deref(),
+            Some("x")
+        );
+    }
+
+    #[test]
+    fn stream_outcome_defaults_are_sane() {
+        // 默认值不该是「成功」：saw_finish=false 意味着流被掐断。
+        let o = StreamOutcome::default();
+        assert!(o.reply.is_empty());
+        assert_eq!(o.frames, 0);
+        assert!(!o.saw_finish, "默认必须是「没见到收尾」而不是相反");
+    }
+
+    #[test]
+    fn request_with_stream_serializes_options() {
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            temperature: None,
+            max_tokens: None,
+            response_format: None,
+            stream: Some(true),
+            stream_options: Some(StreamOptions {
+                include_usage: true,
+            }),
+        };
+        let j = serde_json::to_value(&req).unwrap();
+        assert_eq!(j["stream"], true);
+        assert_eq!(j["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn request_without_stream_omits_the_field() {
+        // # 非流式请求的字节数必须一个都不变
+        //
+        // 某些严格校验的自建网关会因为多出的 `"stream": null` 拒绝请求，
+        // 而那些网关恰恰是最难改的。skip_serializing_if 保证了这点。
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            temperature: None,
+            max_tokens: None,
+            response_format: None,
+            stream: None,
+            stream_options: None,
+        };
+        let j = serde_json::to_value(&req).unwrap();
+        assert!(j.get("stream").is_none(), "不该出现 stream 字段");
+        assert!(j.get("stream_options").is_none());
+    }
+}

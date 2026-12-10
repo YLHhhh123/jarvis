@@ -89,6 +89,23 @@ impl ChatProvider for OpenAiChatProvider {
             .await
     }
 
+    /// 覆盖默认实现：走真的 SSE 流，而不是「拿全文再一次性给出」。
+    ///
+    /// 默认实现会让首字节延迟等于完整一轮的耗时 —— 那是伪流式，
+    /// 界面上的表现是「一直转圈，然后整段话突然出现」。这里接上
+    /// `LlmClient::chat_stream` 之后才是逐字出来。
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> Result<crate::llm::StreamOutcome> {
+        // `LlmClient::chat_stream` 要的是 `FnMut`（按值），这里把
+        // `&mut dyn FnMut` 包一层转发过去。不能直接传 `on_delta`：
+        // 那要求它 `Sized`，而 trait 对象不是。
+        let mut forward = |d: &str| on_delta(d);
+        self.inner.chat_stream(messages, &mut forward).await
+    }
+
     fn model(&self) -> String {
         self.inner.model()
     }
