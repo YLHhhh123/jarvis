@@ -445,11 +445,24 @@ struct ChatRequest {
     session_id: String,
     #[serde(default)]
     text: String,
-    /// 以下两个只用于日志与将来的权限分级，当前不影响决策。
+    /// 以下三个只用于日志与钩子身份，当前不影响决策。
     #[serde(default)]
     user_id: String,
     #[serde(default)]
     platform: String,
+    /// 群 / 频道 id。私聊时省略或留空。
+    ///
+    /// # 为什么这个字段必须由适配器显式给
+    ///
+    /// `session_id` 的形状是 `qq:123456` —— 那一串**既可能是私聊对方，
+    /// 也可能是一个群号**，内核无从区分。从里面猜哪一段是群是危险的：
+    /// 猜错的后果是「按群白黑名单」类插件把私聊当成群，
+    /// 或者把群当成私聊绕过了限制。
+    ///
+    /// 所以不猜。适配器知道这条消息来自哪里，由它显式填。
+    /// 不填就是不知道，插件据此走「无法判定」分支。
+    #[serde(default)]
+    group_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1973,11 +1986,12 @@ async fn handle_chat(
             None,
             &req.text,
             Vec::new(),
-            // 身份：`/v1/chat` 的协议里就有这两个字段，如实透传。
-            // `group_id` 留空 —— 协议里没有这个字段（见 `run_turn_with_ident`）。
+            // 身份：三个字段都由适配器显式给，如实透传。
+            // `group_id` 空了就是私聊或适配器没报 —— 内核不猜。
             jarvis_brain::TurnIdentity::session(req.session_id.clone())
                 .with_sender(req.user_id.clone())
-                .with_platform(req.platform.clone()),
+                .with_platform(req.platform.clone())
+                .with_group(req.group_id.clone()),
         )
         .await;
 
@@ -2746,6 +2760,14 @@ pub(crate) mod tests {
         /// 握手阶段待交出的帧。
         handshake: std::sync::Mutex<Vec<jarvis_proto::plugin::PluginFrame>>,
         hooks: Vec<String>,
+        /// 收到的 `HookCall` 载荷，按 (钩子名, payload) 记录。
+        ///
+        /// # 为什么需要它
+        ///
+        /// 这个假宿主原本只回固定 `outcome`，不看请求 —— 够测「拦下/放行」
+        /// 这类行为，但测不了「内核到底给钩子送了什么」。而身份透传
+        /// （`group_id` 到钩子 payload）恰恰只能靠「看请求」来验证。
+        seen: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
     }
 
     impl FixedOutcomeHost {
@@ -2782,7 +2804,19 @@ pub(crate) mod tests {
                     }),
                 ]),
                 hooks: hooks.iter().map(|h| (*h).to_string()).collect(),
+                seen: std::sync::Mutex::new(Vec::new()),
             })
+        }
+
+        /// 某个钩子最后一次收到的 payload。
+        pub(crate) fn last_payload(&self, hook: &str) -> Option<serde_json::Value> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(h, _)| h == hook)
+                .map(|(_, p)| p.clone())
         }
 
         pub(crate) async fn into_dispatcher(
@@ -2807,6 +2841,12 @@ pub(crate) mod tests {
             // 只有 `HookCall` 需要回帧。`Hello` / `ToolList` 由 `recv` 侧
             // 的预置队列覆盖；发出去就够。
             if let PluginFrame::HookCall(c) = frame {
+                // 先记下请求再回包 —— 这个顺序让 `last_payload` 在
+                // 调用方拿到响应时一定已经能看到它。
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((c.hook.clone(), c.payload.clone()));
                 let outcome = self.outcome.lock().unwrap().clone();
                 self.handshake
                     .lock()
@@ -3068,6 +3108,89 @@ pub(crate) mod tests {
         assert_eq!(arr[0]["executed"], false);
         assert!(arr[0]["elapsed_ms"].is_number(), "应带耗时");
         assert_eq!(v["reply"], "汇总：coder 改好了");
+    }
+
+    // -----------------------------------------------------------------------
+    // 身份透传：`group_id` 从请求体一路到钩子 payload
+    // -----------------------------------------------------------------------
+
+    /// **`/v1/chat` 的 `group_id` 必须出现在钩子 payload 里。**
+    ///
+    /// # 为什么这条必须存在
+    ///
+    /// 「按群白黑名单」类插件（`group-llm-guard` / `session-gate` /
+    /// `feature-toggle`）的判定完全依赖这个字段。它断了不会报错 ——
+    /// 只会让那些插件永远走「不知道是哪个群」的降级分支，
+    /// 表现为「配置了白名单但不生效」。
+    ///
+    /// 而 `session_id` 的形状 `qq:123456` 无法区分私聊与群，
+    /// 所以这个字段**必须由适配器显式给**，内核不猜。
+    #[tokio::test]
+    async fn chat_passes_group_id_to_hook_payload() {
+        use jarvis_proto::plugin::{HookOutcome, HOOK_ON_TURN_BEGIN};
+
+        let llm = MockLlm::start().await;
+        let host = FixedOutcomeHost::new(&[HOOK_ON_TURN_BEGIN], HookOutcome::Continue);
+        // 必须用带钩子的 deps —— `team_deps` 建出来的编排器上没挂 host，
+        // 钩子一次都不会被调用，`last_payload` 永远是 None。
+        let deps = test_deps_with_orch(&llm, host.clone().into_dispatcher().await);
+        let app = router(AppState::for_test(deps, Arc::new(Sessions::new(8, IDLE_TTL_MS))));
+
+        let resp = app
+            .oneshot(post_chat(
+                "/v1/chat",
+                r#"{"session_id":"qq:g123","text":"你好","user_id":"u1","platform":"qq","group_id":"g123"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let payload = host
+            .last_payload(HOOK_ON_TURN_BEGIN)
+            .expect("应当调过 on_turn_begin");
+        let ident = payload
+            .get("ident")
+            .expect("payload 里应当有 ident（三个字段都给了）");
+        assert_eq!(ident["group_id"], "g123", "群 id 要从请求体透传上来");
+        assert_eq!(ident["sender_id"], "u1");
+        assert_eq!(ident["platform"], "qq");
+        assert_eq!(ident["session_id"], "qq:g123");
+    }
+
+    /// **不传 `group_id` 时，`ident` 里这个键不该出现。**
+    ///
+    /// `TurnIdentity::to_payload` 把空值归一成「键缺席」而不是
+    /// `"group_id": ""` —— 插件用「键在不在」判断有没有群信息，
+    /// 而不是靠「值是不是空串」猜。两种写法混用是 bug 的温床。
+    #[tokio::test]
+    async fn chat_omits_group_id_when_not_provided() {
+        use jarvis_proto::plugin::{HookOutcome, HOOK_ON_TURN_BEGIN};
+
+        let llm = MockLlm::start().await;
+        let host = FixedOutcomeHost::new(&[HOOK_ON_TURN_BEGIN], HookOutcome::Continue);
+        let deps = test_deps_with_orch(&llm, host.clone().into_dispatcher().await);
+        let app = router(AppState::for_test(deps, Arc::new(Sessions::new(8, IDLE_TTL_MS))));
+
+        let resp = app
+            .oneshot(post_chat(
+                "/v1/chat",
+                r#"{"session_id":"qq:u1","text":"你好","user_id":"u1"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let payload = host
+            .last_payload(HOOK_ON_TURN_BEGIN)
+            .expect("应当调过 on_turn_begin");
+        // 没有 group_id 时 ident 仍可能存在（sender/platform 有值），
+        // 但里面不该有 group_id 键。
+        if let Some(ident) = payload.get("ident") {
+            assert!(
+                ident.get("group_id").is_none(),
+                "没传群 id 时不该凭空造一个: {ident}"
+            );
+        }
     }
 
     /// 没有委派时**键不出现**（不是空数组）—— 向后兼容的判据。

@@ -395,6 +395,17 @@ pub struct ChatRequest {
     /// 平台标识（`qq` / `telegram` / `cli` ...）。
     #[serde(default)]
     pub platform: String,
+    /// 群 / 频道 id。私聊时省略或留空。
+    ///
+    /// # 为什么由适配器显式给，而不是从 `session_id` 里解析
+    ///
+    /// `session_id` 的形状是 `qq:123456` —— 那一串既可能是私聊对方，
+    /// 也可能是一个群号。从里面猜哪一段是群是危险的：猜错的后果是
+    /// 「按群白黑名单」类插件把私聊当成群，或把群当成私聊绕过限制。
+    ///
+    /// 适配器知道消息来自哪里，由它填。不填就是不知道。
+    #[serde(default)]
+    pub group_id: String,
 }
 
 impl ChatRequest {
@@ -410,6 +421,7 @@ impl ChatRequest {
             audio: None,
             user_id: String::new(),
             platform: String::new(),
+            group_id: String::new(),
         }
     }
 

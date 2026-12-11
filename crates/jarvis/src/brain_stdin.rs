@@ -341,11 +341,12 @@ async fn run_chat_frame(
         None,
         &req.text,
         audio,
-        // 身份：stdio 帧协议里就有这两个字段（见 `proto::ChatRequest`）。
-        // `group_id` 留空 —— 协议里没有它。
+        // 身份：三个字段都由适配器显式给，如实透传。
+        // `group_id` 空了就是私聊或适配器没报 —— 内核不猜。
         jarvis_brain::TurnIdentity::session(req.session_id.clone())
             .with_sender(req.user_id.clone())
-            .with_platform(req.platform.clone()),
+            .with_platform(req.platform.clone())
+            .with_group(req.group_id.clone()),
     )
     .await
     {

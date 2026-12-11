@@ -899,13 +899,22 @@ fn compat_identity(session_id: &str, req: &ChatCompletionRequest) -> jarvis_brai
     if let Some(u) = req.user.as_deref() {
         ident = ident.with_sender(u);
     }
-    if let Some(p) = req
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("platform"))
-        .and_then(|v| v.as_str())
-    {
-        ident = ident.with_platform(p);
+    // `metadata` 是自由对象，`platform` 与 `group_id` 都从里面读。
+    //
+    // # 为什么 `group_id` 这里可以读，而别的入口不行
+    //
+    // `/v1/chat` 与 stdio 帧里没有这个字段，那两条路要靠改协议加。
+    // 而 `metadata` 本来就是「客户端想带什么就带什么」的自由对象 ——
+    // 客户端主动把群 id 塞进去，我们如实读出来，不需要改协议。
+    //
+    // 不塞就是不填，`ident.group_id` 保持 `None`。不猜。
+    if let Some(m) = req.metadata.as_ref() {
+        if let Some(p) = m.get("platform").and_then(|v| v.as_str()) {
+            ident = ident.with_platform(p);
+        }
+        if let Some(g) = m.get("group_id").and_then(|v| v.as_str()) {
+            ident = ident.with_group(g);
+        }
     }
     ident
 }
