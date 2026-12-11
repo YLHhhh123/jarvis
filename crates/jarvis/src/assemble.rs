@@ -284,24 +284,9 @@ pub enum ExecSource<'a> {
     Endpoint(&'a str),
 }
 
-/// 装配决策部。`tag` 会写进记忆的 `source` 字段（见 [`session_tag`]）。
+/// 装配决策部，并把配置文件路径传给执行部子进程。
 ///
-/// 执行部一律起子进程 —— 与改造前逐字相同，现有调用方零改动。
-pub async fn assemble(cfg: &AppConfig, cwd: &Path, tag: &str) -> Result<Assembled> {
-    assemble_with(cfg, cwd, tag, ExecSource::Spawn).await
-}
-
-/// 装配决策部，并显式指定执行部来源。
-pub async fn assemble_with(
-    cfg: &AppConfig,
-    cwd: &Path,
-    tag: &str,
-    exec_source: ExecSource<'_>,
-) -> Result<Assembled> {
-    assemble_with_config(cfg, cwd, tag, exec_source, None).await
-}
-
-/// 同 [`assemble_with`]，额外把配置文件路径传给执行部子进程。
+/// `tag` 会写进记忆的 `source` 字段（见 [`session_tag`]）。
 ///
 /// # 为什么这条路径必须存在
 ///
@@ -328,6 +313,13 @@ pub async fn assemble_with_config(
 /// `assemble_with_config` 有四个调用点（`serve`、`brain`、`chat`、`http`），
 /// 其中 `chat` 那一路不需要知识库工具（它是单轮 REPL）。加一个必填参数
 /// 会逼四处都改，而其中三处只能传 `None` —— 那是在制造噪音。
+///
+/// # 为什么删掉了 `assemble` / `assemble_with`
+///
+/// 那两个是「不传 `config_path`」的便捷入口，看起来是默认选择，
+/// 实际会**静默丢掉 MCP 配置** —— `serve` 和 `chat` 都中过这个招。
+///
+/// 删之前查过：全仓库零个调用点。留着它们等于留一个等人踩的陷阱。
 ///
 /// 新函数把「要不要知识库」变成一个**显式选择**：调用点一看就知道
 /// 这条路径有没有挂 KB。
@@ -1386,6 +1378,106 @@ pub fn session_tag(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    // ------------------------------------------------------------------
+    // ExecPlan 的 --config 透传
+    //
+    // 这组测试存在的理由：`jarvis chat` 漏传 config_path 的 bug 藏了很久，
+    // 因为**没有任何测试覆盖这条路径**。编译通过、能对话、不报错 ——
+    // 只有真的配了 MCP 服务端的人才会发现工具全没了。
+    // ------------------------------------------------------------------
+
+    /// 造一份最小可用的 AppConfig（不读文件）。
+    fn demo_cfg() -> AppConfig {
+        AppConfig::default()
+    }
+
+    #[test]
+    fn exec_plan_includes_config_when_given() {
+        // 给了路径就必须出现在子进程参数里。少了它，执行部读内置默认值，
+        // `[[exec.mcp_servers]]` 静默失效。
+        let cfg = demo_cfg();
+        let plan = ExecPlan::build_with_config(
+            &cfg,
+            Path::new("."),
+            Some(Path::new("C:/conf/jarvis.toml")),
+        )
+        .expect("应该能构造");
+
+        let args = plan.args_ref();
+        let pos = args.iter().position(|a| *a == "--config");
+        assert!(pos.is_some(), "必须有 --config: {args:?}");
+        let val = args[pos.unwrap() + 1];
+        assert!(
+            val.contains("jarvis.toml"),
+            "--config 后面必须是路径: {val}"
+        );
+    }
+
+    #[test]
+    fn exec_plan_omits_config_when_none() {
+        // 没给路径时不该出现 `--config`：那会让子进程去读一个不存在的文件。
+        let cfg = demo_cfg();
+        let plan = ExecPlan::build_with_config(&cfg, Path::new("."), None)
+            .expect("应该能构造");
+        assert!(
+            !plan.args_ref().contains(&"--config"),
+            "None 时不该有 --config: {:?}",
+            plan.args_ref()
+        );
+    }
+
+    #[test]
+    fn exec_plan_records_config_path_in_struct() {
+        // `config_path` 字段供 doctor / 诊断读。它必须与参数一致 ——
+        // 若参数里有而字段里没有，诊断会说「没传配置」但实际传了。
+        let cfg = demo_cfg();
+        let plan = ExecPlan::build_with_config(
+            &cfg,
+            Path::new("."),
+            Some(Path::new("C:/conf/x.toml")),
+        )
+        .expect("应该能构造");
+        assert!(plan.config_path.is_some());
+        assert_eq!(
+            plan.config_path.as_ref().unwrap().to_string_lossy(),
+            "C:/conf/x.toml"
+        );
+    }
+
+    #[test]
+    fn config_arg_does_not_break_other_args() {
+        // 加了 --config 之后，原有的 exec/--timeout/--cwd/--max-concurrent
+        // 一个都不能少 —— 否则修了 MCP 却弄坏了执行部启动。
+        let cfg = demo_cfg();
+        let plan = ExecPlan::build_with_config(
+            &cfg,
+            Path::new("."),
+            Some(Path::new("x.toml")),
+        )
+        .expect("应该能构造");
+        let args = plan.args_ref();
+        assert!(args.contains(&"exec"));
+        assert!(args.contains(&"--timeout"));
+        assert!(args.contains(&"--cwd"));
+        assert!(args.contains(&"--max-concurrent"));
+    }
+
+    #[test]
+    fn config_arg_appears_exactly_once() {
+        // 重复的 `--config` 会让 clap 报「参数不能重复」，
+        // 而那个错误发生在**子进程**里，主进程只看到「执行部启动失败」。
+        let cfg = demo_cfg();
+        let plan = ExecPlan::build_with_config(
+            &cfg,
+            Path::new("."),
+            Some(Path::new("x.toml")),
+        )
+        .expect("应该能构造");
+        let count = plan.args_ref().iter().filter(|a| **a == "--config").count();
+        assert_eq!(count, 1, "只能出现一次: {:?}", plan.args_ref());
+    }
 
     #[test]
     fn cwd_dot_becomes_absolute_without_trailing_dot() {

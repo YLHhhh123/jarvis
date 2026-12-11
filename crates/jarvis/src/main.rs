@@ -191,7 +191,7 @@ enum Mode {
     },
     /// HTTP 服务：供外部适配器（QQ/Telegram/...）调用
     ///
-    /// 与 `chat` 走同一套装配（见 [`assemble`]），区别只是输入来自
+    /// 与 `chat` 走同一套装配（见 [`assemble::assemble_with_config`]），区别只是输入来自
     /// `POST /v1/chat` 而不是 stdin。适配器按 session_id 分会话，
     /// 每会话独立历史，进程级共享 LLM / 执行部 / 工具表。
     Serve {
@@ -327,7 +327,7 @@ async fn main() -> Result<()> {
         }
         Mode::Wired => run_wired(data_dir).await,
         Mode::Doctor => run_doctor(&cfg, config_path.as_deref(), data_dir).await,
-        Mode::Chat { cwd } => run_chat(&cfg, cwd).await,
+        Mode::Chat { cwd } => run_chat(&cfg, cwd, config_path.as_deref()).await,
         Mode::PluginHost { provider, host_id } => {
             plugin_host::run(plugin_host::HostConfig { provider, host_id })
                 .await
@@ -1298,7 +1298,7 @@ async fn run_doctor(cfg: &AppConfig, config: Option<&std::path::Path>, data_dir:
     // 所以这一节完全在本机完成 —— 包括 `audio-local` 的
     // 「可执行文件在不在」也只是 `is_available()` 的一次本地检查。
     //
-    // # 为什么这里不能用 `assemble::assemble`
+    // # 为什么这里不能用 `assemble::assemble_with_config`
     //
     // 那会起真的 `jarvis exec` 子进程。插件诊断的价值恰恰在于
     // 「执行部还没起来时也能看」。所以这里走
@@ -1325,7 +1325,7 @@ async fn run_doctor(cfg: &AppConfig, config: Option<&std::path::Path>, data_dir:
 
 /// 按装配逻辑推演出「配置会怎么被用」，供 doctor 展示。
 ///
-/// # 为什么 doctor 不直接调 [`assemble::assemble`]
+/// # 为什么 doctor 不直接调 [`assemble::assemble_with_config`]
 ///
 /// 那会起一个真的 `jarvis exec` 子进程、打开记忆库、还可能发一次嵌入请求。
 /// `doctor` 的定位是「不碰外部状态也能告诉你配置对不对」——
@@ -1406,12 +1406,29 @@ fn planned_facts(cfg: &AppConfig, _data_dir: &std::path::Path) -> Result<config_
 
 /// 交互式 REPL：读一行、走一轮决策部、打印回复。
 ///
-/// 装配部分**与 `jarvis serve` 共用** [`assemble::assemble`] —— 两种模式
-/// 只差输入来源（stdin vs HTTP）与输出形态（println vs JSON）。
+/// 装配部分**与 `jarvis serve` 共用** [`assemble::assemble_with_config`] ——
+/// 两种模式只差输入来源（stdin vs HTTP）与输出形态（println vs JSON）。
 /// 各自维护一份装配代码的后果是「命令行能跑、HTTP 跑不了」这类
 /// 极难排查的分叉，所以这里只保留 REPL 自身的循环。
-async fn run_chat(cfg: &AppConfig, cwd: PathBuf) -> Result<()> {
-    let asm = assemble::assemble(cfg, &cwd, &assemble::session_tag("chat")).await?;
+///
+/// # 为什么必须传 `config_path`
+///
+/// `chat` 模式同样会 spawn 一个执行部子进程，而 `[[exec.mcp_servers]]`
+/// 是**那个子进程**的配置。不传路径时它读内置默认值 —— 表现是
+/// 「`jarvis serve` 里 MCP 全在，`jarvis chat` 里一个都没有」，
+/// 而配置文件看着完全正确。
+///
+/// 这个 bug 藏了很久的原因：两条路径都能启动、都能对话，只有真的配了
+/// MCP 服务端的人才会发现差异，而且差异表现为「工具不可用」而不是报错。
+async fn run_chat(cfg: &AppConfig, cwd: PathBuf, config_path: Option<&std::path::Path>) -> Result<()> {
+    let asm = assemble::assemble_with_config(
+        cfg,
+        &cwd,
+        &assemble::session_tag("chat"),
+        assemble::ExecSource::Spawn,
+        config_path,
+    )
+    .await?;
     let assemble::Assembled {
         switches: _,
         active_turns: _,
