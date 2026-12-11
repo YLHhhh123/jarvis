@@ -14,6 +14,12 @@ import type {
   ChatCompletionChunk,
   ChatReply,
   ClearResult,
+  CronCreateBody,
+  CronDeleteResult,
+  CronJobResult,
+  CronList,
+  CronPatchBody,
+  CronRunResult,
   Health,
   JarvisExt,
   ModelList,
@@ -25,6 +31,15 @@ import type {
   PatchResult,
   LinkBlockPayload,
   LinkResponse,
+  KbDeleteResult,
+  KbDocumentDetail,
+  KbDocumentList,
+  KbReembedResult,
+  KbSearchRequest,
+  KbSearchResult,
+  KbStats,
+  KbUploadRequest,
+  KbUploadResult,
 } from './types'
 
 export const BACKEND_URL = 'http://127.0.0.1:8787'
@@ -635,4 +650,391 @@ export function postLink(
  */
 export function getAdapters(signal?: AbortSignal): Promise<AdapterList> {
   return request<AdapterList>({ path: '/v1/adapters', signal })
+}
+
+// ---------------------------------------------------------------------------
+// 知识库（`/v1/kb/*`）
+// ---------------------------------------------------------------------------
+//
+// 七个端点全部走 `authorize_config`（与 `/v1/config` 同一判据）：`[server.api_keys]`
+// 非空时必须带 key。这里**不带鉴权头** —— 与现有的 `getConfig` / `postLink` 一致，
+// 它们同样走 `authorize_config` 却也不带（后端只在配了 key 时才要求）。
+//
+// 知识库未启用时所有端点回 **503 + `code: "kb_disabled"`**。那不是「加载失败」——
+// 路径是存在的，只是能力没开。调用方要按 `HttpError.status === 503` 分支，
+// 显示「怎么开」而不是一句无用的错误。
+
+/**
+ * 知识库未启用（503）时抛的错。
+ *
+ * # 为什么单开一个类而不让调用方自己判 `status === 503`
+ *
+ * 503 本身是个很宽的状态码：网关过载、上游超时、反代自己回的 503 都可能。
+ * 而「知识库没开」是一个**稳定的、可操作的**状态 —— 它意味着用户在
+ * `jarvis.toml` 里加一行就能修好。把它和「服务暂时不行」混在一起，
+ * 用户看到的就是「加载失败，请重试」这种他重试一百遍也没用的话。
+ *
+ * 注意 `isProxyRefused` 也会认 503：反代连不上后端时 body 里是
+ * `proxy_error` / `ECONNREFUSED`，那种情况**先**在 `request` 里被拦成
+ * `OfflineError`，走不到这里 —— 顺序是对的。
+ */
+export class KbDisabledError extends Error {
+  override readonly name = 'KbDisabledError'
+  constructor(
+    readonly path: string,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+/**
+ * 知识库专用的请求：与 `request` 唯一的区别是**把 503 翻译成 `KbDisabledError`**。
+ *
+ * 为什么要复制一份而不是改 `request`：改公共函数会影响全部既有端点
+ * （`/v1/health` 的 503 是真的「服务不可用」，翻译成「知识库未启用」是错的）。
+ */
+async function kbRequest<T>(opts: RequestOptions): Promise<T> {
+  try {
+    return await request<T>(opts)
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 503) {
+      throw new KbDisabledError(opts.path, e.message)
+    }
+    throw e
+  }
+}
+
+/** `GET /v1/kb/documents` —— 文档列表（不含正文）。 */
+export function getKbDocuments(signal?: AbortSignal): Promise<KbDocumentList> {
+  return kbRequest<KbDocumentList>({ path: '/v1/kb/documents', signal })
+}
+
+/** `GET /v1/kb/documents/{id}` —— 详情 + 前 5 块预览。文档不存在时后端回 404。 */
+export function getKbDocument(id: string, signal?: AbortSignal): Promise<KbDocumentDetail> {
+  return kbRequest<KbDocumentDetail>({
+    path: `/v1/kb/documents/${encodeURIComponent(id)}`,
+    signal,
+  })
+}
+
+/**
+ * `POST /v1/kb/documents` —— 上传（JSON 路径）。
+ *
+ * 前端只走 `content` 纯文本：base64 会让请求体膨胀 33%，而上传上限只有 20 MiB。
+ * 新建回 201、判重回 200 —— 两者都是成功，`request` 不区分。
+ */
+export function postKbDocument(body: KbUploadRequest, signal?: AbortSignal): Promise<KbUploadResult> {
+  return kbRequest<KbUploadResult>({
+    method: 'POST',
+    path: '/v1/kb/documents',
+    json: body,
+    signal,
+  })
+}
+
+/** `DELETE /v1/kb/documents/{id}` —— 删除。幂等：不存在也回 200 + `deleted: false`。 */
+export function deleteKbDocument(id: string, signal?: AbortSignal): Promise<KbDeleteResult> {
+  return kbRequest<KbDeleteResult>({
+    method: 'DELETE',
+    path: `/v1/kb/documents/${encodeURIComponent(id)}`,
+    signal,
+  })
+}
+
+/**
+ * `POST /v1/kb/documents/{id}/reembed` —— 补嵌（嵌入服务恢复后用）。
+ *
+ * 没配嵌入服务时后端回 **400 + `no_embedder`**，不是 503 —— 那说明知识库
+ * 本身是开的，只是没法生成向量。
+ */
+export function postKbReembed(id: string, signal?: AbortSignal): Promise<KbReembedResult> {
+  return kbRequest<KbReembedResult>({
+    method: 'POST',
+    path: `/v1/kb/documents/${encodeURIComponent(id)}/reembed`,
+    signal,
+  })
+}
+
+/**
+ * `POST /v1/kb/search` —— 语义检索。
+ *
+ * **没配嵌入服务时后端回 400 而不是返空**：静默返空会让「服务没配」
+ * 表现得像「库里没有」。空 query 也是 400。
+ */
+export function postKbSearch(body: KbSearchRequest, signal?: AbortSignal): Promise<KbSearchResult> {
+  return kbRequest<KbSearchResult>({
+    method: 'POST',
+    path: '/v1/kb/search',
+    json: body,
+    signal,
+  })
+}
+
+/** `GET /v1/kb/stats` —— 统计。 */
+export function getKbStats(signal?: AbortSignal): Promise<KbStats> {
+  return kbRequest<KbStats>({ path: '/v1/kb/stats', signal })
+}
+
+// ---------------------------------------------------------------------------
+// 定时任务（`/v1/cron*`）
+// ---------------------------------------------------------------------------
+
+/**
+ * 调度器没启用时后端回 503 + `{error, code: "cron_disabled"}`。
+ *
+ * 导出它是为了让页面能**把「没开」和「加载失败」分开**：前者是一个
+ * 正常的页面状态（去 jarvis.toml 里打开 `[cron] enabled = true` 即可），
+ * 后者才该显示成错误。混在一起，用户会以为功能坏了。
+ */
+export function isCronDisabled(e: unknown): boolean {
+  return e instanceof HttpError && e.status === 503
+}
+
+/** 列表。`jobs` 已按下次执行时间排好序，前端别重排。 */
+export function getCronJobs(signal?: AbortSignal): Promise<CronList> {
+  return request<CronList>({ path: '/v1/cron', signal })
+}
+
+/**
+ * 新建。成功是 **201**，响应是 `{ok, job}`。
+ *
+ * 表达式写错时后端回 400，错误信息里**已经列出了支持的四种写法** ——
+ * 前端原样显示，不要自己翻译（自己翻译会和后端漂移）。
+ */
+export function createCronJob(body: CronCreateBody, signal?: AbortSignal): Promise<CronJobResult> {
+  return request<CronJobResult>({ method: 'POST', path: '/v1/cron', json: body, signal })
+}
+
+/**
+ * 局部修改。**缺省 = 不动**，所以只发改动过的字段。
+ *
+ * `enabled: true` 会顺带清掉失败计数与禁用原因，并从现在重新算下次时间
+ * —— 后端不保留旧的 `next_run_ms`，否则停了两周的任务会在启用瞬间被
+ * 判成「早就该跑」。
+ */
+export function patchCronJob(
+  id: string,
+  body: CronPatchBody,
+  signal?: AbortSignal,
+): Promise<CronJobResult> {
+  return request<CronJobResult>({
+    method: 'PATCH',
+    path: `/v1/cron/${encodeURIComponent(id)}`,
+    json: body,
+    signal,
+  })
+}
+
+/** 删除。响应里的 `deleted` 是被删掉的那条，界面可以据此显示「删了谁」。 */
+export function deleteCronJob(id: string, signal?: AbortSignal): Promise<CronDeleteResult> {
+  return request<CronDeleteResult>({
+    method: 'DELETE',
+    path: `/v1/cron/${encodeURIComponent(id)}`,
+    signal,
+  })
+}
+
+/**
+ * 立刻手动跑一次。
+ *
+ * # 三个必须知道的口径
+ *
+ * 1. **不豁免也不改 `enabled`**：停用的任务也能手动跑，这是「现在试一下」。
+ * 2. **不改 `next_run_ms`**：手动跑不算「提前完成这一轮」，否则点两下就
+ *    把今天的定时额度用光了。
+ * 3. **200 不等于跑成了**：`ok` 只是 `status == "ok"`。执行失败 / 被跳过
+ *    也是 200，要看 `status`。真正的 HTTP 错误只有 404（任务没了）、
+ *    409（这个任务正在跑，等它跑完）、503（调度器没启用）。
+ *
+ * 一轮最长可以跑到 `[cron] job_timeout_seconds`（默认 180 秒），所以调用方
+ * 必须传 `signal`，否则用户在这期间改主意只能干等。
+ */
+export function runCronJob(id: string, signal?: AbortSignal): Promise<CronRunResult> {
+  return request<CronRunResult>({
+    method: 'POST',
+    path: `/v1/cron/${encodeURIComponent(id)}/run`,
+    signal,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 插件管理（`/v1/plugins*`）
+// ---------------------------------------------------------------------------
+//
+// 与 `/v1/config` 同一判据（`authorize_config`）：`[server.api_keys]` 非空时
+// PATCH / DELETE 必须带 key。这里**不带鉴权头** —— 与既有的 `getConfig` /
+// `postLink` / `patchConfig` 一致（后端只在配了 key 时才要求）。
+//
+// 三个 GET 不鉴权，PATCH 与 DELETE 鉴权；鉴权失败是 401，走普通 `HttpError`。
+
+import type {
+  ActivePlugins,
+  PluginInUseBody,
+  PluginList,
+  PluginPatchResult,
+  PluginUninstallResult,
+} from './types'
+
+/** `GET /v1/plugins` —— 插件启停状态 + `epoch` + `enabled_count` + 后端 `note`。 */
+export function getPlugins(signal?: AbortSignal): Promise<PluginList> {
+  return request<PluginList>({ path: '/v1/plugins', signal })
+}
+
+/**
+ * `PATCH /v1/plugins` —— 改插件启停（**增量语义**）。
+ *
+ * # 为什么参数是 `changes` 而不是整张表
+ *
+ * 后端只改给出的那几个，没提到的保持原状。发全量等于把「我读到的旧值」
+ * 写回去 —— 中间有竞态窗口，而且「只想关一个」会被迫先读全部状态。
+ * 所以调用方**只发变化的那一个**。
+ *
+ * # 为什么空 `changes` 在这里就拦掉
+ *
+ * 后端对空 `changes` 回 400「changes 为空，没有要改的插件」。那是后端的行为，
+ * 但前端不该发出这种注定失败的请求 —— 拦在这里，请求日志里就不会出现一条
+ * 毫无意义的 400。
+ */
+export async function patchPlugins(
+  changes: Record<string, boolean>,
+  signal?: AbortSignal,
+): Promise<PluginPatchResult> {
+  if (Object.keys(changes).length === 0) {
+    throw new Error('changes 为空：PATCH /v1/plugins 是增量语义，没有要改的插件就别发请求')
+  }
+  return request<PluginPatchResult>({
+    method: 'PATCH',
+    path: '/v1/plugins',
+    json: { changes },
+    signal,
+  })
+}
+
+/**
+ * `GET /v1/plugins/active` —— 哪些任务正在用哪些插件。
+ *
+ * 用户在「卸载被拒」之后需要知道**该停哪个任务**，那个信息只在这里。
+ * 它与 `GET /v1/plugins` 分开，就是为了让「只想看开关状态」的人不必每次
+ * 都拉这份明细 —— 需要时才查（页面提供手动刷新）。
+ */
+export function getActivePlugins(signal?: AbortSignal): Promise<ActivePlugins> {
+  return request<ActivePlugins>({ path: '/v1/plugins/active', signal })
+}
+
+/**
+ * 卸载被拒（409）：有运行中的任务正在用这个插件。
+ *
+ * # 为什么单开一个错误类而不让调用方自己判 `status === 409`
+ *
+ * 409 的**响应体**才是重点：后端在 `users` 里列出了是哪些任务、`hint` 里写了
+ * 「先停掉它们」。而 `request` 抛的 `HttpError` 只留了一句 `errorText` ——
+ * 那句话里没有结构化的 `users`，界面拿不到「该停哪个任务」。
+ * 所以卸载这条路径自己发请求，把 409 的 body 整个留下。
+ */
+export class PluginInUseError extends Error {
+  override readonly name = 'PluginInUseError'
+  constructor(
+    readonly path: string,
+    readonly body: PluginInUseBody,
+  ) {
+    super(body.error)
+  }
+
+  /** 被拒绝卸载的插件 id。 */
+  get plugin(): string {
+    return this.body.plugin
+  }
+
+  /** 正在用它的任务（后端已排序，可复现）。 */
+  get users(): string[] {
+    return this.body.users ?? []
+  }
+
+  /** 后端给的操作路径，原样显示，别自己翻译。 */
+  get hint(): string {
+    return this.body.hint ?? ''
+  }
+}
+
+/** 这次失败是不是「有任务在用，卸载被拒」。 */
+export function isPluginInUse(e: unknown): e is PluginInUseError {
+  return e instanceof PluginInUseError
+}
+
+/**
+ * `DELETE /v1/plugins/{id}` —— 卸载一个插件。
+ *
+ * # 为什么它不走 `request`
+ *
+ * `request` 对非 2xx 一律抛 `HttpError(status, path, errorText(...))`，
+ * 响应体里的 `users` / `hint` 就丢了。而 409 恰好是本模块**最重要**的分支：
+ * 有任务在用时后端拒绝卸载（否则会出现「任务还在用、注册表里却没有」的怪
+ * 状态），此时用户必须知道该停哪个任务。所以这里自己发一次请求，
+ * 409 翻译成带完整 body 的 `PluginInUseError`，其余错误照旧。
+ *
+ * 成功响应是 `{ok, plugin, removed, note}`。`removed: false` 不是错误 ——
+ * 那个 id 本来就不在开关表里（幂等）。
+ */
+export async function uninstallPlugin(
+  id: string,
+  signal?: AbortSignal,
+): Promise<PluginUninstallResult> {
+  const method = 'DELETE'
+  const path = `/v1/plugins/${encodeURIComponent(id)}`
+  const started = performance.now()
+
+  let res: Response
+  try {
+    res = await fetch(path, {
+      method,
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  } catch (cause) {
+    // 主动取消不算后端挂了。
+    if (cause instanceof DOMException && cause.name === 'AbortError') {
+      pushLog({ method, path, status: 0, elapsedMs: performance.now() - started, note: '已取消' })
+      throw cause
+    }
+    pushLog({ method, path, status: 0, elapsedMs: performance.now() - started, note: '连接失败' })
+    throw new OfflineError(cause)
+  }
+
+  const elapsedMs = performance.now() - started
+  const text = await res.text()
+  let parsed: unknown = undefined
+  if (text) {
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      parsed = text
+    }
+  }
+
+  pushLog({
+    method,
+    path,
+    status: res.status,
+    elapsedMs,
+    note: res.ok ? undefined : errorText(res.status, parsed).slice(0, 120),
+  })
+
+  if (res.status === 409) {
+    // 有任务在用 → 拒绝。body 整个留下：users / hint 是用户下一步的唯一依据。
+    const b = (parsed && typeof parsed === 'object' ? parsed : {}) as Partial<PluginInUseBody>
+    throw new PluginInUseError(path, {
+      error: typeof b.error === 'string' ? b.error : '有运行中的任务在用这个插件，不能卸载',
+      code: typeof b.code === 'string' ? b.code : 'plugin_in_use',
+      plugin: typeof b.plugin === 'string' ? b.plugin : id,
+      users: Array.isArray(b.users) ? b.users.filter((u): u is string => typeof u === 'string') : [],
+      hint: typeof b.hint === 'string' ? b.hint : '',
+    })
+  }
+
+  if (!res.ok) {
+    if (isProxyRefused(res.status, parsed)) throw new OfflineError(parsed)
+    throw new HttpError(res.status, path, errorText(res.status, parsed))
+  }
+  return parsed as PluginUninstallResult
 }

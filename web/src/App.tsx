@@ -3,21 +3,42 @@
  */
 
 import { useEffect, useState } from 'react'
-import { MessageSquare, GitBranch, Terminal, SlidersHorizontal } from 'lucide-react'
+import {
+  MessageSquare,
+  GitBranch,
+  Terminal,
+  SlidersHorizontal,
+  BookOpen,
+  Clock,
+  Blocks,
+} from 'lucide-react'
 import { JarvisProvider, useJarvis } from './state/JarvisContext'
 import { ChatPage } from './components/chat/ChatPage'
 import { FlowPage } from './components/flow/FlowPage'
 import { ConsolePage } from './components/console/ConsolePage'
 import { SettingsPage } from './components/settings/SettingsPage'
+import { KbPage } from './components/kb/KbPage'
+import { CronPage } from './components/cron/CronPage'
+import { PluginsPage } from './components/plugins/PluginsPage'
 import { OfflineGate } from './components/OfflineGate'
 import { BACKEND_URL } from './api/client'
 import { ago } from './lib/format'
 
-type Tab = 'chat' | 'flow' | 'console' | 'settings'
+/**
+ * 顶层分区。
+ *
+ * 前四个是既有功能；`kb` / `cron` / `plugins` 对应后端早就实现、
+ * 但前端此前完全没接的三组端点 —— 知识库 7 个、定时任务 5 个、
+ * 插件管理 4 个。没接之前这些能力只能靠 curl 用。
+ */
+type Tab = 'chat' | 'flow' | 'console' | 'settings' | 'kb' | 'cron' | 'plugins'
 
 const TABS: Array<{ id: Tab; label: string; icon: typeof MessageSquare }> = [
   { id: 'chat', label: '对话', icon: MessageSquare },
   { id: 'flow', label: '连线图', icon: GitBranch },
+  { id: 'kb', label: '知识库', icon: BookOpen },
+  { id: 'cron', label: '定时任务', icon: Clock },
+  { id: 'plugins', label: '插件', icon: Blocks },
   { id: 'console', label: '控制台', icon: Terminal },
   { id: 'settings', label: '设置', icon: SlidersHorizontal },
 ]
@@ -36,8 +57,10 @@ function Shell() {
   useEffect(() => {
     const applyHash = () => {
       const h2 = window.location.hash.replace(/^#/, '')
-      if (h2 === 'settings' || h2 === 'chat' || h2 === 'flow' || h2 === 'console') {
-        setTab(h2)
+      // 用 TABS 里的 id 校验，而不是手写一份白名单 ——
+      // 加了新 Tab 忘了同步这里的话，那个 Tab 就永远跳不过去。
+      if (TABS.some((t) => t.id === h2)) {
+        setTab(h2 as Tab)
       }
     }
     applyHash()
@@ -131,6 +154,12 @@ function Shell() {
           <ChatPage />
         ) : tab === 'flow' ? (
           <FlowPage />
+        ) : tab === 'kb' ? (
+          <KbPage />
+        ) : tab === 'cron' ? (
+          <CronPage />
+        ) : tab === 'plugins' ? (
+          <PluginsPage />
         ) : tab === 'console' ? (
           <ConsolePage />
         ) : (
