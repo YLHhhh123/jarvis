@@ -172,7 +172,7 @@ async fn python_host_hook_blocked() {
     });
 
     match host.call_hook(HOOK_ON_LLM_REQUEST, payload).await {
-        Ok(HookOutcome::Blocked { reason }) => {
+        Ok(HookOutcome::Blocked { reason, .. }) => {
             assert!(
                 !reason.is_empty(),
                 "拦下时必须带原因 —— 空原因会让用户看到一片空白"
@@ -231,7 +231,7 @@ async fn python_host_hook_failure_is_not_block() {
         //
         // 真正不能接受的是 Blocked：那会把基础设施故障的原因
         // 当成回复发给用户。
-        Ok(HookOutcome::Blocked { reason }) => panic!(
+        Ok(HookOutcome::Blocked { reason, .. }) => panic!(
             "基础设施故障被当成拦下了，原因会被当回复发给用户：{reason}"
         ),
         Ok(_) | Err(_) => {}

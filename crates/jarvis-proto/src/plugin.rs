@@ -266,10 +266,20 @@ pub struct HookCallRequest {
     pub hook: String,
     /// 交给钩子的数据。形状**按钩子而定**（见 `docs/PLUGIN-HOOKS.md`）：
     ///
-    /// * `on_turn_begin`：`{"user_text": "..."}`
-    /// * `on_llm_request`：`{"messages": [{"role","content"}], "stage": "decide"}`
-    /// * `on_llm_response`：`{"text": "...", "user_text": "..."}`
-    /// * `on_turn_end`：`{"reply": "...", "executed": bool, "task_id": ...}`
+    /// * `on_turn_begin`：`{"user_text": "...", "ident": {...}}`
+    /// * `on_llm_request`：`{"messages": [...], "stage": "decide", "ident": {...}}`
+    /// * `on_llm_response`：`{"text": "...", "user_text": "...", "ident": {...}}`
+    /// * `on_turn_end`：`{"reply": "...", "executed": bool, "task_id": ..., "ident": {...}}`
+    ///
+    /// # `ident`：这一轮是谁、在哪儿说的
+    ///
+    /// 三个「判定类」钩子（按群黑白名单 / 按用户屏蔽 / 按群启停）都
+    /// 需要身份才能判断。它是一层嵌套对象而不是拍平的四个字段，理由：
+    /// 以后加 `message_id` / `thread_id` 时不必再污染每个钩子的顶层命名空间，
+    /// 老宿主读 `payload["ident"]["sender_id"]` 也不会因为新增兄弟键而受影响。
+    ///
+    /// 每个键**只在实际知道时出现**，不知道就整键缺席（不是空串）——
+    /// 「不知道是谁」与「sender_id 是空字符串」在判定逻辑里必须能区分。
     ///
     /// # 为什么是 `Value` 而不是为每个钩子定义强类型
     ///
@@ -301,9 +311,27 @@ pub enum HookOutcome {
     ///
     /// `reason` 会**直接给到用户**（`on_turn_begin` / `on_llm_request` 拦下时
     /// 就是这一轮的回复）。所以它应当是给人看的话，不是堆栈。
+    ///
+    /// # `silent`：拦下但一个字都不发
+    ///
+    /// 缺省 `false`，语义与 v3 的原始行为**逐字一致**（用 `reason` 当回复）。
+    ///
+    /// `true` 表示「这一轮静默结束」：不调 LLM、不产生任何回复、不往适配器
+    /// 发消息。`reason` 此时**只进日志**，不当回复。
+    ///
+    /// 这个能力位解决的是三类插件的共同需求：
+    ///
+    /// * `ignore-user`：对某个人完全静默（回一句「已忽略」等于告诉他被拉黑了）；
+    /// * `group-llm-guard`：某些群里 AI 根本不该参与（群里已经有别人在聊）；
+    /// * `cmd-guard`：命令消息不该插话（人类在执行指令，AI 一嘴就是噪音）。
+    ///
+    /// 它们要的都不是「拦下并解释」，而是「当我不存在」。
     Blocked {
         #[serde(default)]
         reason: String,
+        /// 拦下后是否完全静默。缺省 `false`。
+        #[serde(default)]
+        silent: bool,
     },
 }
 
@@ -321,7 +349,26 @@ impl HookOutcome {
     /// 拦下的原因（不是拦下时为空）。
     pub fn blocked_reason(&self) -> Option<&str> {
         match self {
-            HookOutcome::Blocked { reason } => Some(reason.as_str()),
+            HookOutcome::Blocked { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 是不是「拦下并要求静默」。
+    ///
+    /// # 为什么要一个独立判据
+    ///
+    /// 「拦下并回一句原因」与「拦下但什么都不发」在**用户可见层面完全相反**：
+    /// 前者是 `（本轮已被拦下）`，后者是什么都没有。把它们压在同一个
+    /// `is_blocked()` 里，调用点就必然会漏掉那一半语义。
+    pub fn is_silent(&self) -> bool {
+        matches!(self, HookOutcome::Blocked { silent: true, .. })
+    }
+
+    /// 拦下时的静默标记（不是拦下时 `false`，是「不适用」）。
+    pub fn silent_flag(&self) -> Option<bool> {
+        match self {
+            HookOutcome::Blocked { silent, .. } => Some(*silent),
             _ => None,
         }
     }
@@ -882,9 +929,63 @@ mod tests {
             request_id: "h-3".into(),
             outcome: HookOutcome::Blocked {
                 reason: "命中了敏感词".into(),
+                silent: false,
             },
         });
         assert_eq!(roundtrip(&f), f);
+    }
+
+    /// `silent: true` 要能过线 —— 它是「静默拦截」的唯一载荷。
+    #[test]
+    fn hook_result_blocked_silent_roundtrips() {
+        let f = PluginFrame::HookResult(HookResultFrame {
+            request_id: "h-4".into(),
+            outcome: HookOutcome::Blocked {
+                reason: String::new(),
+                silent: true,
+            },
+        });
+        assert_eq!(roundtrip(&f), f);
+        match &f {
+            PluginFrame::HookResult(r) => assert!(r.outcome.is_silent()),
+            other => panic!("类型错了: {other:?}"),
+        }
+    }
+
+    /// **老宿主不发 `silent` 字段时必须解析成 `false`。**
+    ///
+    /// 这是 v3 的向后兼容落点：v3 时代发出的 `{"decision":"blocked","reason":"x"}`
+    /// 在新决策部眼里必须是「照旧回原因」，不能变成静默。
+    #[test]
+    fn blocked_without_silent_field_defaults_to_false() {
+        let json = r#"{"decision":"blocked","reason":"限流了"}"#;
+        let o: HookOutcome = serde_json::from_str(json).expect("缺 silent 字段应当可解析");
+        assert_eq!(o.blocked_reason(), Some("限流了"));
+        assert!(!o.is_silent(), "缺省必须是「不静默」");
+        assert_eq!(o.silent_flag(), Some(false));
+    }
+
+    /// 空原因 + 不静默：仍然是「回中性文案」，不是静默。
+    #[test]
+    fn blocked_empty_reason_is_not_silent() {
+        let json = r#"{"decision":"blocked","reason":""}"#;
+        let o: HookOutcome = serde_json::from_str(json).unwrap();
+        assert!(!o.is_silent());
+    }
+
+    /// `Continue` / `Modified` 的 `silent_flag()` 是 `None`（不适用），
+    /// 不是 `Some(false)` —— 「没有这个概念」与「这个概念的取值是假」不同。
+    #[test]
+    fn silent_flag_is_none_for_non_blocked() {
+        assert_eq!(HookOutcome::Continue.silent_flag(), None);
+        assert_eq!(
+            HookOutcome::Modified {
+                payload: serde_json::json!({})
+            }
+            .silent_flag(),
+            None
+        );
+        assert!(!HookOutcome::Continue.is_silent());
     }
 
     /// 三种结果在线上必须能被人肉读出来 —— `decision` 是判别式，
@@ -903,10 +1004,35 @@ mod tests {
 
         let blocked = serde_json::to_string(&HookOutcome::Blocked {
             reason: "no".into(),
+            silent: false,
         })
         .unwrap();
         assert!(blocked.contains(r#""decision":"blocked""#), "{blocked}");
         assert!(blocked.contains(r#""reason":"no""#), "{blocked}");
+    }
+
+    /// `silent` 在线上必须是一个**显式布尔**，不能靠「reason 为空」暗示。
+    ///
+    /// # 为什么不能靠空 reason 推
+    ///
+    /// 「空 reason」在 v3 里的既定语义是「我没想好说什么，你帮我回句中性话」。
+    /// 若把它重新解释成「静默」，所有现存宿主里那些 `reason: ""` 的拦截
+    /// 都会突然变成用户什么都收不到 —— 那是一次静默的破坏性行为变更。
+    #[test]
+    fn silent_is_an_explicit_wire_flag() {
+        let s = serde_json::to_string(&HookOutcome::Blocked {
+            reason: String::new(),
+            silent: true,
+        })
+        .unwrap();
+        assert!(s.contains(r#""silent":true"#), "{s}");
+
+        let s = serde_json::to_string(&HookOutcome::Blocked {
+            reason: String::new(),
+            silent: false,
+        })
+        .unwrap();
+        assert!(s.contains(r#""silent":false"#), "{s}");
     }
 
     /// 空钩子清单是**合法的降级信号**，必须能正常反序列化。

@@ -398,7 +398,28 @@ impl LlmClient {
 
     /// 发一次对话，拿回纯文本。
     pub async fn chat(&self, messages: &[Message]) -> Result<String> {
-        self.chat_with_format(messages, None).await
+        self.chat_with_format(messages, None, None).await
+    }
+
+    /// 带上**本轮参数覆盖**的对话。
+    ///
+    /// # 覆盖值只活一次调用
+    ///
+    /// 它不出现在 `LlmSettings` 里，也不进 `ArcSwap` —— 只作为参数走过
+    /// 请求体构造。所以这一轮结束后下一次调用读到的仍是配置里的模型，
+    /// 并发会话之间也互不可见（见 `plugin::LlmCallOptions` 的文档）。
+    ///
+    /// # `None` 时逐字节不变
+    ///
+    /// 覆盖值全 `None` 时不进任何分支，`ChatRequest` 的字段与改造前
+    /// 完全一致 —— 连 `Option` 的包装都不改变序列化结果（`skip_serializing_if`
+    /// 让 `None` 字段整个消失）。
+    pub async fn chat_with_overrides(
+        &self,
+        messages: &[Message],
+        overrides: Option<&crate::plugin::LlmCallOptions>,
+    ) -> Result<String> {
+        self.chat_with_format(messages, None, overrides).await
     }
 
     /// 发一次对话，同时返回用量统计。
@@ -410,7 +431,28 @@ impl LlmClient {
         &self,
         messages: &[Message],
     ) -> Result<(String, crate::stats::LlmUsage)> {
-        self.chat_raw_with_usage(messages, None).await
+        self.chat_raw_with_usage(messages, None, None).await
+    }
+
+    /// 带上本轮参数覆盖的 [`Self::chat_with_usage`]。
+    pub async fn chat_with_usage_and_overrides(
+        &self,
+        messages: &[Message],
+        overrides: Option<&crate::plugin::LlmCallOptions>,
+    ) -> Result<(String, crate::stats::LlmUsage)> {
+        self.chat_raw_with_usage(messages, None, overrides).await
+    }
+
+    /// 带上本轮参数覆盖的 JSON 模式调用。
+    pub async fn chat_json_with_usage_and_overrides<T: DeserializeOwned>(
+        &self,
+        messages: &[Message],
+        overrides: Option<&crate::plugin::LlmCallOptions>,
+    ) -> Result<(T, crate::stats::LlmUsage)> {
+        let (raw, usage) = self
+            .chat_raw_with_usage(messages, Some(ResponseFormat::json_object()), overrides)
+            .await?;
+        Ok((parse_json_payload::<T>(&raw)?, usage))
     }
 
     /// 真流式：边收边把增量交出去。
@@ -447,7 +489,22 @@ impl LlmClient {
     ///
     /// 完整正文（所有增量拼起来）、用量、以及是否见到了 `finish_reason`。
     /// 最后一项让调用方能区分「正常说完」与「流被掐断」。
-    pub async fn chat_stream<F>(&self, messages: &[Message], mut on_delta: F) -> Result<StreamOutcome>
+    pub async fn chat_stream<F>(&self, messages: &[Message], on_delta: F) -> Result<StreamOutcome>
+    where
+        F: FnMut(&str),
+    {
+        self.chat_stream_with_overrides(messages, on_delta, None).await
+    }
+
+    /// 带上本轮参数覆盖的 [`Self::chat_stream`]。
+    ///
+    /// 覆盖值与 [`Self::chat_with_overrides`] 同语义：只影响这一次调用。
+    pub async fn chat_stream_with_overrides<F>(
+        &self,
+        messages: &[Message],
+        mut on_delta: F,
+        overrides: Option<&crate::plugin::LlmCallOptions>,
+    ) -> Result<StreamOutcome>
     where
         F: FnMut(&str),
     {
@@ -465,7 +522,7 @@ impl LlmClient {
 
             let mut emitted = false;
             match self
-                .stream_once(&settings, messages, &mut |d: &str| {
+                .stream_once(&settings, messages, overrides, &mut |d: &str| {
                     emitted = true;
                     on_delta(d);
                 })
@@ -563,16 +620,17 @@ impl LlmClient {
         &self,
         settings: &LlmSettings,
         messages: &[Message],
+        overrides: Option<&crate::plugin::LlmCallOptions>,
         on_delta: &mut F,
     ) -> Result<StreamOutcome>
     where
         F: FnMut(&str),
     {
         let body = ChatRequest {
-            model: settings.model.clone(),
+            model: Self::model_for(settings, overrides),
             messages: messages.to_vec(),
-            temperature: Some(self.temperature),
-            max_tokens: self.max_tokens,
+            temperature: Some(Self::temperature_for(overrides)),
+            max_tokens: Self::max_tokens_for(self.max_tokens, overrides),
             response_format: None,
             stream: Some(true),
             // 要 usage：流式默认不给，得显式打开。
@@ -643,10 +701,7 @@ impl LlmClient {
         &self,
         messages: &[Message],
     ) -> Result<(T, crate::stats::LlmUsage)> {
-        let (raw, usage) = self
-            .chat_raw_with_usage(messages, Some(ResponseFormat::json_object()))
-            .await?;
-        Ok((parse_json_payload::<T>(&raw)?, usage))
+        self.chat_json_with_usage_and_overrides(messages, None).await
     }
 
     /// 核心实现：带重试、带 format 降级、返回用量。
@@ -659,10 +714,17 @@ impl LlmClient {
     ///
     /// 所以热换的生效粒度是「下一次调用」，这正是「换模型不该重启服务」
     /// 需要的东西，也是最不容易出错的那个粒度。
+    ///
+    /// # 覆盖值也在一入口定型
+    ///
+    /// 与 settings 同理：一次逻辑调用的全部重试必须用**同一个模型**。
+    /// 若每次重试重新解析覆盖值，一个「轮询换模型」的插件会让重试
+    /// 打到不同模型上，两次响应拼出来的结果不可解释。
     async fn chat_raw_with_usage(
         &self,
         messages: &[Message],
         format: Option<ResponseFormat>,
+        overrides: Option<&crate::plugin::LlmCallOptions>,
     ) -> Result<(String, crate::stats::LlmUsage)> {
         let settings = self.current();
         let mut attempt_format = format.clone();
@@ -678,7 +740,7 @@ impl LlmClient {
             }
 
             match self
-                .send_once(&settings, messages, attempt_format.clone())
+                .send_once(&settings, messages, attempt_format.clone(), overrides)
                 .await
             {
                 Ok((text, usage)) => {
@@ -717,7 +779,7 @@ impl LlmClient {
     /// 3. 全失败 → `JsonParse` 错误，携带原文片段
     pub async fn chat_json<T: DeserializeOwned>(&self, messages: &[Message]) -> Result<T> {
         let raw = self
-            .chat_with_format(messages, Some(ResponseFormat::json_object()))
+            .chat_with_format(messages, Some(ResponseFormat::json_object()), None)
             .await?;
         parse_json_payload::<T>(&raw)
     }
@@ -726,6 +788,7 @@ impl LlmClient {
         &self,
         messages: &[Message],
         format: Option<ResponseFormat>,
+        overrides: Option<&crate::plugin::LlmCallOptions>,
     ) -> Result<String> {
         // 与 `chat_raw_with_usage` 同样的理由：整轮（含重试）用一份设置。
         let settings = self.current();
@@ -743,7 +806,7 @@ impl LlmClient {
             }
 
             match self
-                .send_once(&settings, messages, attempt_format.clone())
+                .send_once(&settings, messages, attempt_format.clone(), overrides)
                 .await
             {
                 Ok((text, _usage)) => return Ok(text),
@@ -770,6 +833,40 @@ impl LlmClient {
         Err(last_err.unwrap_or_else(|| BrainError::Orchestration("重试循环异常退出".into())))
     }
 
+    /// 这一次请求实际用的模型名。
+    ///
+    /// 覆盖值优先；没有覆盖时**逐字**用配置里的那个。
+    fn model_for(
+        settings: &LlmSettings,
+        overrides: Option<&crate::plugin::LlmCallOptions>,
+    ) -> String {
+        match overrides.and_then(|o| o.model.as_deref()) {
+            Some(m) if !m.trim().is_empty() => m.to_string(),
+            _ => settings.model.clone(),
+        }
+    }
+
+    /// 这一次请求实际用的温度。
+    fn temperature_for(overrides: Option<&crate::plugin::LlmCallOptions>) -> f32 {
+        // 覆盖值已在解析处夹到 [0,2]，这里再兜一次底——
+        // 防止有人绕过 `ModelOverrides::from_payload` 直接构造。
+        match overrides.and_then(|o| o.temperature) {
+            Some(t) if t.is_finite() => t.clamp(0.0, 2.0),
+            _ => 0.2,
+        }
+    }
+
+    /// 这一次请求实际用的输出上限。
+    fn max_tokens_for(
+        base: Option<u32>,
+        overrides: Option<&crate::plugin::LlmCallOptions>,
+    ) -> Option<u32> {
+        match overrides.and_then(|o| o.max_tokens) {
+            Some(n) if n > 0 => Some(n),
+            _ => base,
+        }
+    }
+
     /// 发一次 HTTP 请求。
     ///
     /// `settings` 由调用方传入而不是这里 `self.current()`：一轮调用里的
@@ -779,12 +876,17 @@ impl LlmClient {
         settings: &LlmSettings,
         messages: &[Message],
         format: Option<ResponseFormat>,
+        overrides: Option<&crate::plugin::LlmCallOptions>,
     ) -> Result<(String, crate::stats::LlmUsage)> {
         let body = ChatRequest {
-            model: settings.model.clone(),
+            model: Self::model_for(settings, overrides),
             messages: messages.to_vec(),
-            temperature: Some(self.temperature),
-            max_tokens: self.max_tokens,
+            temperature: Some(match Self::temperature_for(overrides) {
+                // 没有覆盖时用实例字段，保住「不挂插件时的既有行为」。
+                t if overrides.and_then(|o| o.temperature).is_some() => t,
+                _ => self.temperature,
+            }),
+            max_tokens: Self::max_tokens_for(self.max_tokens, overrides),
             response_format: format,
             stream: None,
             stream_options: None,

@@ -739,6 +739,26 @@ impl Supervisor {
         user_text: &str,
         extra_items: Vec<crate::memory::MemoryItem>,
     ) -> Result<TeamOutcome> {
+        self.handle_turn_with_items_and_ident(
+            persona,
+            user_text,
+            extra_items,
+            &crate::orchestrator::TurnIdentity::default(),
+        )
+        .await
+    }
+
+    /// 带身份信息的 [`Self::handle_turn_with_items`]。
+    ///
+    /// `ident` 原样透传给内部编排器 —— 团队路径的钩子 payload 必须与
+    /// 单大脑路径同形，否则「按群屏蔽」在团队模式下会静默失效。
+    pub async fn handle_turn_with_items_and_ident(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        extra_items: Vec<crate::memory::MemoryItem>,
+        ident: &crate::orchestrator::TurnIdentity,
+    ) -> Result<TeamOutcome> {
         let started = Instant::now();
 
         // 每轮开头重置预算。**必须在任何委派发生之前**，
@@ -750,7 +770,9 @@ impl Supervisor {
         if !self.config.enable_delegation || self.registry.is_empty() {
             let outcome = self
                 .orchestrator
-                .handle_turn_with_recall_and_items(persona, user_text, extra_items)
+                .handle_turn_with_recall_and_items_with_ident(
+                    persona, user_text, extra_items, ident,
+                )
                 .await?;
             return Ok(TeamOutcome {
                 reply: outcome.reply,
@@ -763,6 +785,8 @@ impl Supervisor {
                 transcription: outcome.transcription,
                 // 退化路径没有委派，总用量就是主代理自己那一轮。
                 usage: outcome.usage,
+                // 静默标记必须原样带出 —— 见 `TeamOutcome::spoken` 的注释。
+                spoken: outcome.spoken,
             });
         }
 
@@ -770,7 +794,9 @@ impl Supervisor {
         // 它会自己决定要不要调、调几次。我们这里只负责收结果。
         let outcome = self
             .orchestrator
-            .handle_turn_with_recall_and_items(persona, user_text, extra_items)
+            .handle_turn_with_recall_and_items_with_ident(
+                persona, user_text, extra_items, ident,
+            )
             .await?;
 
         let delegations = self.budget.drain();
@@ -807,6 +833,7 @@ impl Supervisor {
             decision: outcome.decision,
             transcription: outcome.transcription,
             usage,
+            spoken: outcome.spoken,
         })
     }
 
@@ -837,6 +864,25 @@ impl Supervisor {
         extra_items: Vec<crate::memory::MemoryItem>,
         sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> Result<TeamOutcome> {
+        self.handle_turn_with_items_streaming_and_ident(
+            persona,
+            user_text,
+            extra_items,
+            sink,
+            &crate::orchestrator::TurnIdentity::default(),
+        )
+        .await
+    }
+
+    /// 带身份信息的 [`Self::handle_turn_with_items_streaming`]。
+    pub async fn handle_turn_with_items_streaming_and_ident(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        extra_items: Vec<crate::memory::MemoryItem>,
+        sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
+        ident: &crate::orchestrator::TurnIdentity,
+    ) -> Result<TeamOutcome> {
         let started = Instant::now();
 
         self.budget.reset();
@@ -846,8 +892,8 @@ impl Supervisor {
         if !self.config.enable_delegation || self.registry.is_empty() {
             let outcome = self
                 .orchestrator
-                .handle_turn_with_recall_and_items_streaming(
-                    persona, user_text, extra_items, sink,
+                .handle_turn_with_recall_and_items_streaming_with_ident(
+                    persona, user_text, extra_items, sink, ident,
                 )
                 .await?;
             return Ok(TeamOutcome {
@@ -860,13 +906,16 @@ impl Supervisor {
                 decision: outcome.decision,
                 transcription: outcome.transcription,
                 usage: outcome.usage,
+                spoken: outcome.spoken,
             });
         }
 
         // 正常路径：主代理自己决定要不要委派。它的最终生成走流式。
         let outcome = self
             .orchestrator
-            .handle_turn_with_recall_and_items_streaming(persona, user_text, extra_items, sink)
+            .handle_turn_with_recall_and_items_streaming_with_ident(
+                persona, user_text, extra_items, sink, ident,
+            )
             .await?;
 
         let delegations = self.budget.drain();
@@ -898,6 +947,7 @@ impl Supervisor {
             decision: outcome.decision,
             transcription: outcome.transcription,
             usage,
+            spoken: outcome.spoken,
         })
     }
 
@@ -1012,6 +1062,43 @@ pub struct TeamOutcome {
     /// 漏掉这一步的后果：团队路径（最贵的那条）在 OpenAI 响应的 `usage`
     /// 里只报主代理那一点点，客户端按此计费会严重少收。
     pub usage: crate::stats::LlmUsage,
+    /// 这一轮有没有把话说出去。
+    ///
+    /// # 为什么它必须穿过主管
+    ///
+    /// 主代理的编排器可能被 `on_llm_response` 要求静默。那条路径返回
+    /// `spoken: false`，主管若丢掉这个标记，`into_turn_outcome()` 就会
+    /// 把它当成正常轮次 —— 表现是「静默插件在团队模式下失效」，
+    /// 而团队模式恰恰是最需要静默的场景（多智能体，插话噪音更大）。
+    ///
+    /// 默认 `true`，与 [`crate::orchestrator::TurnOutcome::spoken`] 一致。
+    pub spoken: bool,
+}
+
+impl Default for TeamOutcome {
+    fn default() -> Self {
+        Self {
+            reply: String::new(),
+            executed: false,
+            delegations: Vec::new(),
+            trace: ExecutionTrace::default(),
+            total_elapsed_ms: 0,
+            task_id: None,
+            decision: crate::orchestrator::IntentDecision {
+                needs_execution: false,
+                direct_reply: String::new(),
+                annotation: String::new(),
+                constraints: Vec::new(),
+                context: String::new(),
+                estimated_seconds: 0,
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+            },
+            transcription: None,
+            usage: crate::stats::LlmUsage::default(),
+            spoken: true,
+        }
+    }
 }
 
 impl TeamOutcome {
@@ -1031,6 +1118,12 @@ impl TeamOutcome {
             // 已经是「主代理 + 全部子智能体」的累计值（在 `handle_turn_with_items`
             // 里加完），这里原样带走，不再二次累加。
             usage: self.usage,
+            // 团队路径的静默语义由主代理的编排器决定（它返回什么就是什么）：
+            // `TeamOutcome` 不带 `spoken` 字段，因为主管**没有能力**让它更静默
+            // —— 它已经把编排器的结果原样带出来了。这里恒 `true` 会丢掉
+            // 「主代理被静默」这个事实，所以改由 `reply` 是否为空 + 编排器
+            // 的 outcome 决定：见下方 `spoken` 的推导。
+            spoken: self.spoken,
         }
     }
 
@@ -2264,6 +2357,7 @@ mod tests {
     /// 每加一个字段就要改所有字面量。集中在这里，加字段只需改一处。
     fn outcome_with(delegations: Vec<DelegationResult>, total_elapsed_ms: u64) -> TeamOutcome {
         TeamOutcome {
+            spoken: true,
             reply: String::new(),
             executed: false,
             delegations,

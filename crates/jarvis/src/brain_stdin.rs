@@ -335,22 +335,49 @@ async fn run_chat_frame(
         "收到对话帧"
     );
 
-    match server_mode::run_turn(deps, &entry, None, &req.text, audio).await {
-        Ok(r) => ChatReply {
-            request_id,
-            text: r.outcome.reply,
-            executed: r.outcome.executed,
-            task_id: r.outcome.task_id,
-            // trace 只给「真的执行过」的那一轮：没执行时它是空的，
-            // 塞个空串进去会让适配器以为「有 trace 但内容丢了」。
-            trace: if r.outcome.executed {
-                Some(render_trace(&r.outcome.trace))
-            } else {
-                None
-            },
-            error: None,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        },
+    match server_mode::run_turn_with_ident(
+        deps,
+        &entry,
+        None,
+        &req.text,
+        audio,
+        // 身份：stdio 帧协议里就有这两个字段（见 `proto::ChatRequest`）。
+        // `group_id` 留空 —— 协议里没有它。
+        jarvis_brain::TurnIdentity::session(req.session_id.clone())
+            .with_sender(req.user_id.clone())
+            .with_platform(req.platform.clone()),
+    )
+    .await
+    {
+        Ok(r) => {
+            // 静默轮：`TurnOutcome.spoken == false`。
+            //
+            // 这里用 `ChatReply::silent()` 而不是构造一个空文本的成功回复 ——
+            // 后者会让适配器把「一条空消息」发出去（群里出现空气泡、
+            // 私聊里出现空对话）。`silent: true` 是让适配器**完全跳过发送**。
+            if !r.outcome.spoken {
+                return ChatReply {
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    ..ChatReply::silent(request_id)
+                };
+            }
+            ChatReply {
+                request_id,
+                text: r.outcome.reply,
+                executed: r.outcome.executed,
+                task_id: r.outcome.task_id,
+                // trace 只给「真的执行过」的那一轮：没执行时它是空的，
+                // 塞个空串进去会让适配器以为「有 trace 但内容丢了」。
+                trace: if r.outcome.executed {
+                    Some(render_trace(&r.outcome.trace))
+                } else {
+                    None
+                },
+                error: None,
+                silent: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            }
+        }
         Err(e) => {
             warn!(session = %req.session_id, error = %e, "对话失败");
             ChatReply {
@@ -562,5 +589,57 @@ mod tests {
         let line = encode(&frame).unwrap();
         assert!(line.contains("\"code\":4000"));
         assert!(line.contains("\"type\":\"error\""));
+    }
+
+    // -----------------------------------------------------------------------
+    // 静默拦截（v4）
+    // -----------------------------------------------------------------------
+
+    /// **静默的一轮：`ChatReply.silent == true`，文本为空，且不是错误。**
+    ///
+    /// # 这条是「静默真的到这里了」的端到端证据
+    ///
+    /// 编排器说 `spoken: false`、适配器什么都不发 —— 中间那一步就是
+    /// `run_chat_frame`。它若把静默当成「空文本的成功回复」，
+    /// 适配器会把一条空消息发进群里（`ignore-user` 反而变成了骚扰）。
+    #[tokio::test]
+    async fn silent_turn_yields_silent_reply_not_empty_text() {
+        use crate::server_mode::tests::FixedOutcomeHost;
+        use jarvis_proto::plugin::{HookOutcome, HOOK_ON_TURN_BEGIN};
+
+        let host = FixedOutcomeHost::new(
+            &[HOOK_ON_TURN_BEGIN],
+            HookOutcome::Blocked {
+                reason: "这个人被屏蔽了".into(),
+                silent: true,
+            },
+        );
+        let dispatcher = host.into_dispatcher().await;
+
+        let llm = MockLlm::start().await;
+        let deps = crate::server_mode::tests::test_deps_with_orch(&llm, dispatcher);
+        let sessions = Sessions::new(8, IDLE_TTL_MS);
+
+        let reply = one_turn(&deps, &sessions, ChatRequest::new("s1", "你好")).await;
+
+        assert!(reply.is_ok(), "静默不是失败：{:?}", reply.error);
+        assert!(reply.silent, "必须报成静默，而不是「空文本的成功回复」");
+        assert!(!reply.should_send(), "适配器据此跳过发送");
+        assert_eq!(reply.text, "");
+        assert!(!reply.executed);
+        assert_eq!(llm.hit_count(), 0, "静默必须省掉 LLM 调用");
+    }
+
+    /// 正常一轮：`silent == false`，`should_send()` 为真。
+    #[tokio::test]
+    async fn normal_turn_is_not_silent() {
+        let llm = MockLlm::start().await;
+        let deps = test_deps(&llm);
+        let sessions = Sessions::new(8, IDLE_TTL_MS);
+
+        let reply = one_turn(&deps, &sessions, ChatRequest::new("s1", "你好")).await;
+        assert!(!reply.silent, "正常轮不许报静默");
+        assert!(reply.should_send());
+        assert_eq!(reply.text, "好的");
     }
 }

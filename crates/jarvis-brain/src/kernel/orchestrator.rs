@@ -264,6 +264,45 @@ pub struct TurnOutcome {
     /// 比报 0 危险得多。所以这里为 `Default`（全 0）是完全合法的状态，
     /// 意思是「这一轮一个真实计数都没拿到」。
     pub usage: LlmUsage,
+    /// 这一轮要不要把 `reply` 发出去。
+    ///
+    /// # 为什么需要它，而不是「reply 为空就不发」
+    ///
+    /// 空 `reply` 在既有语义里是**错误状态**（「模型说不用执行却没给
+    /// direct_reply」那条路径就是靠它报错的），而不是「这一轮不该说话」。
+    /// 用一个独立布尔表达「说没说」，两条语义才不互相污染：
+    ///
+    /// * `spoken: true`  → 正常轮次，`reply` 是给用户的话（可能为空串，
+    ///   但那是既有的边界情况，上层照旧处理）；
+    /// * `spoken: false` → 钩子要求静默（`Blocked{silent:true}`），
+    ///   `reply` **恒为空串**，上层**一个字节都不发**。
+    ///
+    /// 默认 `true`，于是所有既有构造点的行为逐字不变。
+    pub spoken: bool,
+}
+
+impl Default for TurnOutcome {
+    fn default() -> Self {
+        Self {
+            reply: String::new(),
+            executed: false,
+            task_id: None,
+            trace: ExecutionTrace::default(),
+            decision: IntentDecision {
+                needs_execution: false,
+                direct_reply: String::new(),
+                annotation: String::new(),
+                constraints: Vec::new(),
+                context: String::new(),
+                estimated_seconds: 0,
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+            },
+            transcription: None,
+            usage: LlmUsage::default(),
+            spoken: true,
+        }
+    }
 }
 
 /// 一轮输入的媒体。
@@ -278,6 +317,11 @@ pub struct TurnInput {
     pub text: String,
     /// 音频附件（可能有多个）。
     pub audio: Vec<AudioInput>,
+    /// 这一轮是谁、在哪儿说的。
+    ///
+    /// 缺省（`Default`）时是「什么都不知道」—— 与改造前逐字一致：
+    /// 钩子 payload 里不会出现 `ident` 键，而不是出现一个空对象。
+    pub ident: TurnIdentity,
 }
 
 impl TurnInput {
@@ -286,6 +330,7 @@ impl TurnInput {
         Self {
             text: text.into(),
             audio: Vec::new(),
+            ident: TurnIdentity::default(),
         }
     }
 
@@ -295,9 +340,363 @@ impl TurnInput {
         self
     }
 
+    /// 带上身份信息（链式）。
+    pub fn with_ident(mut self, ident: TurnIdentity) -> Self {
+        self.ident = ident;
+        self
+    }
+
     /// 是否带音频。
     pub fn has_audio(&self) -> bool {
         !self.audio.is_empty()
+    }
+}
+
+/// 这一轮对话的身份上下文 —— 钩子做「按人 / 按群」判定所需的全部输入。
+///
+/// # 为什么这些字段是 `Option<String>` 而不是 `String`
+///
+/// 「不知道」和「知道，但是空串」在判定逻辑里必须能区分：
+///
+/// * `group_id: None` → 私聊。`group-llm-guard` 应当走「私聊分支」；
+/// * `group_id: Some("")` → 知道这是个群，但适配器没报 id。判定逻辑
+///   应当保守（不当成私聊放行），而不是假装它是私聊。
+///
+/// 用 `String` + 空串无法表达这个区别，而那正好是「白名单群」类插件
+/// 最容易写错的地方（空串不在白名单里 → 群消息被全部拦掉，用户看到
+/// AI 在某几个群里彻底不说话，且日志里毫无线索）。
+///
+/// # 字段的来源（重要）
+///
+/// **内核自己没有这些数据**。它们全部来自调用方：
+///
+/// | 字段 | 来源 | 拿不到时的值 |
+/// |---|---|---|
+/// | `sender_id` | `/v1/chat` 的 `user_id`、stdio 帧的 `user_id`、OpenAI 兼容的 `user` | `None` |
+/// | `group_id` | 只在调用方**明确**把「会话是群」这件事告诉内核时才有 | `None` |
+/// | `session_id` | 会话层本来就是按 id 分会话的，`run_turn` 手里有 | 恒有值 |
+/// | `platform` | `/v1/chat` 的 `platform`、stdio 帧的 `platform` | `None` |
+///
+/// 这份表是**契约的一部分**，写在文档里，因为插件作者需要知道
+/// 「哪个字段在哪个入口上一定有值」。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnIdentity {
+    /// 发送方 id（平台侧的用户标识，如 QQ 号 / Telegram user id）。
+    ///
+    /// 来源是请求体里的 `user_id`。stdio 与 HTTP 两个入口都有这个字段，
+    /// 但**都允许为空** —— 直连 CLI、健康检查、cron 触发都没有「发送方」。
+    pub sender_id: Option<String>,
+    /// 群 / 频道 id。私聊时为 `None`。
+    ///
+    /// # 这个字段在现有结构里**不完全存在**
+    ///
+    /// 三个入口（`/v1/chat`、stdio 帧、OpenAI 兼容）都没有 `group_id`。
+    /// 现有协议只有 `session_id`，而它的形状是 `qq:123456`——
+    /// 从里面**猜**哪一段是群是危险的：`qq:123456` 既可能是私聊对方，
+    /// 也可能是一个群号，内核无法区分。
+    ///
+    /// 所以这里如实留 `Option`，由调用方显式填写（新增可选请求字段
+    /// `group_id` 透传上来）。没填就是 `None`，插件据此走「不知道」分支。
+    pub group_id: Option<String>,
+    /// 会话 id（适配器侧的稳定标识，如 `qq:123456`）。
+    pub session_id: Option<String>,
+    /// 平台标识（`qq` / `telegram` / `cli` / …）。
+    pub platform: Option<String>,
+}
+
+impl TurnIdentity {
+    /// 只带会话 id 的最小身份。
+    pub fn session(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: Some(session_id.into()),
+            ..Self::default()
+        }
+    }
+
+    /// 链式设发送方。
+    pub fn with_sender(mut self, sender_id: impl Into<String>) -> Self {
+        self.sender_id = normalize_ident(Some(sender_id.into()));
+        self
+    }
+
+    /// 链式设群。
+    pub fn with_group(mut self, group_id: impl Into<String>) -> Self {
+        self.group_id = normalize_ident(Some(group_id.into()));
+        self
+    }
+
+    /// 链式设平台。
+    pub fn with_platform(mut self, platform: impl Into<String>) -> Self {
+        self.platform = normalize_ident(Some(platform.into()));
+        self
+    }
+
+    /// 有没有任何身份信息。
+    ///
+    /// 全空时钩子 payload 里**整键不出现** `ident` —— 这是「不挂钩子
+    /// 与钩子关掉」之外的第二层零改动保证：老的宿主即便被调到，
+    /// 收到的 payload 也与改造前逐字相同。
+    pub fn is_empty(&self) -> bool {
+        self.sender_id.is_none()
+            && self.group_id.is_none()
+            && self.session_id.is_none()
+            && self.platform.is_none()
+    }
+
+    /// 渲染成钩子 payload 里的 `ident` 对象。全空时返回 `None`。
+    ///
+    /// 键**只在有值时出现**：不知道 sender 就不写这个键，而不是写 `""`。
+    pub fn to_payload(&self) -> Option<serde_json::Value> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut m = serde_json::Map::new();
+        if let Some(v) = &self.sender_id {
+            m.insert("sender_id".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.group_id {
+            m.insert("group_id".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.session_id {
+            m.insert("session_id".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.platform {
+            m.insert("platform".into(), serde_json::json!(v));
+        }
+        Some(serde_json::Value::Object(m))
+    }
+}
+
+/// 把「空串 / 纯空白」归一成 `None`。
+///
+/// # 为什么必须归一
+///
+/// 适配器常常传 `user_id: ""`（字段存在但没填）。若原样透传，插件看到的是
+/// `sender_id: ""`，于是「按用户白名单」类逻辑会把所有这种消息归到同一个
+/// 空用户上 —— 那不是「不知道是谁」，而是「它们都是同一个人」。
+fn normalize_ident(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// 把一个钩子拦下的决定，连同「要不要说话」一起往上抛。
+///
+/// # 为什么是一个独立结构而不是 `String`
+///
+/// 拦下有两种用户可见结果（说话 / 不说话），而**所有**调用点都要对这个
+/// 区别做分支。用一个带 `silent` 字段的结构而不是裸 `String`，每个调用点
+/// 在解构它的时候都不得不面对字段名 —— 而裸 `String` 会让
+/// `Err(reason) => 用 reason 当回复` 写得过于顺手。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HookVeto {
+    /// 拦下的原因。静默时**只进日志**，不静默时就是回复。
+    pub(crate) reason: String,
+    /// 是否要求完全静默。
+    pub(crate) silent: bool,
+}
+
+impl HookVeto {
+    /// 从一个钩子决定构造。
+    ///
+    /// 调用方已确认它是「拦下」类（`blocked_reason()` 为 `Some`）。
+    pub(crate) fn from_decision(
+        decision: &crate::plugin::remote_hooks::HookDecision,
+    ) -> Self {
+        Self {
+            reason: decision.blocked_reason().unwrap_or_default().to_string(),
+            silent: decision.is_silent(),
+        }
+    }
+
+    /// 变成 [`BrainError::Guard`]，供 `decide` 这类只认错误的层用。
+    pub(crate) fn into_guard(self) -> BrainError {
+        BrainError::Guard {
+            reason: self.reason,
+            silent: self.silent,
+        }
+    }
+}
+
+/// `on_llm_request` 的完整结果：既可能改写提示词，也可能改模型参数。
+///
+/// # 为什么要一个结构而不是返回 `(Vec<Message>, ModelOverrides)`
+///
+/// 元组在调用点会被写成 `let (m, _) = ...`，于是「模型覆盖被丢掉」
+/// 这件事不会有任何编译期提醒 —— 而它正是本次改造要修的那个 bug。
+/// 用一个命名字段的结构，丢掉覆盖值至少要显式写 `..Default::default()`。
+#[derive(Debug, Clone)]
+pub(crate) struct LlmRequestPlan {
+    /// 这一轮真正要发给模型的 messages。
+    pub(crate) messages: Vec<Message>,
+    /// 这一轮的模型参数覆盖（缺省 = 全都不改）。
+    pub(crate) overrides: ModelOverrides,
+}
+
+impl LlmRequestPlan {
+    /// 只取「传给 `ChatProvider` 的覆盖值」—— 不含 `system_append`。
+    ///
+    /// # 为什么 `system_append` 不在这里
+    ///
+    /// 它是对**提示词**的修改，不是请求参数：必须真正拼进 `messages`，
+    /// 上游才知道有这段话。而 `model` / `temperature` / `max_tokens`
+    /// 是请求体字段，走 `LlmCallOptions`。
+    ///
+    /// 两条通路分开之后，「钩子只改温度」不会重新序列化一遍 messages。
+    pub(crate) fn to_call_options(&self) -> crate::plugin::LlmCallOptions {
+        crate::plugin::LlmCallOptions {
+            model: self.overrides.model.clone(),
+            temperature: self.overrides.temperature,
+            max_tokens: self.overrides.max_tokens,
+        }
+    }
+
+    /// 消耗掉自己，返回 **已应用 `system_append`** 的 messages。
+    ///
+    /// `system_append` 为空时**原样返回**（`Vec` 直接 move，不拷贝）——
+    /// 这是「不用新字段时逐字一致」的落点。
+    pub(crate) fn into_messages_after_append(self) -> Vec<Message> {
+        let mut messages = self.messages;
+        if self.overrides.system_append.is_some() {
+            self.overrides.apply_system_append(&mut messages);
+        }
+        messages
+    }
+}
+
+/// 一次 LLM 调用的参数覆盖 —— 由 `on_llm_request` 的 `Modified` 提供。
+///
+/// # 作用域：**只影响这一轮**
+///
+/// 这是硬约束。覆盖值随 `LlmCallOptions` 一层层传到 `ChatProvider`，
+/// 全程不碰 `LlmClient` 的 `ArcSwap<LlmSettings>` —— 所以：
+///
+/// * 这一轮结束后，下一次调用读到的仍是配置里的模型；
+/// * 多个会话并发时互不影响（没有共享状态）；
+/// * 插件崩了也不会留下「全局被改成小模型」的后遗症。
+///
+/// 用「改全局配置再改回来」实现的话，上面三条全都做不到 —— 而且
+/// 中途任何一次 panic 都会把模型永久留在被覆盖的状态。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ModelOverrides {
+    /// 换模型名。`None` = 用配置里的那个。
+    pub(crate) model: Option<String>,
+    /// 采样温度。`None` = 用客户端配置的那个。
+    pub(crate) temperature: Option<f32>,
+    /// 输出上限。`None` = 用客户端配置的那个。
+    pub(crate) max_tokens: Option<u32>,
+    /// 追加到 system 消息末尾的文本。`None` = 不追加。
+    ///
+    /// # 为什么它是「追加」而不是「替换」
+    ///
+    /// 钩子看不到编排器的提示词结构（它随时可能为了修 bug 而调整）。
+    /// 允许它整段替换等于把内核的提示词变成外部契约。
+    pub(crate) system_append: Option<String>,
+}
+
+impl ModelOverrides {
+    /// 全都不改。
+    ///
+    /// 保留它而不是删掉：`LlmRequestPlan` 的两条「没改」路径都用它判断
+    /// 要不要走 `system_append` 分支，而那个判断是「不碰 messages」的
+    /// 唯一落点。测试也直接断言它。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.temperature.is_none()
+            && self.max_tokens.is_none()
+            && self.system_append.is_none()
+    }
+
+    /// 从钩子的 `Modified` payload 解析。
+    ///
+    /// # 防御性规则（一条都不报错，全部按「没给」处理）
+    ///
+    /// | 情况 | 处理 | 理由 |
+    /// |---|---|---|
+    /// | 字段不存在 | 不改 | 老宿主只回 `messages` |
+    /// | `model` 空串 / 纯空白 | 不改 | 空模型名会让上游 400，且错误里看不出是钩子干的 |
+    /// | `model` 不是字符串 | 不改 | 类型错不该让整轮失败 |
+    /// | `temperature` 不是数字 | 不改 | 同上 |
+    /// | `temperature` 非有限值（NaN / inf） | 不改 | 上游普遍拒收，且 JSON 里表示不出来 |
+    /// | `temperature` 超出 `[0, 2]` | **夹紧**到边界 | 超出范围的上游行为各异（有的 400、有的静默截断），夹紧是唯一可预测的处理 |
+    /// | `max_tokens` 不是正整数 | 不改 | `0` 与负数在上游语义是「不许输出」/ 未定义 |
+    /// | `system_append` 空串 | 不改 | 与「没给」等价，省一次提示词拼接 |
+    pub(crate) fn from_payload(p: &serde_json::Value) -> Self {
+        Self {
+            model: p
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            temperature: p
+                .get("temperature")
+                .and_then(|v| v.as_f64())
+                .filter(|f| f.is_finite())
+                .map(|f| (f as f32).clamp(TEMPERATURE_MIN, TEMPERATURE_MAX)),
+            max_tokens: p
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .filter(|n| *n > 0)
+                .map(|n| n.min(u32::MAX as u64) as u32),
+            system_append: p
+                .get("system_append")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string()),
+        }
+    }
+
+    /// 把 `system_append` 拼到 messages 的 system 段上。
+    ///
+    /// # 拼接规则
+    ///
+    /// * 有 system 消息 → 追加到**第一条** system 消息的末尾（换行分隔）。
+    ///   追加到第一条而不是最后一条：第一条是人格提示，它在模型眼里
+    ///   权重最高，追加段想施加的约束应当与它同级。
+    /// * 没有 system 消息 → 在最前面插一条新的 system 消息。
+    ///
+    /// 空 `system_append` 时**原样返回**，不做任何拷贝 ——
+    /// 这是「不用新字段时逐字一致」的落点。
+    pub(crate) fn apply_system_append(&self, messages: &mut Vec<Message>) {
+        let Some(extra) = self.system_append.as_deref() else {
+            return;
+        };
+        if extra.trim().is_empty() {
+            return;
+        }
+        match messages.iter_mut().find(|m| m.role == "system") {
+            Some(first_system) => {
+                first_system.content.push('\n');
+                first_system.content.push_str(extra);
+            }
+            None => messages.insert(0, Message::system(extra)),
+        }
+    }
+}
+
+/// 温度允许的下界。
+///
+/// OpenAI 的文档范围是 `[0, 2]`。低于 0 没有定义，高于 2 多数网关会
+/// 400，少数会静默截断 —— 两种都让「钩子改了什么」变得不可预测。
+pub(crate) const TEMPERATURE_MIN: f32 = 0.0;
+
+/// 温度允许的上界。见 [`TEMPERATURE_MIN`]。
+pub(crate) const TEMPERATURE_MAX: f32 = 2.0;
+
+/// 把身份信息挂进钩子 payload 的 `ident` 键。
+///
+/// # 为什么全空时**不写这个键**
+///
+/// 「不知道身份」与「身份是个空对象」在插件侧是两件事：
+/// 后者会让 `payload["ident"]["sender_id"]` 抛 `KeyError`（Python），
+/// 而前者（键不存在）与 `payload.get("ident", {})` 的组合能干净地
+/// 落到「不知道」分支。
+///
+/// 更重要的是**向后兼容**：不传身份时，payload 与改造前**逐字相同**。
+fn attach_ident(payload: &mut serde_json::Value, ident: &TurnIdentity) {
+    if let Some(v) = ident.to_payload() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("ident".to_string(), v);
+        }
     }
 }
 
@@ -839,8 +1238,25 @@ impl Orchestrator {
         &self,
         messages: &[Message],
     ) -> Result<(String, crate::stats::LlmUsage)> {
+        self.chat_guarded_with_options(messages, &crate::plugin::LlmCallOptions::default())
+            .await
+    }
+
+    /// 带上本轮参数覆盖的 [`Self::chat_guarded`]。
+    ///
+    /// # 覆盖值必须穿过 `guard_async`
+    ///
+    /// `guard_async` 要求 Future 是 `'static`，所以 `&LlmCallOptions` 这个
+    /// 借用活不进去 —— 这里先 clone 一份再 move 进 spawn。代价是几十字节，
+    /// 而它换来的是「钩子改的模型真的到达了请求体」。
+    async fn chat_guarded_with_options(
+        &self,
+        messages: &[Message],
+        options: &crate::plugin::LlmCallOptions,
+    ) -> Result<(String, crate::stats::LlmUsage)> {
         let chat = self.chat.clone();
         let msgs: Vec<Message> = messages.to_vec();
+        let opts = options.clone();
         // 探针必须**在 spawn 内部**触发。
         //
         // # 踩过的坑
@@ -856,7 +1272,13 @@ impl Orchestrator {
             if probe {
                 panic!("[probe] 故意的 LLM panic（仅测试用）");
             }
-            chat.chat_with_usage(&msgs).await
+            if opts.is_empty() {
+                // 没有覆盖时走老方法：请求体逐字节不变，且不碰
+                // `chat_with_usage_and_options` 的默认转发层。
+                chat.chat_with_usage(&msgs).await
+            } else {
+                chat.chat_with_usage_and_options(&msgs, &opts).await
+            }
         })
         .await
         .map_err(|p| crate::error::BrainError::Orchestration(p.to_string()))?
@@ -878,13 +1300,38 @@ impl Orchestrator {
     ///
     /// 泛型会把这个方法（以及整条调用链）单态化成 N 份，编译时间与
     /// 二进制体积都涨。回调只有一种形态（`&str`），用 `dyn` 没有代价。
+    ///
+    /// # 为什么现在没有调用点
+    ///
+    /// 四个调用点全部改成走 [`Self::chat_guarded_streaming_with_options`]
+    /// —— 因为「这一轮有没有模型覆盖」只有那里知道，而它必须能把覆盖
+    /// 传下去。这个方法留着作为「无覆盖」的显式形态：它是
+    /// `_with_options(default())` 的等价物，测试与将来的调用点用它
+    /// 表达「我不关心覆盖」时不必写 `&Default::default()`。
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn chat_guarded_streaming(
         &self,
         messages: &[Message],
         sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> Result<(String, crate::stats::LlmUsage, bool)> {
+        self.chat_guarded_streaming_with_options(
+            messages,
+            sink,
+            &crate::plugin::LlmCallOptions::default(),
+        )
+        .await
+    }
+
+    /// 带上本轮参数覆盖的 [`Self::chat_guarded_streaming`]。
+    async fn chat_guarded_streaming_with_options(
+        &self,
+        messages: &[Message],
+        sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
+        options: &crate::plugin::LlmCallOptions,
+    ) -> Result<(String, crate::stats::LlmUsage, bool)> {
         let chat = self.chat.clone();
         let msgs: Vec<Message> = messages.to_vec();
+        let opts = options.clone();
         let probe = self.chat_panic_probe();
 
         // # 为什么用通道而不是把 sink 搬进 spawn
@@ -916,7 +1363,12 @@ impl Orchestrator {
                 // 反而制造了一个无法解决的死锁点。
                 let _ = tx.send(d.to_string());
             };
-            chat.chat_stream(&msgs, &mut emit).await
+            if opts.is_empty() {
+                // 无覆盖：走老方法，逐字节不变。
+                chat.chat_stream(&msgs, &mut emit).await
+            } else {
+                chat.chat_stream_with_options(&msgs, &mut emit, &opts).await
+            }
         });
 
         // 与 spawn 并发地消费通道。
@@ -1088,22 +1540,27 @@ impl Orchestrator {
     /// 调 `on_turn_begin`。
     ///
     /// 返回值是要塞进 `user_text` 的文本：放行时原样返回，改写时返回新文本。
-    /// 拦下时返回 `Err(Blocked)` —— 用 `Err` 而不是 `Ok(None)` 是为了让
+    /// 拦下时返回 `Err(veto)` —— 用 `Err` 而不是 `Ok(None)` 是为了让
     /// 调用点无法「顺手忽略」拦下信号（多了个分支编译器会提醒）。
-    async fn hook_turn_begin(&self, user_text: &str) -> std::result::Result<String, String> {
+    ///
+    /// `veto.silent` 区分「拦下并说明」与「拦下但一个字都不发」。
+    async fn hook_turn_begin(
+        &self,
+        user_text: &str,
+        ident: &TurnIdentity,
+    ) -> std::result::Result<String, HookVeto> {
         // 第一道门：没挂钩子时**连 payload 都不构造**（见 `with_hooks`）。
         if !self.hooks.has(jarvis_proto::plugin::HOOK_ON_TURN_BEGIN) {
             return Ok(user_text.to_string());
         }
+        let mut payload = serde_json::json!({ "user_text": user_text });
+        attach_ident(&mut payload, ident);
         let decision = self
             .hooks
-            .call(
-                jarvis_proto::plugin::HOOK_ON_TURN_BEGIN,
-                serde_json::json!({ "user_text": user_text }),
-            )
+            .call(jarvis_proto::plugin::HOOK_ON_TURN_BEGIN, payload)
             .await;
-        if let Some(reason) = decision.blocked_reason() {
-            return Err(reason.to_string());
+        if decision.blocked_reason().is_some() {
+            return Err(HookVeto::from_decision(&decision));
         }
         // 改写 `user_text` —— 这是「预处理」类钩子的主要用途
         // （去唤醒词、去前缀、规范化空格）。
@@ -1117,9 +1574,10 @@ impl Orchestrator {
 
     /// 调 `on_llm_request`，返回这一轮真正要发给模型的 messages。
     ///
-    /// `Err(reason)` = 钩子要求拦下，调用点必须**不调 LLM** 并把这句话
-    /// 当作回复。用 `Result` 而不是「返回原 messages + 一个 flag」：
-    /// 后者能被调用点无意忽略（编译器不会提醒），前者不能。
+    /// `Err(veto)` = 钩子要求拦下，调用点必须**不调 LLM** 并把这句话
+    /// 当作回复（`veto.silent` 时连回复都不发）。用 `Result` 而不是
+    /// 「返回原 messages + 一个 flag」：后者能被调用点无意忽略
+    /// （编译器不会提醒），前者不能。
     ///
     /// # 为什么 payload 里带 `stage`
     ///
@@ -1127,39 +1585,59 @@ impl Orchestrator {
     /// 宿主往往只想改其中一处（比如只往「组织回复」那次插一句格式要求）。
     /// `stage` 让它能分辨，而**不认识这个字段的老宿主直接忽略**它 ——
     /// 这就是 payload 用 `Value` 而不是强类型的好处。
+    ///
+    /// # 为什么 payload 里带 `ident`
+    ///
+    /// 「按群黑白名单」「按用户屏蔽」这类判定必须知道是谁在说话。
+    /// `ident` 全空时**整键不出现** —— 那时 payload 与改造前逐字相同。
     async fn hook_llm_request(
         &self,
         stage: &str,
         messages: Vec<Message>,
-    ) -> std::result::Result<Vec<Message>, String> {
+        ident: &TurnIdentity,
+    ) -> std::result::Result<LlmRequestPlan, HookVeto> {
         if !self.hooks.has(jarvis_proto::plugin::HOOK_ON_LLM_REQUEST) {
             // 关键：**不 clone、不序列化**。原样返回传入的那一份。
-            return Ok(messages);
+            return Ok(LlmRequestPlan {
+                messages,
+                overrides: ModelOverrides::default(),
+            });
         }
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "stage": stage,
             "messages": messages
                 .iter()
                 .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
                 .collect::<Vec<_>>(),
         });
+        attach_ident(&mut payload, ident);
         let decision = self
             .hooks
             .call(jarvis_proto::plugin::HOOK_ON_LLM_REQUEST, payload)
             .await;
 
-        if let Some(reason) = decision.blocked_reason() {
-            return Err(reason.to_string());
+        if decision.blocked_reason().is_some() {
+            return Err(HookVeto::from_decision(&decision));
         }
 
         let Some(p) = decision.modified() else {
-            return Ok(messages);
+            return Ok(LlmRequestPlan {
+                messages,
+                overrides: ModelOverrides::default(),
+            });
         };
+
+        // 模型参数覆盖先解析：它与 `messages` 是否被改写**无关**。
+        // （`model-switch` 类插件只改模型，不动提示词。）
+        let overrides = ModelOverrides::from_payload(p);
+
+        // 没有 `messages` 字段时保留原提示词，但**保留覆盖值** ——
+        // 这正是「只切模型」那条路径。
         let Some(arr) = p.get("messages").and_then(|v| v.as_array()) else {
-            // 改写 payload 里没有 messages：当成「没改」。
-            // 不报错的理由：宿主可能只想改别的字段（比如以后加的参数），
-            // 那不该把这一轮的提示词搞坏。
-            return Ok(messages);
+            return Ok(LlmRequestPlan {
+                messages,
+                overrides,
+            });
         };
 
         let parsed: Vec<Message> = arr
@@ -1182,10 +1660,16 @@ impl Orchestrator {
                 stage,
                 "on_llm_request 改写后 messages 为空，已忽略这次改写（保留原提示词）"
             );
-            return Ok(messages);
+            return Ok(LlmRequestPlan {
+                messages,
+                overrides,
+            });
         }
 
-        Ok(parsed)
+        Ok(LlmRequestPlan {
+            messages: parsed,
+            overrides,
+        })
     }
 
     /// 调 `on_llm_response`，返回这一轮真正要交出去的回复。
@@ -1194,12 +1678,17 @@ impl Orchestrator {
     ///
     /// * `Continue` → 原文不动；
     /// * `Modified{text}` → 用新的文本；
-    /// * `Blocked{reason}` → **用原因替换回复**。
+    /// * `Blocked{reason}` → **用原因替换回复**；
+    /// * `Blocked{silent:true}` → 这一轮什么都不发（`Err(veto)`）。
     ///
-    /// 最后一条是刻意的：模型说的话已经到了手里，此时「拦下」唯一的
+    /// 第三条是刻意的：模型说的话已经到了手里，此时「拦下」唯一的
     /// 可实现语义就是「别把这段发出去」。而完全静默（返回空串）会让用户
     /// 以为自己被无视了 —— 那比收到一句「这条回复被拦下了，原因：…」更糟。
-    /// 所以拦下时把原因交给用户，让它至少知道发生了什么。
+    /// 所以**缺省**拦下时把原因交给用户。
+    ///
+    /// 第四条是 v4 加的：有些场景「被无视」正是想要的效果（群里 AI 不该
+    /// 插话、被屏蔽的用户不该收到任何反馈）。那时宿主显式说 `silent:true`，
+    /// 内核如实照办 —— 但**只在被要求时**。
     ///
     /// # 已经吐过字的情况
     ///
@@ -1208,27 +1697,36 @@ impl Orchestrator {
     /// 边收边吐）的增量不过这个钩子 —— 那是刻意的：逐字改写会让用户
     /// 看到文字不断被替换，比不改写更糟。代价是「流式回复不受 response
     /// 钩子影响」，文档里写明了。
-    async fn hook_llm_response(&self, text: String, user_text: &str) -> String {
+    async fn hook_llm_response(
+        &self,
+        text: String,
+        user_text: &str,
+        ident: &TurnIdentity,
+    ) -> std::result::Result<String, HookVeto> {
         if !self.hooks.has(jarvis_proto::plugin::HOOK_ON_LLM_RESPONSE) {
-            return text;
+            return Ok(text);
         }
+        let mut payload = serde_json::json!({ "text": text, "user_text": user_text });
+        attach_ident(&mut payload, ident);
         let decision = self
             .hooks
-            .call(
-                jarvis_proto::plugin::HOOK_ON_LLM_RESPONSE,
-                serde_json::json!({ "text": text, "user_text": user_text }),
-            )
+            .call(jarvis_proto::plugin::HOOK_ON_LLM_RESPONSE, payload)
             .await;
-        if let Some(reason) = decision.blocked_reason() {
+        if decision.blocked_reason().is_some() {
+            let veto = HookVeto::from_decision(&decision);
+            if veto.silent {
+                warn!("on_llm_response 要求静默，本轮不产生任何回复");
+                return Err(veto);
+            }
             warn!("on_llm_response 拦下了回复，改用原因作为回复");
-            return reason.to_string();
+            return Ok(veto.reason);
         }
         if let Some(p) = decision.modified() {
             if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                return t.to_string();
+                return Ok(t.to_string());
             }
         }
-        text
+        Ok(text)
     }
 
     /// 调 `on_turn_end`。返回值被忽略 —— 这个时机是**纯旁路**。
@@ -1241,20 +1739,34 @@ impl Orchestrator {
     ///
     /// 之所以仍然调 `call` 而不是发一个「只通知」的帧：宿主可能想用
     /// `Blocked` 表达「下次别这样」—— 当前的实现忽略它，但协议留了位置。
-    async fn hook_turn_end(&self, reply: &str, executed: bool, task_id: Option<&str>) {
+    ///
+    /// # 静默的一轮也要收到它
+    ///
+    /// 静默轮的 `reply` 是空串、`spoken` 是 `false`。宿主的统计不能漏掉
+    /// 被拦的轮次 —— 否则「这个插件拦了多少条」这个数永远是 0。
+    async fn hook_turn_end(
+        &self,
+        reply: &str,
+        executed: bool,
+        task_id: Option<&str>,
+        ident: &TurnIdentity,
+        spoken: bool,
+    ) {
         if !self.hooks.has(jarvis_proto::plugin::HOOK_ON_TURN_END) {
             return;
         }
+        let mut payload = serde_json::json!({
+            "reply": reply,
+            "executed": executed,
+            "task_id": task_id,
+            // v4：这一轮到底有没有把话说出去。静默轮的 `reply` 是空串，
+            // 宿主只靠 `reply.is_empty()` 分不清「静默」与「模型说了个空串」。
+            "spoken": spoken,
+        });
+        attach_ident(&mut payload, ident);
         let _ = self
             .hooks
-            .call(
-                jarvis_proto::plugin::HOOK_ON_TURN_END,
-                serde_json::json!({
-                    "reply": reply,
-                    "executed": executed,
-                    "task_id": task_id,
-                }),
-            )
+            .call(jarvis_proto::plugin::HOOK_ON_TURN_END, payload)
             .await;
     }
 
@@ -1445,6 +1957,25 @@ impl Orchestrator {
         extra_items: Vec<MemoryItem>,
         sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> Result<TurnOutcome> {
+        self.handle_turn_with_recall_and_items_streaming_with_ident(
+            persona,
+            user_text,
+            extra_items,
+            sink,
+            &TurnIdentity::default(),
+        )
+        .await
+    }
+
+    /// 带身份信息的流式入口 —— 钩子据此做「按人 / 按群」判定。
+    pub async fn handle_turn_with_recall_and_items_streaming_with_ident(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        extra_items: Vec<MemoryItem>,
+        sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
+        ident: &TurnIdentity,
+    ) -> Result<TurnOutcome> {
         let mut memories = extra_items;
         if let Some(backend) = &self.recall {
             let recalled = match self
@@ -1461,7 +1992,7 @@ impl Orchestrator {
             // 历史（调用方给的）在前，召回在后 —— 与 `_and_items` 一致。
             memories.extend(recalled);
         }
-        self.handle_turn_streaming(persona, &memories, user_text, sink)
+        self.handle_turn_streaming_with_ident(persona, &memories, user_text, sink, ident)
             .await
     }
 
@@ -1479,6 +2010,23 @@ impl Orchestrator {
         persona: &Persona,
         user_text: &str,
         extra_items: Vec<MemoryItem>,
+    ) -> Result<TurnOutcome> {
+        self.handle_turn_with_recall_and_items_with_ident(
+            persona,
+            user_text,
+            extra_items,
+            &TurnIdentity::default(),
+        )
+        .await
+    }
+
+    /// 带身份信息的 [`Self::handle_turn_with_recall_and_items`]。
+    pub async fn handle_turn_with_recall_and_items_with_ident(
+        &self,
+        persona: &Persona,
+        user_text: &str,
+        extra_items: Vec<MemoryItem>,
+        ident: &TurnIdentity,
     ) -> Result<TurnOutcome> {
         let mut memories = extra_items;
         if let Some(backend) = &self.recall {
@@ -1504,7 +2052,8 @@ impl Orchestrator {
             has_extra = !memories.is_empty(),
             "召回完成"
         );
-        self.handle_turn(persona, &memories, user_text).await
+        self.handle_turn_with_ident(persona, &memories, user_text, ident)
+            .await
     }
 
     /// 处理一轮用户输入。
@@ -1516,7 +2065,19 @@ impl Orchestrator {
         memories: &[MemoryItem],
         user_text: &str,
     ) -> Result<TurnOutcome> {
-        self.handle_turn_impl(persona, memories, user_text, None)
+        self.handle_turn_with_ident(persona, memories, user_text, &TurnIdentity::default())
+            .await
+    }
+
+    /// 带身份信息的 [`Self::handle_turn`]。
+    pub async fn handle_turn_with_ident(
+        &self,
+        persona: &Persona,
+        memories: &[MemoryItem],
+        user_text: &str,
+        ident: &TurnIdentity,
+    ) -> Result<TurnOutcome> {
+        self.handle_turn_impl(persona, memories, user_text, None, ident)
             .await
     }
 
@@ -1547,7 +2108,26 @@ impl Orchestrator {
         user_text: &str,
         sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> Result<TurnOutcome> {
-        self.handle_turn_impl(persona, memories, user_text, Some(sink))
+        self.handle_turn_streaming_with_ident(
+            persona,
+            memories,
+            user_text,
+            sink,
+            &TurnIdentity::default(),
+        )
+        .await
+    }
+
+    /// 带身份信息的 [`Self::handle_turn_streaming`]。
+    pub async fn handle_turn_streaming_with_ident(
+        &self,
+        persona: &Persona,
+        memories: &[MemoryItem],
+        user_text: &str,
+        sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
+        ident: &TurnIdentity,
+    ) -> Result<TurnOutcome> {
+        self.handle_turn_impl(persona, memories, user_text, Some(sink), ident)
             .await
     }
 
@@ -1567,6 +2147,7 @@ impl Orchestrator {
         memories: &[MemoryItem],
         user_text: &str,
         mut sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
+        ident: &TurnIdentity,
     ) -> Result<TurnOutcome> {
         if user_text.trim().is_empty() {
             return Err(BrainError::Orchestration("用户输入为空".into()));
@@ -1582,46 +2163,20 @@ impl Orchestrator {
         //
         //    # 拦下时怎么办
         //
-        //    直接返回 `Blocked` 的说明当作这一轮的结果，**不调 LLM**。
+        //    直接返回拦下的说明当作这一轮的结果，**不调 LLM**。
         //    这正是「限流 / 唤醒词 / 黑名单」类钩子需要的语义：省掉的
         //    是整轮模型调用的钱和时间。
-        let user_text_owned = match self.hook_turn_begin(user_text).await {
+        //
+        //    # 静默（`silent:true`）时怎么办
+        //
+        //    走 [`Self::finish_blocked`]，它统一处理「回一句」与「一个字都
+        //    不发」两条路 —— 不在这里写第二份分支，否则两条路会漂。
+        let user_text_owned = match self.hook_turn_begin(user_text, ident).await {
             Ok(t) => t,
-            Err(reason) => {
-                info!(%reason, "on_turn_begin 拦下本轮，不调用 LLM");
-                self.stats.record_turn(false);
-                let reply = if reason.trim().is_empty() {
-                    // 宿主没给原因：回一句中性的话，而不是空串。
-                    // 空回复会让用户以为消息被吞了。
-                    "（本轮已被拦下）".to_string()
-                } else {
-                    reason
-                };
-                if let Some(s) = reborrow(&mut sink) {
-                    if !reply.is_empty() {
-                        s(&reply);
-                    }
-                }
-                let outcome = TurnOutcome {
-                    reply: reply.clone(),
-                    executed: false,
-                    task_id: None,
-                    trace: ExecutionTrace::default(),
-                    decision: IntentDecision {
-                        needs_execution: false,
-                        direct_reply: reply.clone(),
-                        annotation: String::new(),
-                        constraints: Vec::new(),
-                        context: String::new(),
-                        estimated_seconds: 0,
-                        reasoning: "on_turn_begin 拦下".to_string(),
-                        tool_calls: Vec::new(),
-                    },
-                    transcription: None,
-                    usage: LlmUsage::default(),
-                };
-                self.hook_turn_end(&outcome.reply, false, None).await;
-                return Ok(outcome);
+            Err(veto) => {
+                return Ok(self
+                    .finish_blocked(veto, user_text, ident, reborrow(&mut sink))
+                    .await)
             }
         };
         // 改写后的文本进入后续所有环节（objective 也随之变化 —— 那是
@@ -1641,41 +2196,18 @@ impl Orchestrator {
         //    （那是现成的「上游主动拒绝」语义）。走到这里必须**当成一轮正常
         //    结束**处理：回一句原因、记一次 turn，而不是让用户看到 500。
         //    其他错误照旧往上抛 —— 它们是真故障。
-        let (decision, decide_usage) = match self.decide(persona, memories, user_text).await {
+        let (decision, decide_usage) = match self.decide(persona, memories, user_text, ident).await
+        {
             Ok(v) => v,
-            Err(BrainError::Guard(reason)) => {
-                info!(%reason, "on_llm_request 拦下本轮，不调用 LLM");
-                self.stats.record_turn(false);
-                let reply = if reason.trim().is_empty() {
-                    "（本轮已被拦下）".to_string()
-                } else {
-                    reason
-                };
-                if let Some(s) = reborrow(&mut sink) {
-                    if !reply.is_empty() {
-                        s(&reply);
-                    }
-                }
-                let outcome = TurnOutcome {
-                    reply: reply.clone(),
-                    executed: false,
-                    task_id: None,
-                    trace: ExecutionTrace::default(),
-                    decision: IntentDecision {
-                        needs_execution: false,
-                        direct_reply: reply.clone(),
-                        annotation: String::new(),
-                        constraints: Vec::new(),
-                        context: String::new(),
-                        estimated_seconds: 0,
-                        reasoning: "on_llm_request 拦下".to_string(),
-                        tool_calls: Vec::new(),
-                    },
-                    transcription: None,
-                    usage: LlmUsage::default(),
-                };
-                self.hook_turn_end(&outcome.reply, false, None).await;
-                return Ok(outcome);
+            Err(BrainError::Guard { reason, silent }) => {
+                return Ok(self
+                    .finish_blocked(
+                        HookVeto { reason, silent },
+                        user_text,
+                        ident,
+                        reborrow(&mut sink),
+                    )
+                    .await)
             }
             Err(e) => return Err(e),
         };
@@ -1702,30 +2234,31 @@ impl Orchestrator {
                 failed = run.failed,
                 "本轮只有内部工具，不下发任务"
             );
-            let (reply, sum_usage) = self
+            let (reply, sum_usage, _spoken) = self
                 .summarize_internal_streaming(
                     persona,
                     user_text,
                     &decision,
                     &run.results,
                     reborrow(&mut sink),
+                    ident,
                 )
                 .await?;
             usage.add(&sum_usage);
             self.stats.record_turn(false);
-            let reply = self.hook_llm_response(reply, user_text).await;
-            self.hook_turn_end(&reply, false, None).await;
-            return Ok(TurnOutcome {
-                reply,
-                executed: false,
-                task_id: None,
-                trace: ExecutionTrace::default(),
-                decision,
-                // 纯文本路径：没有转写发生。
-                transcription: None,
-                // decide + summarize_internal 两次调用的合计。
-                usage,
-            });
+            return Ok(self
+                .finish_turn(
+                    reply,
+                    user_text,
+                    ident,
+                    decision,
+                    false,
+                    None,
+                    ExecutionTrace::default(),
+                    usage,
+                    false,
+                )
+                .await);
         }
 
         // 4) 不需要执行 → 直接回复
@@ -1733,30 +2266,31 @@ impl Orchestrator {
             // 混着 Execute + Internal 但模型判定不用执行时，Internal 结果仍然
             // 值得用起来 —— 否则「查记忆然后告诉我要不要跑」这类请求会丢信息。
             if !run.results.is_empty() {
-                let (reply, sum_usage) = self
+                let (reply, sum_usage, _spoken) = self
                     .summarize_internal_streaming(
                         persona,
                         user_text,
                         &decision,
                         &run.results,
                         reborrow(&mut sink),
+                        ident,
                     )
                     .await?;
                 usage.add(&sum_usage);
                 self.stats.record_turn(false);
-                let reply = self.hook_llm_response(reply, user_text).await;
-                self.hook_turn_end(&reply, false, None).await;
-                return Ok(TurnOutcome {
-                    reply,
-                    executed: false,
-                    task_id: None,
-                    trace: ExecutionTrace::default(),
-                    decision,
-                    // 纯文本路径：没有转写发生。
-                    transcription: None,
-                    // decide + summarize_internal 两次调用的合计。
-                    usage,
-                });
+                return Ok(self
+                    .finish_turn(
+                        reply,
+                        user_text,
+                        ident,
+                        decision,
+                        false,
+                        None,
+                        ExecutionTrace::default(),
+                        usage,
+                        false,
+                    )
+                    .await);
             }
 
             let reply = if decision.direct_reply.trim().is_empty() {
@@ -1775,7 +2309,25 @@ impl Orchestrator {
             // `on_llm_response` —— 宿主关心的是「最终回复长什么样」，
             // 不是「它由哪条路径产出」。漏掉这里会让「过滤敏感词」类
             // 钩子对直接回复完全失效。
-            let reply = self.hook_llm_response(reply, user_text).await;
+            let reply = match self.hook_llm_response(reply, user_text, ident).await {
+                Ok(r) => r,
+                // 静默：连这条没有 LLM 的路径也要能闭嘴。
+                Err(veto) => {
+                    warn!(reason = %veto.reason, "on_llm_response 要求静默（直接回复路径）");
+                    self.stats.record_turn(false);
+                    self.hook_turn_end("", false, None, ident, false).await;
+                    return Ok(TurnOutcome {
+                        reply: String::new(),
+                        executed: false,
+                        task_id: None,
+                        trace: ExecutionTrace::default(),
+                        decision,
+                        transcription: None,
+                        usage,
+                        spoken: false,
+                    });
+                }
+            };
 
             // 这条路径没有 LLM 生成环节：`direct_reply` 是 decide 那一次的
             // 产物，早就完整在手里了。整段一次性交出去 —— 语义正确
@@ -1787,18 +2339,20 @@ impl Orchestrator {
             }
 
             self.stats.record_turn(false);
-            self.hook_turn_end(&reply, false, None).await;
-            return Ok(TurnOutcome {
-                reply,
-                executed: false,
-                task_id: None,
-                trace: ExecutionTrace::default(),
-                decision,
-                // 纯文本路径：没有转写发生。
-                transcription: None,
-                // 这一轮只有 decide 一次 LLM 调用（direct_reply 直接来自判断结果）。
-                usage,
-            });
+            return Ok(self
+                .finish_turn(
+                    reply,
+                    user_text,
+                    ident,
+                    decision,
+                    false,
+                    None,
+                    ExecutionTrace::default(),
+                    usage,
+                    // 已经过过 `on_llm_response` 了，不要再过一遍。
+                    true,
+                )
+                .await);
         }
 
         // 5) 需要执行 → 组装 TaskRequest
@@ -1830,7 +2384,14 @@ impl Orchestrator {
 
         // 8) 汇总
         let (reply, sum_usage) = self
-            .summarize_streaming(persona, user_text, &decision, &trace, reborrow(&mut sink))
+            .summarize_streaming(
+                persona,
+                user_text,
+                &decision,
+                &trace,
+                reborrow(&mut sink),
+                ident,
+            )
             .await?;
         usage.add(&sum_usage);
 
@@ -1841,21 +2402,164 @@ impl Orchestrator {
         }
         self.stats.record_turn(true);
 
-        let reply = self.hook_llm_response(reply, user_text).await;
-        self.hook_turn_end(&reply, true, Some(task_id.as_str()))
-            .await;
+        Ok(self
+            .finish_turn(
+                reply,
+                user_text,
+                ident,
+                decision,
+                true,
+                Some(task_id),
+                trace,
+                usage,
+                false,
+            )
+            .await)
+    }
 
-        Ok(TurnOutcome {
+    /// 「这一轮说完了」的统一出口：过 `on_llm_response`、过 `on_turn_end`、
+    /// 拼 `TurnOutcome`。
+    ///
+    /// # 为什么必须是一个函数
+    ///
+    /// `handle_turn_impl` 有四个正常返回点，每个都要做同样三件事：
+    /// 过 response 钩子（可能被静默）、过 end 钩子、把 `spoken` 写进
+    /// `TurnOutcome`。写成四份的话，漏掉任何一处都是 bug ——
+    /// 而「静默被漏掉」的表现是把本该闭嘴的回复发出去。
+    ///
+    /// # `already_hooked`
+    ///
+    /// `direct_reply` 那条路径在外层已经过了 `on_llm_response`（它没有
+    /// LLM 生成环节，钩子要在交给 sink 之前跑）。再在这里过一遍会让
+    /// 「加句号」类插件加两个句号。所以由调用方显式声明「已经过过了」。
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_turn(
+        &self,
+        reply: String,
+        user_text: &str,
+        ident: &TurnIdentity,
+        decision: IntentDecision,
+        executed: bool,
+        task_id: Option<String>,
+        trace: ExecutionTrace,
+        usage: LlmUsage,
+        already_hooked: bool,
+    ) -> TurnOutcome {
+        let (reply, spoken) = if already_hooked {
+            (reply, true)
+        } else {
+            match self.hook_llm_response(reply, user_text, ident).await {
+                Ok(r) => (r, true),
+                Err(veto) => {
+                    warn!(reason = %veto.reason, "on_llm_response 要求静默，本轮不产生回复");
+                    (String::new(), false)
+                }
+            }
+        };
+        // `executed` 为真时 `task_id` 必然有值（调用点就是这么构造的）；
+        // 为假时强制成 `None`，与既有语义一致（没执行就没有任务 id）。
+        let task_id = if executed { task_id } else { None };
+        let reply_for_end = reply.clone();
+        self.hook_turn_end(&reply_for_end, executed, task_id.as_deref(), ident, spoken)
+            .await;
+        TurnOutcome {
             reply,
-            executed: true,
-            task_id: Some(task_id),
+            executed,
+            task_id,
             trace,
             decision,
-            // 纯文本路径：没有转写发生。
             transcription: None,
-            // decide + summarize 的合计。执行部本身不调 LLM，不贡献用量。
             usage,
-        })
+            spoken,
+        }
+    }
+
+    /// 被钩子拦下时的一轮：**回一句原因**，或者**一个字都不发**。
+    ///
+    /// # 两条路的唯一判据
+    ///
+    /// `veto.silent`。缺省 `false`，于是 v3 的老宿主行为逐字不变
+    /// （原因作为回复、`reason` 为空时回 `（本轮已被拦下）`）。
+    ///
+    /// `silent: true` 时：
+    ///
+    /// * `reply` 是**空串**（不是那句中性文案）；
+    /// * **不调 sink**，所以适配器一个字节都收不到；
+    /// * `TurnOutcome.spoken == false`，于是 `run_turn` 的上层也不发消息；
+    /// * `reason` 只进 `info!` 日志与 `on_turn_end` 的 payload。
+    async fn finish_blocked(
+        &self,
+        veto: HookVeto,
+        user_text: &str,
+        ident: &TurnIdentity,
+        mut sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
+    ) -> TurnOutcome {
+        self.stats.record_turn(false);
+
+        if veto.silent {
+            info!(reason = %veto.reason, "钩子要求静默，本轮不产生任何回复");
+            let reply = String::new();
+            self.hook_turn_end(&reply, false, None, ident, false).await;
+            return TurnOutcome {
+                reply,
+                executed: false,
+                task_id: None,
+                trace: ExecutionTrace::default(),
+                decision: IntentDecision {
+                    needs_execution: false,
+                    direct_reply: String::new(),
+                    annotation: String::new(),
+                    constraints: Vec::new(),
+                    context: String::new(),
+                    estimated_seconds: 0,
+                    reasoning: format!("钩子拦下（静默）：{}", veto.reason),
+                    tool_calls: Vec::new(),
+                },
+                transcription: None,
+                usage: LlmUsage::default(),
+                spoken: false,
+            };
+        }
+
+        info!(reason = %veto.reason, "钩子拦下本轮，不调用 LLM");
+        let reply = if veto.reason.trim().is_empty() {
+            // 宿主没给原因：回一句中性的话，而不是空串。
+            // 空回复会让用户以为消息被吞了。
+            "（本轮已被拦下）".to_string()
+        } else {
+            veto.reason
+        };
+        if let Some(s) = reborrow(&mut sink) {
+            if !reply.is_empty() {
+                s(&reply);
+            }
+        }
+        // 拦下的一轮仍然要过 `on_llm_response`？**不**。
+        //
+        // 理由：回复不是模型产出的，改写它没有意义；而让一个「过滤模型
+        // 输出」的插件去改写一句系统文案，只会把「为什么被拦」这句话
+        // 也改得看不见。这与改造前的行为一致（拦下路径从来不过这个钩子）。
+        let _ = user_text;
+        self.hook_turn_end(&reply, false, None, ident, true).await;
+        TurnOutcome {
+            reply: reply.clone(),
+            executed: false,
+            task_id: None,
+            trace: ExecutionTrace::default(),
+            decision: IntentDecision {
+                needs_execution: false,
+                direct_reply: reply,
+                annotation: String::new(),
+                constraints: Vec::new(),
+                context: String::new(),
+                estimated_seconds: 0,
+                reasoning: "钩子拦下".to_string(),
+                tool_calls: Vec::new(),
+            },
+            transcription: None,
+            usage: LlmUsage::default(),
+            spoken: true,
+        }
     }
 
     /// 组装 TaskRequest。
@@ -1986,9 +2690,7 @@ impl Orchestrator {
     /// `summarize` 的输入是「执行部的轨迹」（阶段、输出尾部、成败），
     /// 而这里根本没有执行部。硬套那段模板会让模型去找不存在的阶段汇报，
     /// 输出里塞满「（无阶段汇报）」这类噪音。
-    /// 流式版的 [`Self::summarize_internal`]。
-    ///
-    /// 降级规则与 [`Self::summarize_streaming`] 一致：没吐过字才降级。
+    /// 流式版的 [`Self::summarize_internal`]：把提示词构造复用，只换调用方式。
     async fn summarize_internal_streaming(
         &self,
         persona: &Persona,
@@ -1996,11 +2698,13 @@ impl Orchestrator {
         decision: &IntentDecision,
         internal: &[(String, String)],
         sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
-    ) -> Result<(String, LlmUsage)> {
+        ident: &TurnIdentity,
+    ) -> Result<(String, LlmUsage, bool)> {
         let Some(sink) = sink else {
-            return self
-                .summarize_internal(persona, user_text, decision, internal)
-                .await;
+            let (t, u) = self
+                .summarize_internal(persona, user_text, decision, internal, ident)
+                .await?;
+            return Ok((t, u, true));
         };
 
         let messages =
@@ -2008,27 +2712,35 @@ impl Orchestrator {
 
         // 钩子：与 `summarize_internal` 同一条规则（stage 也相同）——
         // 宿主看到的 payload 不该因为「这次是流式」而不同。
-        let messages = match self
-            .hook_llm_request("summarize_internal", messages)
-            .await
-        {
-            Ok(m) => m,
-            Err(reason) => {
-                info!(%reason, "on_llm_request 拦下内部工具汇总（流式），退回原始结果");
+        let plan = self
+            .hook_llm_request("summarize_internal", messages, ident)
+            .await;
+        let plan = match plan {
+            Ok(p) => p,
+            Err(veto) => {
+                if veto.silent {
+                    info!(reason = %veto.reason, "on_llm_request 要求静默（内部工具汇总·流式）");
+                    return Ok((String::new(), LlmUsage::default(), false));
+                }
+                info!(reason = %veto.reason, "on_llm_request 拦下内部工具汇总（流式），退回原始结果");
                 let fallback = render_internal_results(internal);
                 sink(&fallback);
-                return Ok((fallback, LlmUsage::default()));
+                return Ok((fallback, LlmUsage::default(), true));
             }
         };
+        let options = plan.to_call_options();
+        let messages = plan.into_messages_after_append();
 
-        let t0 = std::time::Instant::now();
         let mut emitted = false;
         let mut emit = |d: &str| {
             emitted = true;
             sink(d);
         };
 
-        match self.chat_guarded_streaming(&messages, &mut emit).await {
+        match self
+            .chat_guarded_streaming_with_options(&messages, &mut emit, &options)
+            .await
+        {
             Ok((text, usage, _saw_finish)) => {
                 self.stats.record_llm_success(usage);
                 let trimmed = text.trim();
@@ -2037,9 +2749,9 @@ impl Orchestrator {
                     warn!("LLM 组织内部工具结果时返回空串，降级为原始结果");
                     let fallback = render_internal_results(internal);
                     emit(&fallback);
-                    return Ok((fallback, usage));
+                    return Ok((fallback, usage, true));
                 }
-                Ok((trimmed.to_string(), usage))
+                Ok((trimmed.to_string(), usage, true))
             }
             Err(e) => {
                 self.stats.record_llm_failure();
@@ -2051,13 +2763,14 @@ impl Orchestrator {
                 );
                 if emitted {
                     // 同 summarize_streaming：吐过字就不再接降级文本。
-                    return Ok((String::new(), LlmUsage::default()));
+                    return Ok((String::new(), LlmUsage::default(), true));
                 }
                 match self.config.on_summarize_failure {
                     FallbackPolicy::Fail => Err(e),
                     FallbackPolicy::RuleBased | FallbackPolicy::Degrade => Ok((
                         render_internal_results(internal),
                         LlmUsage::default(),
+                        true,
                     )),
                 }
             }
@@ -2101,50 +2814,41 @@ impl Orchestrator {
         user_text: &str,
         decision: &IntentDecision,
         internal: &[(String, String)],
+        ident: &TurnIdentity,
     ) -> Result<(String, LlmUsage)> {
-        let mut prompt = String::new();
-        prompt.push_str(&persona.render());
-        prompt.push('\n');
-
-        prompt.push_str("【用户原话】\n");
-        prompt.push_str(user_text.trim());
-        prompt.push_str("\n\n");
-
-        if !decision.annotation.is_empty() {
-            prompt.push_str("【你的批注】\n");
-            prompt.push_str(&decision.annotation);
-            prompt.push_str("\n\n");
-        }
-
-        prompt.push_str(&render_internal_results(internal));
-        prompt.push('\n');
-
-        let messages = vec![
-            Message::system(SUMMARIZE_INTERNAL_SYSTEM_PROMPT),
-            Message::user(prompt),
-        ];
+        let messages =
+            self.build_summarize_internal_messages(persona, user_text, decision, internal);
 
         // 钩子：`on_llm_request`，stage = `summarize_internal`。
         //
         // 拦下时退到原始工具结果 —— 与「LLM 返回空串」同一条降级路径：
         // 用户至少能看到「跑了什么」，而不是一句「被拦下了」。
-        let messages = match self
-            .hook_llm_request("summarize_internal", messages)
-            .await
-        {
-            Ok(m) => m,
-            Err(reason) => {
-                info!(%reason, "on_llm_request 拦下内部工具汇总，退回原始结果");
+        //
+        // `silent:true` 是另一种语义：宿主明确要求这一轮什么都不说。
+        // 那时返回空串 + 静默标记（第三个返回值），由 `handle_turn_impl`
+        // 把它变成 `spoken: false`。
+        let plan = self
+            .hook_llm_request("summarize_internal", messages, ident)
+            .await;
+        let plan = match plan {
+            Ok(p) => p,
+            Err(veto) => {
+                if veto.silent {
+                    info!(reason = %veto.reason, "on_llm_request 要求静默（内部工具汇总）");
+                    return Ok((String::new(), LlmUsage::default()));
+                }
+                info!(reason = %veto.reason, "on_llm_request 拦下内部工具汇总，退回原始结果");
                 return Ok((render_internal_results(internal), LlmUsage::default()));
             }
         };
+        let options = plan.to_call_options();
+        let messages = plan.into_messages_after_append();
 
         // 用 `chat_with_usage` 而不是 `chat`：这一路也是一次真实的 LLM 调用，
         // 它的 token 同样是本轮成本的一部分。
         // 以前这里走 `chat`（不带用量），导致「只有内部工具的轮次」
         // 在 OpenAI 响应的 `usage` 里永远是 0 —— 即使上游明明返回了计数。
-        let t0 = std::time::Instant::now();
-        match self.chat_guarded(&messages).await {
+        match self.chat_guarded_with_options(&messages, &options).await {
             Ok((text, usage)) if !text.trim().is_empty() => {
                 self.stats.record_llm_success(usage);
                 Ok((text.trim().to_string(), usage))
@@ -2188,6 +2892,7 @@ impl Orchestrator {
         persona: &Persona,
         memories: &[MemoryItem],
         user_text: &str,
+        ident: &TurnIdentity,
     ) -> Result<(IntentDecision, LlmUsage)> {
         let mut prompt = String::new();
         prompt.push_str(&persona.render());
@@ -2243,14 +2948,49 @@ impl Orchestrator {
         // `BrainError::Guard` —— 它是现成的「上游主动拒绝」语义，而且
         // `handle_turn_impl` 会单独 match 它，把原因当作回复返回，
         // 而不是让整轮变成 `Err`（那会让用户看到 500 而不是一句人话）。
-        let messages = self
-            .hook_llm_request("decide", messages)
-            .await
-            .map_err(BrainError::Guard)?;
+        //
+        // `silent:true` 时 `handle_turn_impl` 连回复都不发（见那里的注释）。
+        let plan = self.hook_llm_request("decide", messages, ident).await;
+        let plan = match plan {
+            Ok(p) => p,
+            Err(veto) => return Err(veto.into_guard()),
+        };
+        let options = plan.to_call_options();
+        let messages = plan.into_messages_after_append();
 
         let t0 = std::time::Instant::now();
-        let (decision, usage): (IntentDecision, LlmUsage) =
-            match self.chat.chat_json_with_usage(&messages).await {
+        // # 为什么这里不上 `guard_async`
+        //
+        // 与改造前一致：`decide` 这一路一直是直连 provider 的（既有行为）。
+        // 加一层 guard 会改变 panic 的可见形态，那不在本次改造范围内。
+        // 但覆盖值必须传下去 —— 否则钩子改的模型在这一跳被丢掉。
+        let decision_result: Result<(IntentDecision, LlmUsage)> = if options.is_empty() {
+            self.chat
+                .chat_json_with_usage(&messages)
+                .await
+                .map_err(Into::into)
+        } else {
+            // 走 `chat_json_value_with_usage_and_options` 再反序列化：
+            // trait 上没有泛型的 `_and_options`（对象安全），
+            // 而 `Value` 能接受任意 JSON，`parse_json_payload` 的梯级修复
+            // 已经在 impl 里做过一次。
+            match self
+                .chat
+                .chat_json_value_with_usage_and_options(&messages, &options)
+                .await
+            {
+                Ok((v, u)) => serde_json::from_value::<IntentDecision>(v)
+                    .map(|d| (d, u))
+                    .map_err(|e| {
+                        BrainError::JsonParse {
+                            message: format!("JSON 结构与期望类型不符: {e}"),
+                            raw: String::new(),
+                        }
+                    }),
+                Err(e) => Err(e),
+            }
+        };
+        let (decision, usage): (IntentDecision, LlmUsage) = match decision_result {
                 Ok((d, usage)) => {
                     self.stats.record_llm_success(usage);
                     self.stats.record_decide_time(t0.elapsed());
@@ -2389,10 +3129,13 @@ impl Orchestrator {
         decision: &IntentDecision,
         trace: &ExecutionTrace,
         sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
+        ident: &TurnIdentity,
     ) -> Result<(String, LlmUsage)> {
         // 没有 sink 就直接走非流式版 —— 一条路径，两种入口。
         let Some(sink) = sink else {
-            return self.summarize(persona, user_text, decision, trace).await;
+            return self
+                .summarize(persona, user_text, decision, trace, ident)
+                .await;
         };
 
         let messages = self.build_summarize_messages(persona, user_text, decision, trace);
@@ -2403,15 +3146,22 @@ impl Orchestrator {
         // 失败」时用的同一句降级文本。复用而不是新写一句的理由：用户
         // 看到的应当是「执行记录我拿到了，但没法替你总结」这个语义，
         // 而它与现有失败路径完全一致。
-        let messages = match self.hook_llm_request("summarize", messages).await {
-            Ok(m) => m,
-            Err(reason) => {
-                info!(%reason, "on_llm_request 拦下执行结果汇总（流式），退回降级文本");
+        let plan = self.hook_llm_request("summarize", messages, ident).await;
+        let plan = match plan {
+            Ok(p) => p,
+            Err(veto) => {
+                if veto.silent {
+                    info!(reason = %veto.reason, "on_llm_request 要求静默（执行结果汇总·流式）");
+                    return Ok((String::new(), LlmUsage::default()));
+                }
+                info!(reason = %veto.reason, "on_llm_request 拦下执行结果汇总（流式），退回降级文本");
                 let fallback = Self::degraded_result_line(trace);
                 sink(&fallback);
                 return Ok((fallback, LlmUsage::default()));
             }
         };
+        let options = plan.to_call_options();
+        let messages = plan.into_messages_after_append();
 
         let t0 = std::time::Instant::now();
         let mut emitted = false;
@@ -2420,7 +3170,10 @@ impl Orchestrator {
             sink(d);
         };
 
-        match self.chat_guarded_streaming(&messages, &mut emit).await {
+        match self
+            .chat_guarded_streaming_with_options(&messages, &mut emit, &options)
+            .await
+        {
             Ok((text, usage, saw_finish)) => {
                 self.stats.record_llm_success(usage);
                 self.stats.record_summarize_time(t0.elapsed());
@@ -2507,41 +3260,29 @@ impl Orchestrator {
         user_text: &str,
         decision: &IntentDecision,
         trace: &ExecutionTrace,
+        ident: &TurnIdentity,
     ) -> Result<(String, LlmUsage)> {
-        let mut prompt = String::new();
-        prompt.push_str(&persona.render());
-        prompt.push('\n');
-
-        prompt.push_str("【用户原话】\n");
-        prompt.push_str(user_text.trim());
-        prompt.push_str("\n\n");
-
-        if !decision.annotation.is_empty() {
-            prompt.push_str("【你的批注】\n");
-            prompt.push_str(&decision.annotation);
-            prompt.push_str("\n\n");
-        }
-
-        prompt.push_str(&trace.render_for_summary());
-        prompt.push('\n');
-
-        let messages = vec![
-            Message::system(SUMMARIZE_SYSTEM_PROMPT),
-            Message::user(prompt),
-        ];
+        let messages = self.build_summarize_messages(persona, user_text, decision, trace);
 
         // 钩子：stage = `summarize`，与非流式/流式版本共用同一个 stage 名。
-        let messages = match self.hook_llm_request("summarize", messages).await {
-            Ok(m) => m,
-            Err(reason) => {
-                info!(%reason, "on_llm_request 拦下执行结果汇总，退回降级文本");
+        let plan = self.hook_llm_request("summarize", messages, ident).await;
+        let plan = match plan {
+            Ok(p) => p,
+            Err(veto) => {
+                if veto.silent {
+                    info!(reason = %veto.reason, "on_llm_request 要求静默（执行结果汇总）");
+                    return Ok((String::new(), LlmUsage::default()));
+                }
+                info!(reason = %veto.reason, "on_llm_request 拦下执行结果汇总，退回降级文本");
                 return Ok((Self::degraded_result_line(trace), LlmUsage::default()));
             }
         };
+        let options = plan.to_call_options();
+        let messages = plan.into_messages_after_append();
 
         // 汇总要的是自然语言，不要 JSON
         let t0 = std::time::Instant::now();
-        match self.chat_guarded(&messages).await {
+        match self.chat_guarded_with_options(&messages, &options).await {
             Ok((text, usage)) => {
                 self.stats.record_llm_success(usage);
                 self.stats.record_summarize_time(t0.elapsed());
@@ -3059,6 +3800,13 @@ mod tests {
     struct MockLlm {
         base_url: String,
         calls: Arc<AtomicUsize>,
+        /// 每次请求的**完整请求体**（JSON 文本）。
+        ///
+        /// # 为什么必须记下来
+        ///
+        /// 「钩子改的模型真的到达请求体」这件事，只有读请求体才能证明。
+        /// 记 `calls` 只证明「调了几次」，而那与覆盖是否生效无关。
+        bodies: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl MockLlm {
@@ -3066,7 +3814,6 @@ mod tests {
         async fn start(bodies: Vec<String>) -> Self {
             Self::start_with_usage(bodies, None).await
         }
-
         /// 同上，但每次响应都带上固定的 `usage`。
         ///
         /// # 为什么需要这个变体
@@ -3085,6 +3832,8 @@ mod tests {
             let addr = listener.local_addr().expect("取本地地址");
             let calls = Arc::new(AtomicUsize::new(0));
             let counter = calls.clone();
+            let bodies_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let bodies_sink = bodies_log.clone();
 
             tokio::spawn(async move {
                 loop {
@@ -3098,12 +3847,22 @@ mod tests {
                         .cloned()
                         .unwrap_or_default();
                     let usage = usage;
+                    let sink = bodies_sink.clone();
 
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                        // 读到请求头结束即可，body 直接丢掉
-                        let mut buf = vec![0u8; 8192];
-                        let _ = sock.read(&mut buf).await;
+                        // 必须**读完整个请求体**（按 Content-Length），
+                        // 而不是只 read 一次：回环上 reqwest 常常先发头、
+                        // 再发体，单次 read 会拿到半截 JSON，于是
+                        // `last_model()` 解析失败 —— 测「覆盖是否生效」
+                        // 的那几条会随机变红。
+                        let raw = read_http_request(&mut sock).await;
+                        // 只留 body 部分（`\r\n\r\n` 之后）。
+                        let body_text = match raw.find("\r\n\r\n") {
+                            Some(p) => raw[p + 4..].to_string(),
+                            None => String::new(),
+                        };
+                        sink.lock().unwrap().push(body_text);
 
                         let mut body = serde_json::json!({
                             "choices": [{
@@ -3146,6 +3905,7 @@ mod tests {
             Self {
                 base_url: format!("http://{addr}/v1"),
                 calls,
+                bodies: bodies_log,
             }
         }
 
@@ -3160,6 +3920,101 @@ mod tests {
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
+
+        /// 最后一次请求的完整请求体（JSON 文本）。
+        fn last_body(&self) -> Option<String> {
+            self.bodies.lock().unwrap().last().cloned()
+        }
+
+        /// 全部请求体。
+        fn all_bodies(&self) -> Vec<String> {
+            self.bodies.lock().unwrap().clone()
+        }
+
+        /// 最后一次请求体里的 `model`。
+        fn last_model(&self) -> Option<String> {
+            self.last_body()
+                .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
+                .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+        }
+
+        /// 每一次请求体里的 `model`（按调用次序）。
+        fn all_models(&self) -> Vec<String> {
+            self.all_bodies()
+                .into_iter()
+                .filter_map(|b| {
+                    let v: serde_json::Value = serde_json::from_str(&b).ok()?;
+                    v.get("model")?.as_str().map(String::from)
+                })
+                .collect()
+        }
+
+        /// 最后一次请求体里的 `(temperature, max_tokens)`。
+        ///
+        /// `max_tokens` 缺席时是 `None` —— 与 `skip_serializing_if` 的语义一致。
+        fn last_sampling(&self) -> Option<(f64, Option<u64>)> {
+            let v: serde_json::Value = serde_json::from_str(&self.last_body()?).ok()?;
+            let t = v.get("temperature")?.as_f64()?;
+            Some((t, v.get("max_tokens").and_then(|m| m.as_u64())))
+        }
+    }
+
+    /// 读一个完整的 HTTP/1.1 请求（头 + `Content-Length` 指明的体）。
+    ///
+    /// # 为什么不能只 `read()` 一次
+    ///
+    /// 回环上 reqwest 常常先发头、再发体，两个 TCP 段到达时间不同。
+    /// 只读一次拿到的是「头 + 半个体」，于是所有「请求体里有什么」的
+    /// 断言都会随机失败 —— 而这种 flaky 比不测更糟。
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut header_end: Option<usize> = None;
+
+        // 阶段一：读到 `\r\n\r\n`
+        while header_end.is_none() {
+            match sock.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(p + 4);
+            }
+            if buf.len() > 4 << 20 {
+                break; // 防御：不该有这么大的头
+            }
+        }
+        let Some(he) = header_end else {
+            return String::from_utf8_lossy(&buf).to_string();
+        };
+
+        // 阶段二：按 Content-Length 补齐体
+        let head = String::from_utf8_lossy(&buf[..he]).to_string();
+        let want: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        while buf.len() < he + want {
+            match sock.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if buf.len() > (4 << 20) {
+                break;
+            }
+        }
+
+        String::from_utf8_lossy(&buf).to_string()
     }
 
     /// 把 `IntentDecision` 手工拼成 `decide` 期望的 JSON 文本。
@@ -3941,7 +4796,7 @@ mod tests {
         let trace = trace_with_done(true);
 
         let err = orch
-            .summarize(&persona(), "执行构建", &decision, &trace)
+            .summarize(&persona(), "执行构建", &decision, &trace, &TurnIdentity::default())
             .await
             .unwrap_err();
         assert!(is_llm_call_failure(&err), "期望 LLM 调用失败，实际 {err:?}");
@@ -3958,7 +4813,7 @@ mod tests {
         let trace = trace_with_done(true);
 
         let (reply, _usage) = orch
-            .summarize(&persona(), "执行构建", &decision, &trace)
+            .summarize(&persona(), "执行构建", &decision, &trace, &TurnIdentity::default())
             .await
             .expect("应降级为 trace 渲染");
 
@@ -3978,7 +4833,7 @@ mod tests {
         let decision = exec_decision();
 
         let (ok_reply, _u1) = orch
-            .summarize(&persona(), "执行构建", &decision, &trace_with_done(true))
+            .summarize(&persona(), "执行构建", &decision, &trace_with_done(true), &TurnIdentity::default())
             .await
             .unwrap();
         assert!(ok_reply.starts_with(DEGRADED_REPLY));
@@ -3988,7 +4843,7 @@ mod tests {
         );
 
         let (fail_reply, _u2) = orch
-            .summarize(&persona(), "执行构建", &decision, &trace_with_done(false))
+            .summarize(&persona(), "执行构建", &decision, &trace_with_done(false), &TurnIdentity::default())
             .await
             .unwrap();
         assert!(fail_reply.contains("任务执行失败"), "{fail_reply}");
@@ -4005,7 +4860,7 @@ mod tests {
         let decision = exec_decision();
         // 没有 done / cancelled：状态未知，不能编一个「已完成」出来
         let (reply, _usage) = orch
-            .summarize(&persona(), "执行构建", &decision, &ExecutionTrace::default())
+            .summarize(&persona(), "执行构建", &decision, &ExecutionTrace::default(), &TurnIdentity::default())
             .await
             .unwrap();
         assert!(reply.contains("任务状态未知"), "{reply}");
@@ -4552,7 +5407,7 @@ mod tests {
         )];
 
         let (reply, _usage) = orch
-            .summarize_internal(&persona(), "端口是多少", &decision, &results)
+            .summarize_internal(&persona(), "端口是多少", &decision, &results, &TurnIdentity::default())
             .await
             .expect("RuleBased 下应降级为原始结果");
 
@@ -4576,6 +5431,7 @@ mod tests {
                 "q",
                 &decision,
                 &[("search_memory".to_string(), "x".to_string())],
+                &TurnIdentity::default(),
             )
             .await
             .unwrap_err();
@@ -5603,6 +6459,7 @@ mod tests {
             HOOK_ON_TURN_BEGIN,
             HookOutcome::Blocked {
                 reason: "你说话太快了，慢一点".into(),
+                silent: false,
             },
         )
         .await;
@@ -5633,6 +6490,7 @@ mod tests {
             HOOK_ON_TURN_BEGIN,
             HookOutcome::Blocked {
                 reason: String::new(),
+                silent: false,
             },
         )
         .await;
@@ -5691,6 +6549,7 @@ mod tests {
             HOOK_ON_LLM_REQUEST,
             HookOutcome::Blocked {
                 reason: "这个话题不适合我聊".into(),
+                silent: false,
             },
         )
         .await;
@@ -5850,6 +6709,7 @@ mod tests {
             HOOK_ON_LLM_RESPONSE,
             HookOutcome::Blocked {
                 reason: "这条回复包含不该说的内容".into(),
+                silent: false,
             },
         )
         .await;
@@ -5958,6 +6818,7 @@ mod tests {
             &[HOOK_ON_TURN_BEGIN, HOOK_ON_TURN_END],
             Script::Always(HookOutcome::Blocked {
                 reason: "拦了".into(),
+                silent: false,
             }),
         )
         .await;
@@ -6195,5 +7056,761 @@ mod tests {
             transport.call_count(HOOK_ON_TURN_BEGIN) >= 1,
             "至少调过一次"
         );
+    }
+
+    // =======================================================================
+    // v4 缺口 3：钩子 payload 里的身份信息
+    // =======================================================================
+
+    /// **三个钩子的 payload 都带 `ident`，且内容与调用方给的逐字一致。**
+    ///
+    /// 这条守的是「判定类插件真的能拿到判定输入」。`group-llm-guard`
+    /// 保留了一整套黑白名单逻辑，缺了 `ident` 它们全部变成死代码。
+    #[tokio::test]
+    async fn all_hooks_carry_identity_in_payload() {
+        let (transport, host) = scripted_host(
+            &[
+                HOOK_ON_TURN_BEGIN,
+                HOOK_ON_LLM_REQUEST,
+                HOOK_ON_LLM_RESPONSE,
+                HOOK_ON_TURN_END,
+            ],
+            Script::Always(HookOutcome::Continue),
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("回复")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let ident = TurnIdentity::session("qq:123456")
+            .with_sender("42")
+            .with_group("789")
+            .with_platform("qq");
+
+        let _ = orch
+            .handle_turn_with_ident(&persona(), &[], "你好", &ident)
+            .await
+            .unwrap();
+
+        for hook in [
+            HOOK_ON_TURN_BEGIN,
+            HOOK_ON_LLM_REQUEST,
+            HOOK_ON_LLM_RESPONSE,
+            HOOK_ON_TURN_END,
+        ] {
+            let p = transport
+                .last_payload(hook)
+                .unwrap_or_else(|| panic!("{hook} 应当被调过"));
+            let i = p
+                .get("ident")
+                .unwrap_or_else(|| panic!("{hook} 的 payload 缺 ident：{p}"));
+            assert_eq!(i["sender_id"], "42", "{hook}: {p}");
+            assert_eq!(i["group_id"], "789", "{hook}: {p}");
+            assert_eq!(i["session_id"], "qq:123456", "{hook}: {p}");
+            assert_eq!(i["platform"], "qq", "{hook}: {p}");
+        }
+    }
+
+    /// **不传身份时 payload 里根本没有 `ident` 键。**
+    ///
+    /// # 为什么这条是兼容性核心
+    ///
+    /// v3 部署的宿主读 `payload["user_text"]`。若我们无条件塞一个空的
+    /// `ident: {}`，那个键会出现在每一帧里 —— 对不认识它的宿主无害，
+    /// 但对「按 payload 的键集合做断言」的测试/插件是有害的（他们会
+    /// 看到一个新键）。整键缺席才是逐字兼容。
+    #[tokio::test]
+    async fn payload_omits_ident_when_unknown() {
+        let (transport, host) = scripted_host(
+            &[HOOK_ON_TURN_BEGIN, HOOK_ON_LLM_REQUEST],
+            Script::Always(HookOutcome::Continue),
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("回复")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        // 老入口：完全不提身份
+        let _ = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+
+        for hook in [HOOK_ON_TURN_BEGIN, HOOK_ON_LLM_REQUEST] {
+            let p = transport.last_payload(hook).unwrap();
+            assert!(
+                p.get("ident").is_none(),
+                "{hook} 在不知道身份时不该有 ident 键：{p}"
+            );
+        }
+    }
+
+    /// 空串 / 纯空白的身份字段被归一成「缺席」，而不是空字符串。
+    ///
+    /// 适配器传 `user_id: ""` 是常态。原样透传会让「按用户白名单」类
+    /// 逻辑把所有这种消息归成同一个空用户 —— 那不是「不知道」，是
+    /// 「它们都是同一个人」。
+    #[tokio::test]
+    async fn blank_identity_fields_are_normalized_away() {
+        let (transport, host) =
+            scripted_host(&[HOOK_ON_TURN_BEGIN], Script::Always(HookOutcome::Continue)).await;
+        let llm = MockLlm::start(vec![direct_reply_json("回复")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let ident = TurnIdentity::default()
+            .with_sender("   ")
+            .with_group("")
+            .with_platform("");
+
+        let _ = orch
+            .handle_turn_with_ident(&persona(), &[], "你好", &ident)
+            .await
+            .unwrap();
+
+        let p = transport.last_payload(HOOK_ON_TURN_BEGIN).unwrap();
+        assert!(
+            p.get("ident").is_none(),
+            "全空白的身份必须整键缺席：{p}"
+        );
+    }
+
+    /// 只给 `sender_id` 时，`ident` 里只出现这一个键（不补空串兄弟键）。
+    #[tokio::test]
+    async fn partial_identity_only_emits_known_keys() {
+        let (transport, host) =
+            scripted_host(&[HOOK_ON_TURN_BEGIN], Script::Always(HookOutcome::Continue)).await;
+        let llm = MockLlm::start(vec![direct_reply_json("回复")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let ident = TurnIdentity::default().with_sender("42");
+        let _ = orch
+            .handle_turn_with_ident(&persona(), &[], "你好", &ident)
+            .await
+            .unwrap();
+
+        let p = transport.last_payload(HOOK_ON_TURN_BEGIN).unwrap();
+        let i = &p["ident"];
+        assert_eq!(i["sender_id"], "42");
+        assert!(i.get("group_id").is_none(), "不知道群就不该有键：{i}");
+        assert!(i.get("session_id").is_none(), "{i}");
+        assert!(i.get("platform").is_none(), "{i}");
+    }
+
+    /// `on_turn_end` 的 `spoken` 字段：正常轮是 `true`。
+    #[tokio::test]
+    async fn turn_end_reports_spoken_true_on_normal_turn() {
+        let (transport, host) = scripted_host(
+            &[HOOK_ON_TURN_END],
+            Script::Always(HookOutcome::Continue),
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("说完了")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let _ = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+        let p = transport.last_payload(HOOK_ON_TURN_END).unwrap();
+        assert_eq!(p["spoken"], true, "正常轮应当 spoken=true: {p}");
+        assert_eq!(p["reply"], "说完了");
+    }
+
+    // =======================================================================
+    // v4 缺口 2：静默拦截（Blocked { silent: true }）
+    // =======================================================================
+
+    /// **`silent: true` 的拦下：不调 LLM、不产生回复、`spoken == false`。**
+    ///
+    /// 这条是「静默」在编排器层的唯一判据。`ignore-user` /
+    /// `group-llm-guard` / `cmd-guard` 三个插件的共同需求就是它：
+    /// 拦下但一个字都不发。
+    #[tokio::test]
+    async fn silent_block_speaks_nothing() {
+        let (_t, host) = host_always(
+            HOOK_ON_TURN_BEGIN,
+            HookOutcome::Blocked {
+                reason: "不想理他".into(),
+                silent: true,
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("不该被调用")]).await;
+        let ex = MockExecutor::accepting();
+
+        let orch = Orchestrator::new(llm.client(), ex.clone(), OrchestratorConfig::default())
+            .with_hooks(HookDispatcher::new(host));
+
+        let out = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+
+        assert_eq!(llm.calls(), 0, "静默也必须省掉 LLM 调用");
+        assert_eq!(ex.submit_count(), 0, "更不该下发任务");
+        assert_eq!(out.reply, "", "静默轮不许有回复文本（原因只进日志）");
+        assert!(!out.spoken, "spoken 必须是 false —— 上层据此不发消息");
+        assert!(!out.executed);
+        assert!(out.usage.prompt_tokens == 0);
+    }
+
+    /// **静默时 sink 一次都不被调用** —— 这是「适配器真的没收到消息」的直接证据。
+    ///
+    /// # 为什么必须有这条
+    ///
+    /// 「静默」在编排器内部的表达（`spoken: false`）与「流式调用方真的
+    /// 没收到字节」是两件事。中间任何一层顺手写 `sink("")` 或
+    /// `sink(reason)` 都会让静默失效，而 `spoken` 仍然是 false ——
+    /// 那种 bug 只有数 sink 的调用次数才能抓到。
+    #[tokio::test]
+    async fn silent_block_never_calls_sink() {
+        let (_t, host) = host_always(
+            HOOK_ON_TURN_BEGIN,
+            HookOutcome::Blocked {
+                reason: "静默".into(),
+                silent: true,
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("x")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let mut chunks: Vec<String> = Vec::new();
+        let out = orch
+            .handle_turn_streaming(&persona(), &[], "你好", &mut |d: &str| {
+                chunks.push(d.to_string())
+            })
+            .await
+            .unwrap();
+
+        assert!(chunks.is_empty(), "静默轮 sink 一次都不该被调，实际 {chunks:?}");
+        assert!(!out.spoken);
+        assert_eq!(out.reply, "");
+    }
+
+    /// 不静默时照旧把原因发给用户 —— `silent` 缺省是 `false`，兼容性靠它。
+    #[tokio::test]
+    async fn non_silent_block_still_speaks_reason() {
+        let (_t, host) = host_always(
+            HOOK_ON_TURN_BEGIN,
+            HookOutcome::Blocked {
+                reason: "限流了".into(),
+                silent: false,
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("x")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let mut chunks: Vec<String> = Vec::new();
+        let out = orch
+            .handle_turn_streaming(&persona(), &[], "你好", &mut |d: &str| {
+                chunks.push(d.to_string())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(out.reply, "限流了");
+        assert!(out.spoken, "非静默的拦下仍然要把话说出去");
+        assert_eq!(chunks, vec!["限流了".to_string()], "sink 要收到那句原因");
+    }
+
+    /// `on_llm_request` 的静默：连 decide 都不调，整轮无声。
+    #[tokio::test]
+    async fn silent_block_from_llm_request_speaks_nothing() {
+        let (_t, host) = host_always(
+            HOOK_ON_LLM_REQUEST,
+            HookOutcome::Blocked {
+                reason: "这个话题我不接".into(),
+                silent: true,
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("不该被调用")]).await;
+        let ex = MockExecutor::accepting();
+
+        let orch = Orchestrator::new(llm.client(), ex.clone(), OrchestratorConfig::default())
+            .with_hooks(HookDispatcher::new(host));
+
+        let out = orch.handle_turn(&persona(), &[], "聊点别的").await.unwrap();
+
+        assert_eq!(llm.calls(), 0, "拦在 request 阶段就不该有模型调用");
+        assert_eq!(ex.submit_count(), 0);
+        assert_eq!(out.reply, "");
+        assert!(!out.spoken);
+    }
+
+    /// `on_llm_response` 的静默：模型已经答了，但那句话不许发出去。
+    ///
+    /// # 这条与 `on_turn_begin` 的静默为什么不同
+    ///
+    /// 到达 `on_llm_response` 时 LLM 已经跑完了（钱花了）。静默在这里
+    /// 的意义是**别把内容发出去** —— 比如模型说出了不该说的东西，
+    /// 而宿主的选择是「整条丢掉」而不是「换成一句提示」。
+    #[tokio::test]
+    async fn silent_block_from_llm_response_drops_the_reply() {
+        let (_t, host) = host_always(
+            HOOK_ON_LLM_RESPONSE,
+            HookOutcome::Blocked {
+                reason: "内容不合适".into(),
+                silent: true,
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("原始回复")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let mut chunks: Vec<String> = Vec::new();
+        let out = orch
+            .handle_turn_streaming(&persona(), &[], "你好", &mut |d: &str| {
+                chunks.push(d.to_string())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(out.reply, "", "静默必须把模型的话丢掉");
+        assert!(!out.spoken);
+        assert!(chunks.is_empty(), "sink 不该收到任何内容：{chunks:?}");
+    }
+
+    /// 静默轮**仍然**要收到 `on_turn_end`，且 `spoken=false`。
+    ///
+    /// 宿主的统计不能漏掉被静默的轮次 —— 否则「这个插件拦了多少条」
+    /// 永远是 0，而那正是它最该报的数。
+    #[tokio::test]
+    async fn silent_turn_still_fires_turn_end() {
+        let (transport, host) = scripted_host(
+            &[HOOK_ON_TURN_BEGIN, HOOK_ON_TURN_END],
+            Script::Always(HookOutcome::Blocked {
+                reason: "静默".into(),
+                silent: true,
+            }),
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("x")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let out = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+        assert!(!out.spoken);
+        assert_eq!(transport.call_count(HOOK_ON_TURN_END), 1, "静默轮要有 end 通知");
+        let p = transport.last_payload(HOOK_ON_TURN_END).unwrap();
+        assert_eq!(p["spoken"], false, "end 的 payload 要如实说没说话：{p}");
+        assert_eq!(p["reply"], "", "静默轮的 reply 必须是空串：{p}");
+    }
+
+    // =======================================================================
+    // v4 缺口 1：on_llm_request 的模型参数覆盖
+    // =======================================================================
+
+    /// **`model` 覆盖真的到达 HTTP 请求体。**
+    ///
+    /// # 这条是本次改造的核心断言
+    ///
+    /// `cascade-router` / `model-switch` 两个插件的全部价值就是「这一轮
+    /// 换个小模型」。它们能算出该用哪个模型，唯一缺的是通道。
+    /// 只看「钩子被调了」证明不了任何事 —— 改写结果被丢掉是最容易犯的错，
+    /// 所以这里直接读 MockLlm 收到的请求体。
+    #[tokio::test]
+    async fn model_override_reaches_the_request_body() {
+        let (_t, host) = host_always(
+            HOOK_ON_LLM_REQUEST,
+            HookOutcome::Modified {
+                payload: serde_json::json!({ "model": "small-model" }),
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("好")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let _ = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+
+        assert_eq!(llm.calls(), 1, "应当调一次模型");
+        // MockLlm 记的是原始 HTTP 请求，模型名在请求体里。
+        // 这里拿到的是「请求体 JSON 里的 model 字段」。
+        let body = llm.last_model().expect("应当能取到请求体里的 model");
+        assert_eq!(body, "small-model", "覆盖值必须到达请求体");
+    }
+
+    /// **覆盖只影响这一轮，下一轮回到配置里的模型。**
+    ///
+    /// # 为什么这条必须单独测
+    ///
+    /// 用「改全局配置再改回来」实现覆盖的话，这条测试会失败 —— 因为
+    /// 改回来的时机、并发、panic 都会让它不可靠。用参数传递天然满足它。
+    #[tokio::test]
+    async fn model_override_does_not_leak_to_next_turn() {
+        let (transport, host) = scripted_host(
+            &[HOOK_ON_LLM_REQUEST],
+            Script::Seq(vec![
+                HookOutcome::Modified {
+                    payload: serde_json::json!({ "model": "small-model" }),
+                },
+                HookOutcome::Continue,
+            ]),
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("好")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let _ = orch.handle_turn(&persona(), &[], "第一句").await.unwrap();
+        assert_eq!(llm.last_model().as_deref(), Some("small-model"));
+
+        let _ = orch.handle_turn(&persona(), &[], "第二句").await.unwrap();
+        assert_eq!(
+            llm.last_model().as_deref(),
+            Some("mock"),
+            "第二轮必须回到配置里的模型，覆盖不许泄漏"
+        );
+
+        // 钩子确实被调了两次（第一次改写、第二次放行）
+        assert_eq!(transport.call_count(HOOK_ON_LLM_REQUEST), 2);
+    }
+
+    /// `temperature` / `max_tokens` 覆盖同样到达请求体。
+    #[tokio::test]
+    async fn temperature_and_max_tokens_overrides_reach_the_body() {
+        let (_t, host) = host_always(
+            HOOK_ON_LLM_REQUEST,
+            HookOutcome::Modified {
+                payload: serde_json::json!({ "temperature": 0.9, "max_tokens": 64 }),
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("好")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let _ = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+        let (t, m) = llm.last_sampling().expect("请求体里应当有采样参数");
+        assert!((t - 0.9).abs() < 1e-6, "温度要到位：{t}");
+        assert_eq!(m, Some(64), "max_tokens 要到位");
+    }
+
+    /// `system_append` 真的拼进了 system 消息。
+    #[tokio::test]
+    async fn system_append_reaches_the_prompt() {
+        let (_t, host) = host_always(
+            HOOK_ON_LLM_REQUEST,
+            HookOutcome::Modified {
+                payload: serde_json::json!({ "system_append": "【回答要短】" }),
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("好")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let _ = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+        let body = llm.last_body().expect("应当有请求体");
+        assert!(
+            body.contains("【回答要短】"),
+            "system_append 必须出现在请求体里：{body}"
+        );
+    }
+
+    /// **只用 `messages` 的老宿主：行为与改造前逐字一致。**
+    ///
+    /// 这是 v3 兼容性的落点。老宿主回 `Modified { messages }` 时，
+    /// messages 被替换、模型与采样参数**一点没变**。
+    #[tokio::test]
+    async fn legacy_messages_only_rewrite_keeps_original_model() {
+        let rewritten = serde_json::json!([
+            {"role": "system", "content": "改写后的系统提示"},
+            {"role": "user", "content": "改写后的用户输入"},
+        ]);
+        let (_t, host) = host_always(
+            HOOK_ON_LLM_REQUEST,
+            HookOutcome::Modified {
+                payload: serde_json::json!({ "messages": rewritten }),
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("好")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let _ = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+
+        assert_eq!(
+            llm.last_model().as_deref(),
+            Some("mock"),
+            "没给 model 就必须用配置里的"
+        );
+        let (t, m) = llm.last_sampling().unwrap();
+        assert!((t - 0.2).abs() < 1e-6, "温度必须是客户端配置的 0.2：{t}");
+        assert_eq!(m, None, "max_tokens 应当保持未设置");
+        let body = llm.last_body().unwrap();
+        assert!(body.contains("改写后的系统提示"), "{body}");
+    }
+
+    /// 类型错误的覆盖值被**静默忽略**，整轮照常跑完。
+    ///
+    /// # 为什么是忽略而不是报错
+    ///
+    /// 钩子是第三方代码。它把 `model` 写成数字（`{"model": 42}`）时，
+    /// 正确的反应是「当作没给」，而不是让整轮对话失败 —— 用户问的那句话
+    /// 跟插件的 bug 没关系。
+    #[tokio::test]
+    async fn wrongly_typed_overrides_are_ignored() {
+        let (_t, host) = host_always(
+            HOOK_ON_LLM_REQUEST,
+            HookOutcome::Modified {
+                payload: serde_json::json!({
+                    "model": 42,
+                    "temperature": "hot",
+                    "max_tokens": "many",
+                    "system_append": 3,
+                }),
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("照常")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let out = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+        assert_eq!(out.reply, "照常", "类型错的覆盖不该让整轮失败");
+        assert_eq!(llm.last_model().as_deref(), Some("mock"));
+        let (t, m) = llm.last_sampling().unwrap();
+        assert!((t - 0.2).abs() < 1e-6);
+        assert_eq!(m, None);
+    }
+
+    /// `model` 空串 / 纯空白 → 当作没给（不是「换成空模型名」）。
+    ///
+    /// 空模型名会让上游 400，而错误信息里完全看不出是钩子干的。
+    #[tokio::test]
+    async fn blank_model_override_is_ignored() {
+        for blank in ["", "   "] {
+            let (_t, host) = host_always(
+                HOOK_ON_LLM_REQUEST,
+                HookOutcome::Modified {
+                    payload: serde_json::json!({ "model": blank }),
+                },
+            )
+            .await;
+            let llm = MockLlm::start(vec![direct_reply_json("好")]).await;
+            let orch = Orchestrator::new(
+                llm.client(),
+                MockExecutor::accepting(),
+                OrchestratorConfig::default(),
+            )
+            .with_hooks(HookDispatcher::new(host));
+
+            let _ = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+            assert_eq!(
+                llm.last_model().as_deref(),
+                Some("mock"),
+                "空白模型名（{blank:?}）必须被忽略"
+            );
+        }
+    }
+
+    /// 超范围温度被**夹紧**到 `[0, 2]`，而不是原样透传。
+    ///
+    /// 上游对超范围温度的处理各异（有的 400、有的静默截断），夹紧是
+    /// 唯一可预测的行为。
+    #[tokio::test]
+    async fn out_of_range_temperature_is_clamped() {
+        // 高于上限
+        let (_t, host) = host_always(
+            HOOK_ON_LLM_REQUEST,
+            HookOutcome::Modified {
+                payload: serde_json::json!({ "temperature": 9.5 }),
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("好")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+        let _ = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+        let (t, _) = llm.last_sampling().unwrap();
+        assert!((t - 2.0).abs() < 1e-6, "高于 2 要夹到 2，实际 {t}");
+
+        // 低于下限
+        let (_t2, host2) = host_always(
+            HOOK_ON_LLM_REQUEST,
+            HookOutcome::Modified {
+                payload: serde_json::json!({ "temperature": -3.0 }),
+            },
+        )
+        .await;
+        let llm2 = MockLlm::start(vec![direct_reply_json("好")]).await;
+        let orch2 = Orchestrator::new(
+            llm2.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host2));
+        let _ = orch2.handle_turn(&persona(), &[], "你好").await.unwrap();
+        let (t2, _) = llm2.last_sampling().unwrap();
+        assert!((t2 - 0.0).abs() < 1e-6, "低于 0 要夹到 0，实际 {t2}");
+    }
+
+    /// `max_tokens: 0` 被忽略（0 在上游语义是「不许输出」）。
+    #[tokio::test]
+    async fn zero_max_tokens_is_ignored() {
+        let (_t, host) = host_always(
+            HOOK_ON_LLM_REQUEST,
+            HookOutcome::Modified {
+                payload: serde_json::json!({ "max_tokens": 0 }),
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("好")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let _ = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+        let (_, m) = llm.last_sampling().unwrap();
+        assert_eq!(m, None, "max_tokens=0 必须被忽略");
+    }
+
+    /// 空 `system_append` 等于没给 —— 提示词逐字不变。
+    #[tokio::test]
+    async fn blank_system_append_changes_nothing() {
+        let (_t, host) = host_always(
+            HOOK_ON_LLM_REQUEST,
+            HookOutcome::Modified {
+                payload: serde_json::json!({ "system_append": "   " }),
+            },
+        )
+        .await;
+        let llm = MockLlm::start(vec![direct_reply_json("好")]).await;
+        let orch = Orchestrator::new(
+            llm.client(),
+            MockExecutor::accepting(),
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(HookDispatcher::new(host));
+
+        let _ = orch.handle_turn(&persona(), &[], "你好").await.unwrap();
+        let body = llm.last_body().unwrap();
+        // 纯空白不该变成一段「三个空格」的 system 消息
+        assert!(
+            !body.contains(r#""content":"   ""#),
+            "空白 system_append 不该进提示词：{body}"
+        );
+    }
+
+    /// 同一轮里 `decide` 与 `summarize` 两次调用都拿到覆盖值。
+    ///
+    /// # 为什么这条重要
+    ///
+    /// `cascade-router` 的用法是「用小模型判定、用大模型总结」——
+    /// 它靠 `stage` 分辨两次调用。若覆盖只在 `decide` 生效，
+    /// 那个插件的另一半功能就是死的。
+    #[tokio::test]
+    async fn overrides_apply_to_summarize_stage_too() {
+        // 用执行路径（needs_execution=true）逼出一次 summarize。
+        let (transport, host) = scripted_host(
+            &[HOOK_ON_LLM_REQUEST],
+            Script::Always(HookOutcome::Modified {
+                payload: serde_json::json!({ "model": "routed-model" }),
+            }),
+        )
+        .await;
+
+        let ex = MockExecutor::accepting_auto_done();
+        let llm = MockLlm::start(vec![
+            decision_json(&exec_decision()),
+            "总结完了".to_string(),
+        ])
+        .await;
+
+        let orch = Orchestrator::new(llm.client(), ex, OrchestratorConfig::default())
+            .with_hooks(HookDispatcher::new(host));
+
+        let _ = orch.handle_turn(&persona(), &[], "跑个命令").await.unwrap();
+
+        // 两次调用（decide + summarize）都要用 routed-model
+        let models = llm.all_models();
+        assert!(models.len() >= 2, "应当有 decide + summarize 两次调用");
+        for m in &models {
+            assert_eq!(m, "routed-model", "每一次调用都要带覆盖值：{models:?}");
+        }
+        // 两次钩子调用都带 stage，且一个 decide 一个 summarize
+        let stages: Vec<String> = transport
+            .sent()
+            .into_iter()
+            .filter_map(|f| match f {
+                jarvis_proto::plugin::PluginFrame::HookCall(c)
+                    if c.hook == HOOK_ON_LLM_REQUEST =>
+                {
+                    Some(c.payload["stage"].as_str().unwrap_or("").to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(stages.contains(&"decide".to_string()), "{stages:?}");
+        assert!(stages.contains(&"summarize".to_string()), "{stages:?}");
     }
 }

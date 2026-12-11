@@ -380,6 +380,29 @@ impl BrainHandle {
         crate::server_mode::run_turn(&self.deps, &entry, system_prompt, text, audio).await
     }
 
+    /// 带身份信息的一轮（`/v1/chat` 与 stdio 帧走这条）。
+    ///
+    /// 身份最终出现在钩子的 `ident` 里 —— 按群 / 按用户判定的插件靠它。
+    pub(crate) async fn chat_turn_with_ident(
+        &self,
+        session_id: &str,
+        system_prompt: Option<&str>,
+        text: &str,
+        audio: Vec<jarvis_brain::AudioInput>,
+        ident: jarvis_brain::TurnIdentity,
+    ) -> jarvis_brain::Result<TurnResult> {
+        let entry = self.sessions.get_or_create(session_id);
+        crate::server_mode::run_turn_with_ident(
+            &self.deps,
+            &entry,
+            system_prompt,
+            text,
+            audio,
+            ident,
+        )
+        .await
+    }
+
     /// 健康信息（唯一口径，见 [`HealthInfo`]）。
     pub async fn health(&self) -> HealthInfo {
         let d = &self.deps;

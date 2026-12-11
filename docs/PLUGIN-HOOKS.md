@@ -14,15 +14,69 @@ AstrBot 有 24 个钩子点。归并的依据不是「名字像不像」，而�
 
 | 这里的钩子 | 覆盖 AstrBot 的哪些点 | 能做什么 |
 |---|---|---|
-| `on_turn_begin` | 收到消息、预处理、是否响应、限流、唤醒词 | 改写用户输入 / 拦下整轮 |
-| `on_llm_request` | 请求前改上下文、注入人格、拼工具说明、改模型参数 | 改写 messages / 拦下这次调用 |
-| `on_llm_response` | 拿到回复后改写、过滤、补格式、算 token | 改写回复 / 用原因替换回复 |
+| `on_turn_begin` | 收到消息、预处理、是否响应、限流、唤醒词 | 改写用户输入 / 拦下整轮（可静默） |
+| `on_llm_request` | 请求前改上下文、注入人格、拼工具说明、改模型参数 | 改写 messages / **改本轮模型参数** / 拦下这次调用（可静默） |
+| `on_llm_response` | 拿到回复后改写、过滤、补格式、算 token | 改写回复 / 用原因替换回复 / **静默丢弃** |
 | `on_turn_end` | 发送后统计、写历史、清理会话状态、失败回调 | 只通知（旁路） |
 
 那 20 个没被单独建模的钩子，做的事全都落在这 4 个时机里的某一个上。做成 24 个帧
 只是让宿主多写 24 个 `match` 分支，而每个分支能拿到的数据一模一样。
 
 ---
+
+## 每个 payload 都带身份：`ident`
+
+**v4 起，四个钩子的 payload 都有一个可选的 `ident` 对象**：
+
+```json
+{
+  "user_text": "帮我查天气",
+  "ident": {
+    "sender_id":  "42",
+    "group_id":   "789",
+    "session_id": "qq:123456",
+    "platform":   "qq"
+  }
+}
+```
+
+| 字段 | 类型 | 含义 | 拿不到时 |
+|---|---|---|---|
+| `sender_id` | string | 发送方 id（QQ 号 / Telegram user id / …） | 键缺席 |
+| `group_id` | string | 群 / 频道 id。**私聊时键缺席** | 键缺席 |
+| `session_id` | string | 适配器侧的稳定会话 id | 键缺席 |
+| `platform` | string | 平台标识（`qq` / `telegram` / `cli`） | 键缺席 |
+
+### 三条硬规则
+
+1. **键只在有值时出现。** 不知道 `sender_id` 就不写这个键，而不是写 `""`。
+   「不知道是谁」与「sender_id 是空字符串」在判定逻辑里必须能区分 ——
+   后者会让所有没填 `user_id` 的适配器消息被归成同一个「空用户」。
+
+2. **`group_id` 缺席 ≠ 私聊。** 缺席只表示「不知道」。想区分私聊与群，看
+   适配器有没有报 `group_id`；`sender_id` 与 `group_id` 相等才是「私聊」。
+
+3. **全空时整个 `ident` 键都不出现。** 那时 payload 与 v3 逐字相同。
+
+### ⚠️ `group_id` 在现有协议里**不存在**
+
+三个入口（`/v1/chat`、stdio `ChatRequest` 帧、OpenAI 兼容 `/v1/chat/completions`）
+的请求体里都**没有**群 id 字段：
+
+| 入口 | `sender_id` | `platform` | `group_id` |
+|---|---|---|---|
+| `/v1/chat` | `user_id` | `platform` | — 无此字段 |
+| stdio 帧 | `user_id` | `platform` | — 无此字段 |
+| OpenAI 兼容 | `user` | `metadata.platform`（非标准扩展） | — 无此字段 |
+
+`session_id` 的形状（`qq:123456`）**无法**区分「私聊对方」与「群号」——
+内核不猜，一律留 `None`。
+
+**要让 `group_id` 有值，得由适配器在请求里显式传**（需要扩协议，不是当前状态）。
+在此之前，按群判定的插件应当把 `group_id` 缺席当作「不知道」并走保守分支。
+
+---
+
 
 ## 传输
 
@@ -125,7 +179,41 @@ payload 字段」猜：
 |---|---|---|
 | `continue` | — | 不改，放行 |
 | `modified` | `payload` | 改了内容，形状按钩子而定（见下） |
-| `blocked` | `reason` | 拦下。`reason` **会直接给用户看**，所以写人话，不要堆栈 |
+| `blocked` | `reason` + 可选 `silent` | 拦下。`reason` **会直接给用户看**，所以写人话，不要堆栈 |
+
+#### `blocked.silent`：拦下但一个字都不发
+
+```json
+{
+  "decision": "blocked",
+  "reason": "该用户已被屏蔽",
+  "silent": true
+}
+```
+
+| `silent` | 用户看到什么 |
+|---|---|
+| 缺省 / `false` | `reason` 那句文本（`reason` 为空时是 `（本轮已被拦下）`） |
+| `true` | **什么都没有** —— 不调 LLM、不产生回复、适配器不发送任何消息 |
+
+`silent: true` 时 `reason` **只进日志**与 `on_turn_end` 的 payload，绝不发给用户。
+这是三类插件的共同需求：
+
+* `ignore-user`：对某人完全静默（回一句「已忽略」等于告诉他被拉黑了）；
+* `group-llm-guard`：某些群里 AI 根本不该参与；
+* `cmd-guard`：命令消息不该插话。
+
+**语义边界（重要）**：`silent` 只影响「发不发」这一个动作。被静默的一轮仍然
+* 计一次 turn（`Stats` 里能看到）；
+* 收到 `on_turn_end`（`spoken: false`）；
+* 在 `/v1/chat` 的响应里带 `spoken: false`，在 stdio 帧里带 `silent: true`。
+
+`silent` 不能用来「跳过错误处理」：`BrainError::Guard` 之外的真故障（网络、
+上游 500）照旧是错误，不会因为 `silent` 变成静默成功。
+
+**向后兼容**：v3 宿主不发 `silent` 字段，缺省 `false` → 行为与改造前**逐字相同**。
+「`reason` 为空」在 v3 的语义是「帮我回一句中性文案」，**不是**静默 ——
+靠空 `reason` 推静默会静默破坏所有现存宿主。
 
 ### `ToolList` / `ToolListOk` —— 工具清单
 
@@ -248,6 +336,45 @@ schema 想直接复用。别写成 `null`：模型会理解成「参数形状未
 - `messages` 是空数组 → **忽略这次改写**，保留原提示词。空 messages 会让上游 400，
   而错误信息里看不到「是钩子清空的」。
 
+#### 本轮模型参数覆盖（v4）
+
+`modified` 的 payload 还可以带四个**可选**字段，它们**真的影响这一轮的 LLM 请求**：
+
+```json
+{
+  "payload": {
+    "model":         "gpt-4o-mini",
+    "temperature":   0.9,
+    "max_tokens":    512,
+    "system_append": "【回答要短】"
+  }
+}
+```
+
+| 字段 | 类型 | 作用 | 非法时 |
+|---|---|---|---|
+| `model` | string | 这一轮换模型 | 空串 / 纯空白 / 非字符串 → 忽略（用配置里的） |
+| `temperature` | number | 这一轮换采样温度 | 非数字 / NaN / inf → 忽略；超 `[0,2]` → **夹紧**到边界 |
+| `max_tokens` | integer | 这一轮换输出上限 | 非正整数 → 忽略 |
+| `system_append` | string | 追加到**第一条 system 消息**末尾（换行分隔；没有 system 消息时插一条新的） | 空串 / 纯空白 / 非字符串 → 忽略 |
+
+四个字段**互不依赖**：可以只给 `model`（`model-switch` 类插件）、只给
+`system_append`（注入格式要求），也可以和 `messages` 一起给。
+
+**作用域：只影响这一轮。** 覆盖值作为参数一路传到请求体，**不碰全局配置**
+（`LlmSettings`）。所以：
+
+* 这一轮结束后，下一次调用读到的仍是配置里的模型；
+* 多个会话并发时互不干扰（没有共享状态）；
+* 进程崩溃也不会留下「全局被改成小模型」的后遗症。
+
+> 为什么不用「改全局再改回来」：那样会破坏上面三条中的每一条，而且中途
+> 任何 panic / 超时都会让模型永久停在被覆盖的状态。
+
+**哪些后端支持覆盖？** `LlmClient`（即 `llm-openai` 插件）完整支持。
+只实现了 `chat` 的第三方 / 本地后端会**忽略**覆盖值并照常回答 ——
+这是刻意的降级：功能不可用的表现是「用了配置里的模型」，而不是整轮报错。
+
 `blocked` 时那个位置的模型调用被跳过，走该位置原有的降级路径（`decide` 时直接回
 `reason`；两个 `summarize` 时退回执行记录 / 原始工具结果）。
 
@@ -270,6 +397,10 @@ schema 想直接复用。别写成 `null`：模型会理解成「参数形状未
 可实现的语义就是「别把这段发出去」；完全静默（空回复）会让用户以为被无视。所以
 把原因交给他，至少让他知道发生了什么。
 
+**`blocked` + `silent: true` 时**：这条回复**整条丢弃**，这一轮没有任何输出。
+与上面的「换成一句提示」相反 —— 用于「模型说了不该说的东西，宿主的选择是
+完全不作声」。
+
 > **流式回复的边界**：真流式（模型边生成边吐字）的增量**不过**这个钩子 ——
 > 逐字改写会让用户看到文字不断被替换，比不改写更糟。代价是「流式回复不受
 > `on_llm_response` 影响」。
@@ -279,10 +410,19 @@ schema 想直接复用。别写成 `null`：模型会理解成「参数形状未
 **何时**：一轮结束，回复已定稿。等价于 AstrBot 的 `after_message_sent`。
 
 ```json
-{"reply": "最终回复", "executed": true, "task_id": "task-abc-123"}
+{"reply": "最终回复", "executed": true, "task_id": "task-abc-123", "spoken": true}
 ```
 
-`task_id` 在 `executed=false` 时是 `null`。
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `reply` | string | 最终回复文本。被静默的一轮是**空串** |
+| `executed` | bool | 有没有走执行部 |
+| `task_id` | string \| null | 执行了才有；`executed=false` 时是 `null` |
+| `spoken` | bool | **这一轮到底有没有把话说出去** |
+
+`spoken` 与 `reply.is_empty()` 的区别：空回复在既有语义里也可能是「模型说了个
+空串」（那是异常）。`spoken: false` 明确表示「钩子要求静默，所以什么都没发」。
+静默轮**也会**收到 `on_turn_end`，宿主统计不能漏掉它。
 
 **返回值被忽略** —— 这个时机是**纯旁路**。回复已经交出去了（流式里已经吐出去了），
 此时改写它没有任何人能收到。该做的是「记一笔」：统计、写历史、清理会话状态。
@@ -308,6 +448,18 @@ on_turn_end
 ```
 
 只发**宿主声明过**的钩子的帧。没声明的时机一个字节都不发。
+
+**拦下 / 静默时会发生什么**：
+
+| 时机 | `blocked` | `blocked` + `silent` |
+|---|---|---|
+| `on_turn_begin` | 回 `reason`，跳过整个流程 | 什么都不发，`on_turn_end` 收到 `spoken:false` |
+| `on_llm_request`（`decide`） | 回 `reason`，跳过后续 | 什么都不发 |
+| `on_llm_request`（`summarize*`） | 该次汇总退回降级文本 | 该次汇总不产出文本，整轮静默 |
+| `on_llm_response` | 用 `reason` 替换回复 | 丢弃回复，整轮静默 |
+
+`decide` 被拦下时仍然**不调模型**（`decide` 就是那次模型调用），所以
+「拦下」= 「省掉整轮模型调用」这件事在所有 `silent` 组合下都成立。
 
 ---
 
@@ -356,6 +508,31 @@ on_turn_end
 | 1 | `Hello` / `Ready` / `Chat` / `ChatOk` / `ChatErr` / `Bye` | — |
 | 2 | `ChatChunk` / `ChatDone`（流式） | 回 `ChatOk`，失去逐字效果 |
 | 3 | 钩子 4 帧 + 工具 4 帧 | 钩子表为空，正常跑 |
+| 4（不升协议号） | 纯 payload 扩展：`ident` / `model` / `temperature` / `max_tokens` / `system_append` / `Blocked.silent` / `on_turn_end.spoken` | 老宿主忽略新键，行为逐字不变 |
+
+### v4 为什么**不**升 `PROTOCOL_VERSION`
+
+版本号的作用是让**帧结构**的不匹配在握手期就暴露。v4 改的全部是
+`payload: Value` 里的可选键，以及 `Blocked` 上的一个带 `#[serde(default)]`
+的布尔 —— 帧的变体集合、`request_id` 配对规则、`is_final` 判定都没变。
+
+- **老宿主 + 新决策部**：老宿主只读 `payload["user_text"]`，多出来的
+  `ident` 键被忽略；它回的 `blocked` 没有 `silent` 字段 → 缺省 `false`，
+  行为逐字不变。
+- **新宿主 + 老决策部**：新宿主发的 `silent` / `model` 等键被老决策部忽略
+  （老决策部的 `hook_llm_request` 只看 `messages`）。
+
+升版本号的代价是所有已部署宿主在握手期被拒 —— 而这次改动**不需要**
+那个代价。等到真的加了新帧变体（比如 `HookErr`）时再升。
+
+### v4 的三条兼容性保证（各有一条测试钉住）
+
+1. **不传身份 → payload 与 v3 逐字相同**（`ident` 整键缺席，不是空对象）。
+2. **只回 `messages` → 模型与采样参数一个都不变**（`model` / `temperature` /
+   `max_tokens` / `system_append` 都不出现时，`LlmCallOptions::is_empty()`
+   为真，走的是**改造前的那个函数**，连分支都不进）。
+3. **不发 `silent` → 拦下时照旧回 `reason`**；`reason` 为空时照旧回
+   `（本轮已被拦下）`。
 
 ---
 
@@ -411,10 +588,19 @@ def on_hook(hook, payload):
 
     - {"decision": "continue"}
     - {"decision": "modified", "payload": {...}}   # 形状按钩子而定
-    - {"decision": "blocked",  "reason": "..."}
+    - {"decision": "blocked",  "reason": "..."}    # 回一句原因
+    - {"decision": "blocked",  "reason": "...", "silent": True}  # 一个字都不发
+
+    payload.get("ident", {}) 里有 sender_id / group_id / session_id / platform。
+    键缺席表示「不知道」，不要当成空字符串。
     """
+    ident = payload.get("ident", {})
+
     if hook == "on_turn_begin":
         text = payload.get("user_text", "")
+        # 例：静默屏蔽某个用户（群里他说话 AI 完全不理）
+        if ident.get("sender_id") == "BLOCKED_USER_ID":
+            return {"decision": "blocked", "reason": "blocked", "silent": True}
         # 例：去掉唤醒词
         for wake in ("小助手", "hey jarvis"):
             if text.startswith(wake):
@@ -424,12 +610,21 @@ def on_hook(hook, payload):
 
     if hook == "on_llm_request":
         # payload["stage"] 是 decide / summarize / summarize_internal
-        # 注意 model 只看 decide 那次 —— 按需过滤
+        # payload["ident"] 里有 sender_id / group_id / session_id / platform（可能缺席）
+        #
+        # 例：连续追问时换个小模型（stage 过滤）
+        # return {"decision": "modified", "payload": {"model": "small-model"}}
+        #
+        # 例：追加一句格式要求（不碰 messages）
+        # return {"decision": "modified", "payload": {"system_append": "【回答要短】"}}
         return {"decision": "continue"}
 
     if hook == "on_llm_response":
         # 例：改写回复
         # return {"decision": "modified", "payload": {"text": payload["text"] + "。"}}
+        #
+        # 例：静默丢弃（这条回复一个字都不发）
+        # return {"decision": "blocked", "reason": "内容不合适", "silent": True}
         return {"decision": "continue"}
 
     return {"decision": "continue"}

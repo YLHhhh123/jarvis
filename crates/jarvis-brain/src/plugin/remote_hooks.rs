@@ -566,8 +566,21 @@ pub enum HookDecision {
     Continue,
     /// 改成新的 payload。
     Modified(serde_json::Value),
-    /// 拦下，带原因。
+    /// 拦下，带原因。原因**会作为回复交给用户**。
     Blocked(String),
+    /// 拦下，且要求**完全静默**：这一轮不产生任何回复。
+    ///
+    /// # 与 [`Self::Blocked`] 的区别就是「用户能不能看见」
+    ///
+    /// `Blocked` 是「我拦了，并且告诉他为什么」；`Silenced` 是「我拦了，
+    /// 当他没说过话」。两者都带一句原因 —— 但这里的原因**只进日志**，
+    /// 绝不变成回复。
+    ///
+    /// 为什么必须是独立变体而不是 `Blocked` 上的一个 bool：
+    /// 编排器的每个调用点都要在「回一句」和「什么都不回」之间分支。
+    /// 用 bool 的话，每个 `if blocked` 都会悄悄丢掉那一半语义（编译器
+    /// 不会提醒），而漏掉的表现是「本该静默的插件把原因广播到了群里」。
+    Silenced(String),
     /// 钩子出事了（超时 / 宿主死 / panic），已当放行处理。
     ///
     /// 带一句原因，只进日志 —— **不进给用户的回复**。
@@ -576,11 +589,20 @@ pub enum HookDecision {
 
 impl HookDecision {
     /// 这个决定是否要求「别调 LLM，直接回这段话」。
+    ///
+    /// `Silenced` 也返回 `Some`：那句原因仍然要能进日志与 `on_turn_end`。
+    /// 要不要**发给用户**由 [`Self::is_silent`] 决定 —— 判据分开，
+    /// 调用点就不可能只取其中一半。
     pub fn blocked_reason(&self) -> Option<&str> {
         match self {
-            HookDecision::Blocked(r) => Some(r.as_str()),
+            HookDecision::Blocked(r) | HookDecision::Silenced(r) => Some(r.as_str()),
             _ => None,
         }
+    }
+
+    /// 这个决定要求「一个字都别发」。
+    pub fn is_silent(&self) -> bool {
+        matches!(self, HookDecision::Silenced(_))
     }
 
     /// 改写后的 payload（只有 `Modified` 有）。
@@ -744,7 +766,9 @@ impl HookDispatcher {
         match outcome {
             Ok(Ok(HookOutcome::Continue)) => HookDecision::Continue,
             Ok(Ok(HookOutcome::Modified { payload })) => HookDecision::Modified(payload),
-            Ok(Ok(HookOutcome::Blocked { reason })) => HookDecision::Blocked(reason),
+            Ok(Ok(HookOutcome::Blocked { reason, silent })) => {
+                if silent { HookDecision::Silenced(reason) } else { HookDecision::Blocked(reason) }
+            }
             Ok(Err(e)) => {
                 let msg = e.to_string();
                 tracing::warn!(
@@ -1409,6 +1433,7 @@ mod tests {
             request_id: "hook-2".into(),
             outcome: HookOutcome::Blocked {
                 reason: "这条消息被限流了".into(),
+                silent: false,
             },
         }));
 
@@ -1756,6 +1781,7 @@ mod tests {
             request_id: "hook-4".into(),
             outcome: HookOutcome::Blocked {
                 reason: "不许说".into(),
+                silent: false,
             },
         }));
         let out = d.call(HOOK_ON_TURN_BEGIN, serde_json::json!({})).await;
@@ -1776,6 +1802,63 @@ mod tests {
         );
         // Failed 既不是拦下也不是改写 —— 它的语义是「当作没挂过」。
         assert_eq!(HookDecision::Failed("崩了".into()).blocked_reason(), None);
+    }
+
+    /// **`Silenced` 有原因但不是「给他看的原因」。**
+    ///
+    /// 这条守的是两个判据不能混：`blocked_reason()` 要能拿到日志用的文本，
+    /// 而 `is_silent()` 决定这段文本是否发给用户。若 `Silenced` 的
+    /// `blocked_reason()` 返回 `None`，`on_turn_end` 与日志就丢掉信息；
+    /// 若它 `is_silent() == false`，原因会被广播出去。
+    #[test]
+    fn silenced_decision_has_reason_but_is_silent() {
+        let d = HookDecision::Silenced("不想理他".into());
+        assert_eq!(d.blocked_reason(), Some("不想理他"));
+        assert!(d.is_silent());
+        assert!(d.modified().is_none());
+
+        // 反过来：Blocked 不是静默
+        let b = HookDecision::Blocked("限流".into());
+        assert!(!b.is_silent());
+    }
+
+    /// **宿主回 `Blocked{silent:true}` 时，分发器必须产出 `Silenced`。**
+    ///
+    /// 这是「静默拦截」在协议层到编排层的唯一转换点。判错的表现是
+    /// `ignore-user` 类插件把「不想理他」这句话发出去了。
+    #[tokio::test]
+    async fn blocked_silent_maps_to_silenced_decision() {
+        let (t, host) = host_with(vec![spec(HOOK_ON_TURN_BEGIN, 0)], vec![]).await;
+        t.push_response(PluginFrame::HookResult(HookResultFrame {
+            request_id: "hook-2".into(),
+            outcome: HookOutcome::Blocked {
+                reason: "静默".into(),
+                silent: true,
+            },
+        }));
+
+        let d = HookDispatcher::new(Arc::new(host));
+        let out = d.call(HOOK_ON_TURN_BEGIN, serde_json::json!({})).await;
+        assert!(out.is_silent(), "silent:true 必须映射成 Silenced，实际 {out:?}");
+        assert_eq!(out.blocked_reason(), Some("静默"));
+    }
+
+    /// 宿主回 `Blocked{silent:false}` 时仍走老的 `Blocked` 路径。
+    #[tokio::test]
+    async fn blocked_not_silent_maps_to_blocked_decision() {
+        let (t, host) = host_with(vec![spec(HOOK_ON_TURN_BEGIN, 0)], vec![]).await;
+        t.push_response(PluginFrame::HookResult(HookResultFrame {
+            request_id: "hook-2".into(),
+            outcome: HookOutcome::Blocked {
+                reason: "限流了".into(),
+                silent: false,
+            },
+        }));
+
+        let d = HookDispatcher::new(Arc::new(host));
+        let out = d.call(HOOK_ON_TURN_BEGIN, serde_json::json!({})).await;
+        assert!(!out.is_silent());
+        assert_eq!(out, HookDecision::Blocked("限流了".into()));
     }
 
     /// Debug 要能看出「有没有挂、挂几个、活没活」。

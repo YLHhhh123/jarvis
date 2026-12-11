@@ -458,6 +458,18 @@ struct ChatResponse {
     executed: bool,
     task_id: Option<String>,
     elapsed_ms: u64,
+    /// 这一轮要不要真的发出去。
+    ///
+    /// # 为什么 `/v1/chat` 必须带这个键
+    ///
+    /// 适配器（QQ / Telegram / CLI）都走这个端点。静默拦截
+    /// （`ignore-user` / `group-llm-guard`）的全部意义就是「别发」——
+    /// 而适配器只靠 `reply` 是否为空分不清「静默」与「模型说了个空串」。
+    /// 显式一个布尔，适配器只需要判它。
+    ///
+    /// **这个键始终存在**（缺省 `true`），与 `usage` 同一条约定：
+    /// 老适配器读不到它时按「发」处理，行为逐字不变。
+    spoken: bool,
     /// 本轮累计的 LLM 用量。
     ///
     /// # 为什么 `/v1/chat` 也要带
@@ -706,6 +718,48 @@ pub(crate) async fn run_turn(
     run_turn_streaming(deps, entry, system_prompt, user_text, audio, None).await
 }
 
+/// 带身份信息的一轮。
+///
+/// # 为什么身份要单独一个入口而不是加进 `run_turn` 的参数表
+///
+/// `run_turn` 有 4 个调用点（`/v1/chat`、stdio 帧、OpenAI 兼容 ×2）。
+/// 其中 `/v1/chat` 与 stdio 帧**手里就有** `user_id` / `platform`，
+/// 而 OpenAI 兼容那条路只有 `user`（它同时被当成 session 的一部分）。
+/// 把身份做成可选参数，让每个入口自己决定能报什么，而不是逼所有
+/// 调用点传一个 `TurnIdentity::default()`。
+///
+/// # 身份从哪来（如实说明）
+///
+/// | 字段 | `/v1/chat` | stdio 帧 | OpenAI 兼容 |
+/// |---|---|---|---|
+/// | `sender_id` | `req.user_id` | `req.user_id` | `req.user` |
+/// | `platform` | `req.platform` | `req.platform` | `metadata.platform` |
+/// | `group_id` | **没有** | **没有** | **没有** |
+/// | `session_id` | 有 | 有 | 有 |
+///
+/// `group_id` 在三个入口的协议里**都不存在** —— 现有协议只有
+/// `session_id`，而它的形状（`qq:123456`）无法区分私聊与群。
+/// 所以这里只透传调用方能给的，`group_id` 一律留 `None`。
+pub(crate) async fn run_turn_with_ident(
+    deps: &Deps,
+    entry: &SessionEntry,
+    system_prompt: Option<&str>,
+    user_text: &str,
+    audio: Vec<jarvis_brain::AudioInput>,
+    ident: jarvis_brain::TurnIdentity,
+) -> jarvis_brain::Result<TurnResult> {
+    run_turn_streaming_with_ident(
+        deps,
+        entry,
+        system_prompt,
+        user_text,
+        audio,
+        None,
+        ident,
+    )
+    .await
+}
+
 /// 带流式的一轮。
 ///
 /// # `sink` 为 `None` 时行为与 [`run_turn`] 逐字相同
@@ -728,7 +782,32 @@ pub(crate) async fn run_turn_streaming(
     system_prompt: Option<&str>,
     user_text: &str,
     audio: Vec<jarvis_brain::AudioInput>,
+    sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
+) -> jarvis_brain::Result<TurnResult> {
+    run_turn_streaming_with_ident(
+        deps,
+        entry,
+        system_prompt,
+        user_text,
+        audio,
+        sink,
+        jarvis_brain::TurnIdentity::default(),
+    )
+    .await
+}
+
+/// 带身份信息的 [`run_turn_streaming`]。
+///
+/// `ident` 逐个透传给会话层的每个入口 —— 钩子的 `ident` 字段就是从这里来的。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_turn_streaming_with_ident(
+    deps: &Deps,
+    entry: &SessionEntry,
+    system_prompt: Option<&str>,
+    user_text: &str,
+    audio: Vec<jarvis_brain::AudioInput>,
     mut sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
+    ident: jarvis_brain::TurnIdentity,
 ) -> jarvis_brain::Result<TurnResult> {
     // 每轮按需拼一份人格副本：`Persona` 只有几个字段 + 一个小 Vec，
     // clone 的代价远小于在共享 `Deps` 上挂一把可写锁。
@@ -800,13 +879,16 @@ pub(crate) async fn run_turn_streaming(
     // 而不是靠「我相信 Option 分支不会执行」。
     let result = match deps.team.as_deref() {
         Some(sup) => {
-            let input = if audio.is_empty() {
+            let mut input = if audio.is_empty() {
                 jarvis_brain::TurnInput::text(user_text)
             } else {
                 let mut i = jarvis_brain::TurnInput::text(user_text);
                 i.audio = audio;
                 i
             };
+            // 身份从 `TurnInput` 走：`handle_team_turn_in_session*` 从
+            // `input.ident` 取它，再透传给主管与编排器。
+            input.ident = ident.clone();
             // 团队路径同样支持流式：sink 只接主代理的最终生成，
             // 子智能体的产出照旧汇总成 delegations（见 supervisor 文档）。
             match sink.as_mut() {
@@ -860,13 +942,19 @@ pub(crate) async fn run_turn_streaming(
                             deps.reflector.as_deref(),
                             &persona.core,
                             persona,
-                            jarvis_brain::TurnInput::text(user_text),
+                            {
+                                let mut i = jarvis_brain::TurnInput::text(user_text);
+                                i.ident = ident.clone();
+                                i
+                            },
                             s,
                         )
                         .await
                     }
                     None => {
-                        jarvis_brain::handle_turn_in_session(
+                        // 非流式路径没有 `TurnInput` 入口（老 API 收 `&str`），
+                        // 所以走带 ident 的变体。
+                        jarvis_brain::handle_turn_in_session_with_ident(
                             &deps.orch,
                             session,
                             evolve,
@@ -876,6 +964,7 @@ pub(crate) async fn run_turn_streaming(
                             &persona.core,
                             persona,
                             user_text,
+                            &ident,
                         )
                         .await
                     }
@@ -889,6 +978,7 @@ pub(crate) async fn run_turn_streaming(
                 // `TurnInput::text` 保证文本原样（可能为空 —— 纯语音输入是合法的）。
                 let mut input = jarvis_brain::TurnInput::text(user_text);
                 input.audio = audio;
+                input.ident = ident.clone();
                 jarvis_brain::handle_turn_in_session_with_media(
                     &deps.orch,
                     session,
@@ -1878,7 +1968,17 @@ async fn handle_chat(
     // 会话的懒创建与 touch 在 handle 内部完成（与 REPL 入口同一份实现）。
     let result = st
         .brain()
-        .chat_turn(&req.session_id, None, &req.text, Vec::new())
+        .chat_turn_with_ident(
+            &req.session_id,
+            None,
+            &req.text,
+            Vec::new(),
+            // 身份：`/v1/chat` 的协议里就有这两个字段，如实透传。
+            // `group_id` 留空 —— 协议里没有这个字段（见 `run_turn_with_ident`）。
+            jarvis_brain::TurnIdentity::session(req.session_id.clone())
+                .with_sender(req.user_id.clone())
+                .with_platform(req.platform.clone()),
+        )
         .await;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1889,6 +1989,8 @@ async fn handle_chat(
             executed: r.outcome.executed,
             task_id: r.outcome.task_id,
             elapsed_ms,
+            // 静默轮把 `spoken` 报成 false，适配器据此跳过发送。
+            spoken: r.outcome.spoken,
             // 与 `/v1/chat/completions` 同一个来源：`TurnOutcome.usage`，
             // 都是上游真实计数逐层累加的结果。上游不给就如实全 0，不估算。
             usage: UsageWire::from(&r.outcome.usage),
@@ -2496,6 +2598,11 @@ pub(crate) mod tests {
             self.bodies.lock().unwrap().clone()
         }
 
+        /// 至今收到几个请求（用来断言「一次 LLM 都没调」）。
+        pub(crate) fn hit_count(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
         /// 桩的端点（`http://127.0.0.1:PORT/v1`）。
         ///
         /// 热重载的夹具要用它构造一份「与客户端一致」的配置，
@@ -2620,6 +2727,164 @@ pub(crate) mod tests {
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,
+        })
+    }
+
+    /// 一个「永远回同一个结果」的钩子宿主，供本 crate 的端到端测试用。
+    ///
+    /// # 为什么在这里重写一份，而不复用 `jarvis_brain` 的 `test_support`
+    ///
+    /// 那个模块挂在 `#[cfg(test)]` 下 —— 它只在 **jarvis-brain 自己的**
+    /// 测试构建里存在，跨 crate 不可见（`jarvis` 的测试编译的是
+    /// jarvis-brain 的**非测试**产物）。所以这里用一个最小的本地实现：
+    /// 握手帧 + 一个固定的 `HookResult`。
+    ///
+    /// 只需要 ver保证「轮到钩子时会返回什么」，不需要剧本、超时、panic 那些
+    /// —— 那些在 jarvis-brain 内部测过了。
+    pub(crate) struct FixedOutcomeHost {
+        outcome: std::sync::Mutex<jarvis_proto::plugin::HookOutcome>,
+        /// 握手阶段待交出的帧。
+        handshake: std::sync::Mutex<Vec<jarvis_proto::plugin::PluginFrame>>,
+        hooks: Vec<String>,
+    }
+
+    impl FixedOutcomeHost {
+        pub(crate) fn new(
+            hooks: &[&str],
+            outcome: jarvis_proto::plugin::HookOutcome,
+        ) -> Arc<Self> {
+            use jarvis_proto::plugin::{
+                HookListResponse, HookSpec, PluginFrame, PluginReady, PROTOCOL_VERSION,
+            };
+            let specs: Vec<HookSpec> = hooks
+                .iter()
+                .map(|h| HookSpec {
+                    hook: (*h).to_string(),
+                    priority: 0,
+                })
+                .collect();
+            Arc::new(Self {
+                outcome: std::sync::Mutex::new(outcome),
+                handshake: std::sync::Mutex::new(vec![
+                    PluginFrame::Ready(PluginReady {
+                        protocol_version: PROTOCOL_VERSION,
+                        host_id: "fixed-outcome-host".into(),
+                        loaded: vec!["test".into()],
+                        notes: vec![],
+                    }),
+                    PluginFrame::HookListOk(HookListResponse {
+                        request_id: "hook-0".into(),
+                        hooks: specs,
+                    }),
+                    PluginFrame::ToolListOk(jarvis_proto::plugin::ToolListResponse {
+                        request_id: "hook-1".into(),
+                        tools: vec![],
+                    }),
+                ]),
+                hooks: hooks.iter().map(|h| (*h).to_string()).collect(),
+            })
+        }
+
+        pub(crate) async fn into_dispatcher(
+            self: Arc<Self>,
+        ) -> jarvis_brain::plugin::remote_hooks::HookDispatcher {
+            let host = jarvis_brain::plugin::remote_hooks::RemoteHookHost::handshake(self)
+                .await
+                .expect("固定宿主应当握手成功");
+            jarvis_brain::plugin::remote_hooks::HookDispatcher::new(Arc::new(host))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl jarvis_proto::transport::FrameTransport<jarvis_proto::plugin::PluginFrame>
+        for FixedOutcomeHost
+    {
+        async fn send(
+            &self,
+            frame: &jarvis_proto::plugin::PluginFrame,
+        ) -> jarvis_proto::transport::Result<()> {
+            use jarvis_proto::plugin::{HookResultFrame, PluginFrame};
+            // 只有 `HookCall` 需要回帧。`Hello` / `ToolList` 由 `recv` 侧
+            // 的预置队列覆盖；发出去就够。
+            if let PluginFrame::HookCall(c) = frame {
+                let outcome = self.outcome.lock().unwrap().clone();
+                self.handshake
+                    .lock()
+                    .unwrap()
+                    .push(PluginFrame::HookResult(HookResultFrame {
+                        request_id: c.request_id.clone(),
+                        outcome,
+                    }));
+            }
+            Ok(())
+        }
+
+        async fn recv(
+            &self,
+        ) -> jarvis_proto::transport::Result<Option<jarvis_proto::plugin::PluginFrame>> {
+            // 队列空时**不能返回 `Ok(None)`** —— 读循环会把它当成 EOF，
+            // 于是宿主被标记死亡，后续钩子调用全部走快速失败分支。
+            //
+            // 正确做法是「活着但暂时没有帧」：睡足，让调用方撞上它自己的
+            // 超时（本测试不会等到那一步）。
+            loop {
+                {
+                    let mut q = self.handshake.lock().unwrap();
+                    if !q.is_empty() {
+                        let next = q.remove(0);
+                        return Ok(Some(next));
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn close(&self) -> jarvis_proto::transport::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 带自定义编排器的 `Deps` —— 用来在端到端测试里挂钩子。
+    ///
+    /// # 为什么需要它
+    ///
+    /// `test_deps` 内部 `Orchestrator::new(...)` 建一个新的编排器，钩子
+    /// 是在那之后用 `with_hooks` 挂上去的（builder 模式）。想测「静默拦截
+    /// 真的到达适配器出口」，就必须把挂了钩子的编排器塞进 `Deps`。
+    ///
+    /// `Deps` 不可 `Clone`（里面是 `Arc` 与几个非 Clone 的状态），所以
+    /// 这里整体重建一份而不是改字段 —— 与 `test_deps` 逐字段对齐，
+    /// 只把 `orch` 换掉。
+    pub(crate) fn test_deps_with_orch(
+        llm: &MockLlm,
+        hooks: jarvis_brain::plugin::remote_hooks::HookDispatcher,
+    ) -> Arc<Deps> {
+        let base = test_deps(llm);
+        let executor: Arc<dyn TaskExecutor> = MockExec::new();
+        let orch = Orchestrator::new(
+            llm.client(),
+            executor,
+            OrchestratorConfig::default(),
+        )
+        .with_hooks(hooks);
+        Arc::new(Deps {
+            orch: Arc::new(orch),
+            switches: base.switches.clone(),
+            active_turns: base.active_turns.clone(),
+            exec: base.exec.clone(),
+            persona: base.persona.clone(),
+            evolve_cfg: base.evolve_cfg.clone(),
+            guard: base.guard.clone(),
+            reflector: base.reflector.clone(),
+            model: base.model.clone(),
+            persona_id: base.persona_id.clone(),
+            applied: base.applied.clone(),
+            openai: base.openai.clone(),
+            team: base.team.clone(),
+            team_summary: base.team_summary.clone(),
+            plugin_health: base.plugin_health.clone(),
+            cron_slot: base.cron_slot.clone(),
+            kb: base.kb.clone(),
         })
     }
 

@@ -199,6 +199,69 @@ impl ConfigField {
 // 能力契约（内核只认这些）
 // ---------------------------------------------------------------------------
 
+/// 一次 LLM 调用的**本轮参数覆盖**。
+///
+/// # 为什么这层是接口而不是「改全局配置」
+///
+/// 需求是「这一轮换成小模型，下一轮换回来」。实现它有两种方式：
+///
+/// 1. 调 `LlmClient::update_settings` 改全局，再在回合结束时改回来；
+/// 2. 把覆盖值作为**参数**逐层传到请求体里（本结构）。
+///
+/// 方式 1 有三个致命问题：
+///
+/// * **并发**：另一个会话正在跑时，它的请求会被这次覆盖带走；
+/// * **失败泄漏**：中途 panic / 超时 / 进程被杀，改回来的那行永远不执行，
+///   全局模型就永久停在被覆盖的状态；
+/// * **观测失真**：`/v1/health` 报的是全局值，那段时间它会说谎。
+///
+/// 所以选方式 2：覆盖值不碰任何共享状态，天然只影响一次调用。多个会话
+/// 并发时各带各的，互不干扰。
+///
+/// # 为什么所有字段都是 `Option`
+///
+/// `None` = 「用配置里的那个」，而不是「用默认值」。这条区别很重要：
+/// 缺省构造出来的 `LlmCallOptions::default()` 必须让请求体**逐字节
+/// 等于**改造前 —— 用一个 `Option::None` 表达「不改」，序列化时那些字段
+/// 整个不出现（见 `llm::types::ChatRequest` 的 `skip_serializing_if`）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LlmCallOptions {
+    /// 本次调用用的模型名。`None` = 配置里的那个。
+    pub model: Option<String>,
+    /// 本次调用的采样温度。`None` = 客户端配置的那个。
+    pub temperature: Option<f32>,
+    /// 本次调用的输出上限。`None` = 客户端配置的那个。
+    pub max_tokens: Option<u32>,
+}
+
+impl LlmCallOptions {
+    /// 有没有任何一个覆盖值。
+    ///
+    /// 调用方（`LlmClient`）用它在热路径上跳过所有覆盖逻辑 ——
+    /// 没有覆盖时一个分支都不进，请求体逐字节不变。
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.temperature.is_none() && self.max_tokens.is_none()
+    }
+
+    /// 链式设模型。
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// 链式设温度。
+    pub fn with_temperature(mut self, t: f32) -> Self {
+        self.temperature = Some(t);
+        self
+    }
+
+    /// 链式设输出上限。
+    pub fn with_max_tokens(mut self, n: u32) -> Self {
+        self.max_tokens = Some(n);
+        self
+    }
+}
+
 /// LLM 对话提供者。`LlmClient` 是它的一个实现（见 `builtin::llm_openai`）。
 ///
 /// 内核持有 `Arc<dyn ChatProvider>`，因此**换模型 / 换厂商不改内核一行**。
@@ -206,6 +269,28 @@ impl ConfigField {
 pub trait ChatProvider: Send + Sync {
     /// 发一组消息，拿回纯文本。
     async fn chat(&self, messages: &[Message]) -> Result<String>;
+
+    /// 带上本轮参数覆盖的 [`Self::chat`]。
+    ///
+    /// # 为什么需要 `_with_options` 这一族方法
+    ///
+    /// 钩子 `on_llm_request` 可以要求「这一轮换成小模型 / 换个温度」。
+    /// 那个决定必须**真的到达请求体**，而唯一的通路就是这里。
+    ///
+    /// 默认实现**忽略**覆盖值并退化成老方法 —— 这是刻意的降级：
+    /// 只在 `chat` 上做的第三方/本地后端接到覆盖请求时，行为与改造前
+    /// 完全相同（不换模型），而不是报错。比起「功能不可用」，
+    /// 「悄悄用了配置里的模型」是可接受的；报错则会让整轮对话失败。
+    ///
+    /// 真正支持的实现（`LlmClient` / `OpenAiChatProvider`）覆盖它。
+    async fn chat_with_options(
+        &self,
+        messages: &[Message],
+        options: &LlmCallOptions,
+    ) -> Result<String> {
+        let _ = options;
+        self.chat(messages).await
+    }
 
     /// 要求模型输出 JSON，返回解析后的值（不做类型检查）。
     ///
@@ -240,6 +325,43 @@ pub trait ChatProvider: Send + Sync {
             self.chat_json_value(messages).await?,
             crate::stats::LlmUsage::default(),
         ))
+    }
+
+    /// 带上本轮参数覆盖的 [`Self::chat_with_usage`]。
+    ///
+    /// 默认实现忽略覆盖值 —— 见 [`Self::chat_with_options`] 的说明。
+    async fn chat_with_usage_and_options(
+        &self,
+        messages: &[Message],
+        options: &LlmCallOptions,
+    ) -> Result<(String, crate::stats::LlmUsage)> {
+        let _ = options;
+        self.chat_with_usage(messages).await
+    }
+
+    /// 带上本轮参数覆盖的 [`Self::chat_json_value_with_usage`]。
+    ///
+    /// 默认实现忽略覆盖值 —— 见 [`Self::chat_with_options`] 的说明。
+    async fn chat_json_value_with_usage_and_options(
+        &self,
+        messages: &[Message],
+        options: &LlmCallOptions,
+    ) -> Result<(serde_json::Value, crate::stats::LlmUsage)> {
+        let _ = options;
+        self.chat_json_value_with_usage(messages).await
+    }
+
+    /// 带上本轮参数覆盖的 [`Self::chat_stream`]。
+    ///
+    /// 默认实现忽略覆盖值，走老路径 —— 见 [`Self::chat_with_options`]。
+    async fn chat_stream_with_options(
+        &self,
+        messages: &[Message],
+        on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+        options: &LlmCallOptions,
+    ) -> Result<crate::llm::StreamOutcome> {
+        let _ = options;
+        self.chat_stream(messages, on_delta).await
     }
 
     /// 当前模型名。日志 / doctor / `Debug` 用。
@@ -406,6 +528,51 @@ impl ChatProvider for crate::llm::LlmClient {
         messages: &[Message],
     ) -> Result<(String, crate::stats::LlmUsage)> {
         crate::llm::LlmClient::chat_with_usage(self, messages).await
+    }
+
+    // ------------------------------------------------------------------
+    // 带本轮覆盖的版本：**这就是钩子改模型真正生效的那一跳**
+    // ------------------------------------------------------------------
+    //
+    // 少了这四个 override，`on_llm_request` 算出的 `model` 会在这一层
+    // 被悄悄丢掉 —— 表现是「钩子被调了、日志里也有它，但请求还发原来的
+    // 模型」，也就是本次改造要修的那个 bug。
+    async fn chat_with_options(
+        &self,
+        messages: &[Message],
+        options: &crate::plugin::LlmCallOptions,
+    ) -> Result<String> {
+        crate::llm::LlmClient::chat_with_overrides(self, messages, Some(options)).await
+    }
+
+    async fn chat_with_usage_and_options(
+        &self,
+        messages: &[Message],
+        options: &crate::plugin::LlmCallOptions,
+    ) -> Result<(String, crate::stats::LlmUsage)> {
+        crate::llm::LlmClient::chat_with_usage_and_overrides(self, messages, Some(options)).await
+    }
+
+    async fn chat_json_value_with_usage_and_options(
+        &self,
+        messages: &[Message],
+        options: &crate::plugin::LlmCallOptions,
+    ) -> Result<(serde_json::Value, crate::stats::LlmUsage)> {
+        crate::llm::LlmClient::chat_json_with_usage_and_overrides::<serde_json::Value>(
+            self, messages, Some(options),
+        )
+        .await
+    }
+
+    async fn chat_stream_with_options(
+        &self,
+        messages: &[Message],
+        on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+        options: &crate::plugin::LlmCallOptions,
+    ) -> Result<crate::llm::StreamOutcome> {
+        let mut forward = |d: &str| on_delta(d);
+        crate::llm::LlmClient::chat_stream_with_overrides(self, messages, &mut forward, Some(options))
+            .await
     }
 
     async fn chat_json_value_with_usage(

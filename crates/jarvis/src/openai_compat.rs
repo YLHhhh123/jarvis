@@ -879,6 +879,37 @@ fn derive_session(key_id: &str, req: &ChatCompletionRequest) -> String {
     }
 }
 
+/// 从 OpenAI 兼容请求里抽出钩子要的身份。
+///
+/// # 这个协议能给你什么（如实）
+///
+/// | 字段 | 来源 | 拿不到时 |
+/// |---|---|---|
+/// | `session_id` | 上面算出来的那个 | 恒有值 |
+/// | `sender_id` | `body.user`（官方定义就是「终端用户标识」） | `None` |
+/// | `platform` | `metadata.platform`（非标准，我们自己的扩展） | `None` |
+/// | `group_id` | **没有** | 恒 `None` |
+///
+/// `group_id` 在这个协议里根本不存在 —— OpenAI 的 schema 只有
+/// `user` / `metadata`（自由对象）。从 `metadata` 里读一个 `group_id`
+/// 键是唯一的可能，但那要求客户端主动把群信息塞进去；我们不假装
+/// 它「应该有」，所以这里不读它。
+fn compat_identity(session_id: &str, req: &ChatCompletionRequest) -> jarvis_brain::TurnIdentity {
+    let mut ident = jarvis_brain::TurnIdentity::session(session_id);
+    if let Some(u) = req.user.as_deref() {
+        ident = ident.with_sender(u);
+    }
+    if let Some(p) = req
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("platform"))
+        .and_then(|v| v.as_str())
+    {
+        ident = ident.with_platform(p);
+    }
+    ident
+}
+
 async fn handle_chat_completions(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1054,13 +1085,22 @@ async fn handle_chat_completions(
             user_text,
             audio_inputs,
             include_usage,
+            // 身份在这里算好并 move 进后台任务 —— 钩子的 `ident` 靠它。
+            compat_identity(&session_id, &req),
         )
         .into_response();
     }
 
     let started = std::time::Instant::now();
-    let result =
-        crate::server_mode::run_turn(&st.deps, &entry, sys, &user_text, audio_inputs).await;
+    let result = crate::server_mode::run_turn_with_ident(
+        &st.deps,
+        &entry,
+        sys,
+        &user_text,
+        audio_inputs,
+        compat_identity(&session_id, &req),
+    )
+    .await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     match result {
@@ -1293,6 +1333,17 @@ fn stream_meta(
         "executed": outcome.executed,
         "elapsed_ms": elapsed_ms,
         "session_id": session_id,
+        // 这一轮到底有没有把话说出去。
+        //
+        // # 为什么流式也要带它
+        //
+        // 静默拦截在流式下的表现是「一帧正文都没有，然后正常收尾」。
+        // 客户端只能靠这个字段区分「静默」与「模型什么都没说」——
+        // 后者是异常，前者是插件要求的正常结果。
+        //
+        // **始终存在**（不是只在 false 时出现），与 `executed` 同一约定：
+        // 它不是一个可选扩展，而是这一轮的属性。
+        "spoken": outcome.spoken,
     });
     if let Some(id) = outcome.task_id.as_ref() {
         jarvis["task_id"] = json!(id);
@@ -1386,6 +1437,7 @@ fn stream_chat_completion_live(
     user_text: String,
     audio: Vec<jarvis_brain::AudioInput>,
     include_usage: bool,
+    ident: jarvis_brain::TurnIdentity,
 ) -> Response {
     let id = completion_id();
     let created = now_secs();
@@ -1415,13 +1467,14 @@ fn stream_chat_completion_live(
             let _ = tx_delta.try_send(StreamMsg::Delta(d.to_string()));
         };
 
-        let result = crate::server_mode::run_turn_streaming(
+        let result = crate::server_mode::run_turn_streaming_with_ident(
             &st.deps,
             &entry,
             system_prompt.as_deref(),
             &user_text,
             audio,
             Some(&mut sink),
+            ident,
         )
         .await;
 
@@ -2806,6 +2859,7 @@ mod tests {
             },
             transcription: None,
             usage: jarvis_brain::LlmUsage::default(),
+            spoken: true,
         };
 
         let m = stream_meta(&outcome, 1234, "k:s1", &[]);
@@ -3876,6 +3930,7 @@ model = "paraformer-v2"
                 },
                 transcription: None,
                 usage: jarvis_brain::LlmUsage::default(),
+                spoken: true,
             },
             delegations: Vec::new(),
         }

@@ -112,13 +112,13 @@ pub use memory::{
 pub use executor_stdio::StdioExecutor;
 pub use orchestrator::{
     looks_like_command, AudioInput, ExecutionTrace, FallbackPolicy, IntentDecision, Orchestrator,
-    OrchestratorConfig, Progress, TaskExecutor, TranscriptionInfo, TurnInput, TurnOutcome,
-    DEGRADED_REPLY,
+    OrchestratorConfig, Progress, TaskExecutor, TranscriptionInfo, TurnIdentity, TurnInput,
+    TurnOutcome, DEGRADED_REPLY,
 };
 pub use session::{
     handle_team_turn_in_session, handle_team_turn_in_session_streaming,
-    handle_turn_in_session, handle_turn_in_session_streaming, handle_turn_in_session_with_media,
-    Session, SessionConfig, Turn,
+    handle_turn_in_session, handle_turn_in_session_streaming, handle_turn_in_session_with_ident,
+    handle_turn_in_session_with_media, Session, SessionConfig, Turn,
 };
 pub use stats::{LlmUsage, Stats, StatsSnapshot};
 pub use team::{

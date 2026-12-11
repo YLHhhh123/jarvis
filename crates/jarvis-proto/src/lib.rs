@@ -452,6 +452,17 @@ pub struct ChatReply {
     /// 「这句话没说成」与「这条连接坏了」。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 这一轮被要求**完全静默**：适配器一个字节都不该发出去。
+    ///
+    /// # 为什么不能靠 `text` 为空来推
+    ///
+    /// `text` 为空还有别的含义（模型说了个空串、执行部拒收）。
+    /// 适配器若把「空 text」一律当成「不发消息」，那些轮次也会消失。
+    /// 用一个显式布尔，适配器只需要判这一个字段。
+    ///
+    /// 缺省 `false`：老决策部不发这个键时，适配器行为逐字不变。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
     /// 本轮耗时（毫秒）。
     #[serde(default)]
     pub elapsed_ms: u64,
@@ -467,6 +478,7 @@ impl ChatReply {
             task_id: None,
             trace: None,
             error: None,
+            silent: false,
             elapsed_ms: 0,
         }
     }
@@ -480,6 +492,29 @@ impl ChatReply {
             task_id: None,
             trace: None,
             error: Some(error.into()),
+            silent: false,
+            elapsed_ms: 0,
+        }
+    }
+
+    /// **静默回复**：成功，但什么都没有。
+    ///
+    /// # 为什么不是一个「空文本的成功回复」
+    ///
+    /// 两者的区别对适配器至关重要：空文本仍然会触发一次「发送」动作
+    /// （群里出现一条空消息、私聊里出现一个空气泡），而静默 reply
+    /// 要求适配器**完全跳过发送**。
+    ///
+    /// `silent: true` 就是这个「跳过」的显式信号。
+    pub fn silent(request_id: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            text: String::new(),
+            executed: false,
+            task_id: None,
+            trace: None,
+            error: None,
+            silent: true,
             elapsed_ms: 0,
         }
     }
@@ -487,6 +522,13 @@ impl ChatReply {
     /// 这一轮是否成功。
     pub fn is_ok(&self) -> bool {
         self.error.is_none()
+    }
+
+    /// 适配器要不要真的发一条消息出去。
+    ///
+    /// `false` 的唯一来源是「钩子要求静默」。
+    pub fn should_send(&self) -> bool {
+        !self.silent
     }
 }
 
@@ -782,5 +824,52 @@ mod tests {
         // 但它本来也不会发/收这种帧。所以不需要升版本 —— 升版本会让所有
         // 现存部署（含 Python 适配器）在握手时被拒，代价与收益不成比例。
         assert_eq!(PROTOCOL_VERSION, 1);
+    }
+
+    // ===== 静默拦截（v4）=====
+
+    /// **`silent: true` 在线上必须显式出现，且 `should_send()` 为假。**
+    ///
+    /// 适配器只该判 `should_send()` 一个方法 —— 它把「空文本」与
+    /// 「不许发」这两件事分开。用 `text.is_empty()` 判会把「模型说了个
+    /// 空串」也吞掉。
+    #[test]
+    fn silent_reply_serializes_the_flag() {
+        let mut reply = ChatReply::silent("r1");
+        reply.elapsed_ms = 12;
+        let f = Frame::ChatDone(reply.clone());
+        let line = encode(&f).unwrap();
+        assert!(line.contains(r#""silent":true"#), "{line}");
+        assert!(!reply.should_send(), "静默回复不该被发出去");
+        assert!(reply.is_ok(), "静默不是失败 —— 错误码里不该有它");
+        assert!(reply.text.is_empty());
+    }
+
+    /// 正常回复里 `silent` **整个键都不出现**（不是 `false`）。
+    ///
+    /// # 为什么必须省略
+    ///
+    /// 老适配器可能对帧的键集合做断言（或把未知键当错误）。一个恒为
+    /// `false` 的键会让每一帧都多一个字段，那正是「向后兼容靠键缺席」
+    /// 这条约定要避免的。
+    #[test]
+    fn normal_reply_omits_silent_key() {
+        let line = encode(&Frame::ChatDone(ChatReply::ok("r1", "你好"))).unwrap();
+        assert!(!line.contains("silent"), "正常回复不该出现 silent 键: {line}");
+        assert!(ChatReply::ok("r", "x").should_send());
+    }
+
+    /// 老决策部发的回复里没有 `silent` 键 → 解成 `false`（照旧发送）。
+    #[test]
+    fn missing_silent_field_defaults_to_send() {
+        let line = r#"{"type":"chat_done","request_id":"r1","text":"旧回复"}"#;
+        match decode(line).unwrap() {
+            Frame::ChatDone(c) => {
+                assert!(!c.silent);
+                assert!(c.should_send(), "老帧必须默认发送");
+                assert_eq!(c.text, "旧回复");
+            }
+            other => panic!("解出来是 {other:?}"),
+        }
     }
 }

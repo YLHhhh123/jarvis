@@ -338,6 +338,40 @@ pub async fn handle_turn_in_session(
     .await
 }
 
+/// 带身份信息的 [`handle_turn_in_session`]。
+///
+/// # 为什么需要一条单独的入口
+///
+/// `handle_turn_in_session` 收 `&str` 而不是 `TurnInput`（那是老 API，
+/// 一批调用点与测试都按它写）。身份信息装在 `TurnInput` 里，所以要么
+/// 改老签名（波及全部调用点），要么多一条入口。多一条。
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_turn_in_session_with_ident(
+    orch: &Orchestrator,
+    session: &mut Session,
+    evolve: &mut EvolveState,
+    evolve_cfg: &EvolveConfig,
+    guard: &Guard,
+    reflector: Option<&Reflector>,
+    persona_core: &str,
+    persona: &Persona,
+    user_text: &str,
+    ident: &crate::orchestrator::TurnIdentity,
+) -> Result<TurnOutcome> {
+    handle_turn_in_session_with_media(
+        orch,
+        session,
+        evolve,
+        evolve_cfg,
+        guard,
+        reflector,
+        persona_core,
+        persona,
+        crate::orchestrator::TurnInput::text(user_text).with_ident(ident.clone()),
+    )
+    .await
+}
+
 /// 带媒体的会话轮次：先转写，再把**转写文本**记进历史。
 ///
 /// # 为什么历史里存转写文本而不是「[语音]」占位
@@ -375,6 +409,12 @@ pub async fn handle_turn_in_session_streaming(
     sink: &mut (dyn for<'a> FnMut(&'a str) + Send),
 ) -> Result<TurnOutcome> {
     // 0) 解析输入（有音频才真的转写）
+    //
+    //    # 为什么先取 `ident` 再消耗 `input`
+    //
+    //    `resolve_turn_input` 按值吃 `input`。身份信息在它之后就没有了，
+    //    而钩子的 payload 需要它 —— 所以必须先 clone 一份出来。
+    let ident = input.ident.clone();
     let (user_text, transcription) = orch.resolve_turn_input(input).await?;
 
     // 1) 取历史快照
@@ -394,7 +434,9 @@ pub async fn handle_turn_in_session_streaming(
 
     // 3) 调编排器的流式入口
     let mut outcome = orch
-        .handle_turn_with_recall_and_items_streaming(persona, &user_text, items, sink)
+        .handle_turn_with_recall_and_items_streaming_with_ident(
+            persona, &user_text, items, sink, &ident,
+        )
         .await?;
     outcome.transcription = transcription;
 
@@ -432,6 +474,10 @@ pub async fn handle_turn_in_session_with_media(
     //    这一步必须在取历史之前：转写可能耗时几十秒，而历史快照应当是
     //    「上一轮结束时的状态」，早点取不会更新鲜，晚点取也不会更旧 ——
     //    但把慢操作放在锁外更容易理解（这里没有锁，只是保持习惯）。
+    //
+    //    `ident` 必须在 `resolve_turn_input` 之前 clone 出来：那个函数
+    //    按值吃 `input`，之后身份信息就没了，而钩子需要它。
+    let ident = input.ident.clone();
     let (user_text, transcription) = orch.resolve_turn_input(input).await?;
 
     // 1) 取历史快照（复制，避免在 await 期间持有可变借用）
@@ -451,7 +497,7 @@ pub async fn handle_turn_in_session_with_media(
 
     // 3) 调原方法
     let mut outcome = orch
-        .handle_turn_with_recall_and_items(persona, &user_text, items)
+        .handle_turn_with_recall_and_items_with_ident(persona, &user_text, items, &ident)
         .await?;
     outcome.transcription = transcription;
 
@@ -579,6 +625,10 @@ impl TeamTurnContext<'_> {
         mut sink: Option<&mut (dyn for<'a> FnMut(&'a str) + Send)>,
     ) -> Result<crate::team::TeamOutcome> {
         // 1) 转写（由主管内部的编排器完成，见 `Supervisor::handle_turn_with_media`）
+        //
+        //    `ident` 先取出来（`input` 会被 consume）；团队路径的钩子 payload
+        //    与单大脑路径必须是同一份身份 —— 否则「按群屏蔽」在团队模式下失效。
+        let ident = input.ident.clone();
         let (user_text, transcription) = if input.has_audio() {
             // 借用 supervisor 内部的解析入口，避免在这里重写 STT 逻辑。
             supervisor.resolve_turn_input(input).await?
@@ -603,17 +653,18 @@ impl TeamTurnContext<'_> {
         let mut outcome = match sink.as_mut() {
             Some(s) => {
                 supervisor
-                    .handle_turn_with_items_streaming(
+                    .handle_turn_with_items_streaming_and_ident(
                         self.persona,
                         &user_text,
                         items,
                         &mut **s,
+                        &ident,
                     )
                     .await?
             }
             None => {
                 supervisor
-                    .handle_turn_with_items(self.persona, &user_text, items)
+                    .handle_turn_with_items_and_ident(self.persona, &user_text, items, &ident)
                     .await?
             }
         };
