@@ -1,0 +1,15 @@
+id = "cross-group"
+main = "main.py"
+version = "1.0.0"
+description = "/跨群 <群号> <命令>：在任意群执行原命令（执行需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = [
+  "session.context",
+  "host.list_commands",
+  "auth.resolve_tier",
+  "command.dispatch_in_group",
+]
+
+[config]
+required_tier = 2

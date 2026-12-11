@@ -1,0 +1,18 @@
+id = "zanwo"
+main = "main.py"
+version = "1.0.0"
+description = "给群友 QQ 名片点赞（分类/守卫/语池 complete，真正点赞需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = [
+  "session.context",
+  "qq.get_stranger_info",
+  "qq.send_like",
+  "qq.get_profile_like",
+]
+
+[config]
+like_batch = 10
+max_rounds = 5
+white_list_groups = []
+subscribed_users = []

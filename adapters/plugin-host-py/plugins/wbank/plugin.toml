@@ -1,0 +1,19 @@
+id = "wbank"
+main = "main.py"
+version = "0.1.0"
+description = "词库自动回复：关键词/别名/正则命中就拦下 LLM 并回预设内容"
+capabilities = ["hooks", "tools"]
+
+# 原插件三个配置项里，只有 words_limit 能在 Jarvis 里落地；
+# need_prefix 与 recall_time 是纯平台特性，见 README 的「缺什么」。
+[config]
+# 每个关键词允许的词条数（原插件同名同义，默认 10）。
+words_limit = 10
+# 词库文件。留空 = <插件目录>/data/default_word_bank.json，
+# 若设置了 $JARVIS_DATA_DIR 则放 <它>/wbank/ 下。
+bank_path = ""
+# 默认匹配策略，原插件只有 exact（整句相等）。
+#   exact    = 整句等于关键词或别名
+#   contains = 句子里出现关键词（推荐，也是原插件想要但做不到的效果）
+#   regex    = 关键词当正则用
+match_mode = "contains"

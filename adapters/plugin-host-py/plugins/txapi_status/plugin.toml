@@ -1,0 +1,14 @@
+id = "txapi_status"
+main = "main.py"
+version = "0.1.0"
+description = "通过 Uptime Kuma 状态页查询 API 可用性（分组/24h 可用率/延迟）"
+capabilities = ["tools"]
+
+# 原插件三个配置项原样保留（_conf_schema.json 里的 api_base / slug / timeout）。
+[config]
+# Uptime Kuma 状态页根地址，末尾斜杠会被去掉。
+api_base = "https://uptime001.087654.xyz"
+# 状态页 slug。
+slug = "txapi4-2"
+# 单次请求超时（秒）。
+timeout = 20

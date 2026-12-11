@@ -1,0 +1,27 @@
+id = "dsh-memory-sync"
+main = "main.py"
+version = "1.0.0"
+description = "把 DSH 记忆目录里的 markdown 同步进 Jarvis 知识库（变更=先删后传，删除会传播）"
+capabilities = ["tools"]
+
+[config]
+# 总开关。关闭时只统计不扫描 —— 与 AstrBot 版一致，默认关。
+enable_sync = false
+# DSH 记忆根目录：期望 projects/<项目>/memory/*.md，可选 MEMORY.md 与 memory_summary.md
+memories_path = "~/.dsh/memories"
+# 写进知识库的标题前缀。必须能区分"本插件写的"与"人工投稿的"，
+# 否则孤儿清理会删掉别人的文档。
+doc_prefix = "dsh_"
+include_index = true
+include_summary = true
+# 只统计不写入（调试）
+dry_run = false
+# 单次最多写多少份（0 = 不限）
+max_docs_per_sync = 0
+# 进程内定时同步间隔（分钟）。0 = 不定时，只能用工具手动触发。
+sync_interval_minutes = 15
+# 清理"带前缀但本地已不存在"的文档（manifest 丢了也能救回来）
+sweep_orphans = true
+kb_base_url = "http://127.0.0.1:8787"
+kb_api_key = ""
+request_timeout = 15.0

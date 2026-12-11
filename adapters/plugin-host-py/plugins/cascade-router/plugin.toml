@@ -1,0 +1,21 @@
+id = "cascade-router"
+main = "main.py"
+version = "0.1.0"
+description = "级联路由：判定请求是简单寒暄还是复杂任务，简单请求加风格约束省 token（partial：无法切换模型）"
+capabilities = ["hooks", "tools"]
+
+[config]
+enable = true
+# SMALL 判定阈值：短于这个字数且命中寒暄词才算简单请求
+small_max_chars = 12
+# 长于这个字数一律 BIG（复杂请求不会很短）
+big_min_chars = 120
+# 判定失败/拿不准时的兜底：BIG（安全）或 SMALL（省钱）
+default_on_error = "BIG"
+# 带工具/执行部的请求强制 BIG（summarize 阶段说明工具已跑过）
+force_big_on_tools = true
+# SMALL 分支给模型的风格指令（原插件的 small_reply_style）。
+# Jarvis 无法切换到小模型，只能把这条追加成 system 消息来压缩输出长度。
+small_reply_style = "回答简短口语化，不超过 20 字。"
+# 记录每次判定（走 stderr）
+log_decision = true

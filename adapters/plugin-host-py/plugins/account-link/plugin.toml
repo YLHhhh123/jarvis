@@ -1,0 +1,12 @@
+id = "account-link"
+main = "main.py"
+version = "1.0.0"
+description = "跨平台账号绑定：验证码把 TG 号与 QQ 号认成同一人并同步管理员权限"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["session.context"]
+
+[config]
+code_ttl_seconds = 600
+code_digits = 6
+max_attempts = 5

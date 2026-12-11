@@ -1,0 +1,11 @@
+id = "at-all"
+main = "main.py"
+version = "1.2.0"
+description = "/艾特全体 [消息]：管理员可用，30 秒冷却（真 @ 需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["session.context", "qq.send_group_at_all", "message.send_text"]
+
+[config]
+cooldown_seconds = 30
+admin_openids = []

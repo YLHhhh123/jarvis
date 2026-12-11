@@ -1,0 +1,20 @@
+id = "ignore-user"
+main = "main.py"
+version = "0.1.0"
+description = "屏蔽指定对象：对名单内的用户/群停止处理任何行为（partial：宿主不给发送者与群标识）"
+capabilities = ["hooks", "tools"]
+
+[config]
+enabled = true
+# 强度：full = 停止处理任何行为；chat = 仅阻断 AI 对话
+mode = "full"
+# 范围：user = 仅名单内对象；all = 全局静默（停机模式）
+scope = "user"
+# 屏蔽的用户（QQ 号 / openid / 用户名）
+ignore_list = []
+# 屏蔽的群（群号 / chat_id，支持负数）
+group_list = []
+# 拦截日志（走 stderr）
+log_blocked = true
+# 状态文件路径（相对插件目录）。留空 = ignore_list.json
+state_path = ""

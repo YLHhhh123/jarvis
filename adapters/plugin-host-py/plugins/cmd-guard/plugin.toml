@@ -1,0 +1,18 @@
+id = "cmd-guard"
+main = "main.py"
+version = "0.1.0"
+description = "指令免打扰：指令消息不进入 LLM 请求，只有指令处理器该回话"
+capabilities = ["hooks", "tools"]
+
+[config]
+enabled = true
+log_blocked = true
+# 指令前缀。全角写法一并给上 —— 中文输入法下很容易打出全角斜杠。
+prefixes = ["/", "!", "#", "／", "！", "＃"]
+# 已知指令名（逗号分隔，不带前缀）。首词命中即判为指令，
+# 用于「无前缀但确实是指令」的部署（例如平台侧已剥掉前缀）。
+command_names = ""
+# 白名单指令：这些指令**允许**触发 AI（例如点歌、抽卡要模型帮腔）。
+whitelist_commands = ""
+# 拦下时给用户的一句话。留空则用内核的默认中性文本。
+blocked_reply = ""

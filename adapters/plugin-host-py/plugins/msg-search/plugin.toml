@@ -1,0 +1,20 @@
+id = "msg-search"
+main = "main.py"
+version = "1.0.0"
+description = "群消息历史检索：找「倒数第 N 条 @某人 / 含某文本」的消息（平台历史能力缺失时为 partial）"
+capabilities = ["tools"]
+
+[config]
+# 每轮向平台要多少条历史。原插件的 200 是 NapCat 的实际上限。
+page_size = 200
+# 最多翻几轮。10 × 200 = 2000 条，够翻一个活跃群的一整天。
+max_query_rounds = 10
+# 回退数据源：宿主没有 QQ 群历史能力时，用 Jarvis 会话历史顶上。
+# session 里只有 user/assistant 文本，没有 message_id、没有 @ 段，
+# 所以只能做「文本搜索」，做不到「引用那条消息」。
+allow_session_fallback = true
+# 会话 id 为空时用哪个会话（留空则必须由调用方传 session_id）
+session_id = ""
+kb_base_url = "http://127.0.0.1:8787"
+kb_api_key = ""
+request_timeout = 15.0

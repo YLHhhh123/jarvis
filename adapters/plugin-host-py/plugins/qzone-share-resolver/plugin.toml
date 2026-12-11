@@ -1,0 +1,15 @@
+id = "qzone-share-resolver"
+main = "main.py"
+version = "1.0.0"
+description = "解析 QQ 空间分享动态卡片（uin + cellid），提取正文与媒体清单（平台取消息/转发能力缺失，partial）"
+capabilities = ["tools"]
+
+[config]
+# 单条动态最多附带多少媒体
+max_media = 9
+# 是否把视频也算进媒体清单
+include_video = true
+# QQ 空间取动态的接口基址（由外部 qzone 客户端提供，本插件不实现登录）
+qzone_api_base = ""
+# 取动态超时
+request_timeout = 20.0

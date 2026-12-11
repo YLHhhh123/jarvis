@@ -1,0 +1,18 @@
+id = "monitor"
+main = "main.py"
+version = "1.0.0"
+description = "群消息转发监控：把被监听群的新消息转发到监听群（宿主缺平台收发能力，partial）"
+capabilities = ["tools", "hooks"]
+
+[config]
+# 状态目录（留空 = 插件目录下 var/）
+state_dir = ""
+# 一次抽查最多取多少条历史
+max_history = 1000
+# 单条转发文本的 UTF-8 字节上限
+max_text_bytes = 1200
+# 转发前是否去掉引用（原实现是"有引用就不转发"）
+skip_quoted = true
+kb_base_url = "http://127.0.0.1:8787"
+kb_api_key = ""
+request_timeout = 15.0

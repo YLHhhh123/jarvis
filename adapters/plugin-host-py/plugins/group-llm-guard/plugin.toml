@@ -1,0 +1,23 @@
+id = "group-llm-guard"
+main = "main.py"
+version = "0.1.0"
+description = "群聊 LLM 开关：按群黑/白名单控制 AI 是否参与对话（partial：宿主不在 payload 里给群号）"
+capabilities = ["hooks", "tools"]
+
+[config]
+enabled = true
+# 白名单模式：true = 仅名单内的群可以用 LLM；false = 黑名单模式（默认）
+whitelist_mode = false
+# 黑名单：关闭 LLM 聊天的群
+disabled_group_ids = []
+# 白名单：允许 LLM 聊天的群
+enabled_group_ids = []
+# 被拦群里的指令是否放行（原插件 allow_command_llm）
+allow_command_llm = true
+# 拦截提示。留空 → 用默认的人话（内核不支持静默拦截，空串会被替换）
+blocked_reply = ""
+# 决策日志（走 stderr）
+log_blocked = true
+# 拿不到群标识时是否仍然拦（等价于原插件的 scope=all 停机模式）。
+# 默认 false —— 没有群号就无从判断「这个群该不该拦」，放行更安全。
+block_when_no_group = false

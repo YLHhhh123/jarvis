@@ -1,0 +1,12 @@
+id = "group_album"
+main = "main.py"
+version = "0.1.0"
+description = "群相册上传：相册列表与图片上传（需要 NapCat 扩展 API，当前环境不可用）"
+capabilities = ["tools"]
+
+[config]
+# 原 _conf_schema.json 里的嵌套对象 group_album.default_album_name。
+# TOML 里写成子表，插件读的是 config.group_album.default_album_name。
+[config.group_album]
+# 用户不指定相册名时优先上传到这个相册；留空则用群的第一个相册。
+default_album_name = ""

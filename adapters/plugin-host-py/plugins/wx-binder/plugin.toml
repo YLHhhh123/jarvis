@@ -1,0 +1,18 @@
+id = "wx-binder"
+main = "main.py"
+version = "1.0.0"
+description = "用户想要微信时生成二维码，扫码后自动建 bot 并备注身份（扫码接口需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = [
+  "session.context",
+  "message.send_image",
+  "weixin.request_login_qr",
+  "weixin.poll_login",
+  "weixin.create_bot",
+]
+
+[config]
+intent_debounce_seconds = 60
+intent_max_len = 100
+qr_deadline_seconds = 180

@@ -1,0 +1,15 @@
+id = "add_supplier"
+main = "main.py"
+version = "0.1.0"
+description = "新增 LLM 供应商：速查表解析 + /models 连通性测试 + 生成 jarvis.toml 片段"
+capabilities = ["tools"]
+
+# 原插件三个配置项（allow_mid_admin / recall_delay / recall_retries）全是
+# 权限与撤回相关，Jarvis 的宿主里没有对应物（无 tier 系统、无撤回接口），
+# 所以不保留。这里只留本宿主真正用得上的两项。
+[config]
+# 连通性测试超时（秒）。原插件用 inst.test(timeout=25)。
+test_timeout = 25
+# 自定义供应商映射文件。留空 = <插件目录>/data/custom_providers.json，
+# 或 $JARVIS_DATA_DIR/add_supplier/custom_providers.json。
+custom_map_path = ""

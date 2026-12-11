@@ -1,0 +1,22 @@
+id = "promise-keeper"
+main = "main.py"
+version = "1.0.0"
+description = "言而有信：记下群友的承诺，到点/过半提醒（检测改为规则+可选 LLM，提醒由内核触发）"
+capabilities = ["tools", "hooks"]
+
+[config]
+# 存储目录（留空 = 插件目录下的 var/）
+state_dir = ""
+# 中文时间表达的最远天数。超过就当成"没定时间"，只记不提醒。
+max_due_days = 365
+# 中点提醒只在总时长超过这么多秒时才发（原插件的 120 秒门槛）
+halfway_min_seconds = 120
+# 规则检测的最低置信度（0~1）。低于它的候选不记录。
+min_confidence = 0.6
+# 允许 LLM 二次确认（宿主没给 LLM 通道时只是跳过，不影响规则检测）
+llm_confirm = true
+# 两次提醒的最小间隔，防同一批承诺刷屏
+remind_cooldown_seconds = 30
+kb_base_url = "http://127.0.0.1:8787"
+kb_api_key = ""
+request_timeout = 15.0

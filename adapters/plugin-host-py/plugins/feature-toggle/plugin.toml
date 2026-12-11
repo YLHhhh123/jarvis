@@ -1,0 +1,28 @@
+id = "feature-toggle"
+main = "main.py"
+version = "0.1.0"
+description = "功能开关：按插件/子模块粒度全局或按群启停功能（partial：宿主无群标识、无 handler 注册表）"
+capabilities = ["hooks", "tools"]
+
+[config]
+enabled = true
+# 功能清单：一个功能一行，`名字` 或 `名字=中文展示名`。
+# 原插件从 handler 的模块路径自动推导（data.plugins.<插件>.core.<子模块>），
+# Jarvis 没有 handler 注册表，只能显式声明。
+# 例：astrbot_plugin_wbank / astrbot_plugin_entertainment/pokepro=戳一戳
+features = []
+# 全局禁用的功能（由工具写入，或手填）
+global_disabled = []
+# 按群禁用：`群号:功能1,功能2` 一行一组。
+# ⚠️ 宿主不在钩子 payload 里给群号，这一项实际不会生效，见 README。
+group_disabled = []
+# 网关拦截位置：turn_begin（省整轮）或 llm_request（只省模型调用）
+gate_hook = "turn_begin"
+# 网关功能名：它在状态表里被禁用 → 整轮 AI 不跑。只有它具备**强制**效果。
+gate_feature = "llm"
+# 被网关拦下时给用户的话
+gate_reply = "这个功能当前是关闭的。"
+# 状态文件路径（相对插件目录）。留空 = state.json
+state_path = ""
+# 决策日志（走 stderr）
+log_decision = false

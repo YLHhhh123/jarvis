@@ -1,0 +1,24 @@
+id = "tg-kit"
+main = "main.py"
+version = "1.0.0"
+description = "Telegram 工具集：命令菜单过滤 + reaction/投票/置顶/话题/URL 按钮（平台侧 partial）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = [
+  "session.context",
+  "host.list_commands",
+  "telegram.delete_my_commands",
+  "telegram.set_my_commands",
+  "telegram.set_message_reaction",
+  "telegram.send_poll",
+  "telegram.pin_chat_message",
+  "telegram.unpin_chat_message",
+  "telegram.create_forum_topic",
+  "telegram.send_url_button",
+]
+
+[config]
+apply_delay_seconds = 20.0
+recheck_interval_seconds = 240.0
+extra_deny = []
+extra_allow = []

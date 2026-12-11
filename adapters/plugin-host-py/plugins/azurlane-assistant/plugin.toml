@@ -1,0 +1,22 @@
+id = "azurlane-assistant"
+main = "main.py"
+version = "1.0.0"
+description = "碧蓝航线助手：查玩家档案、建造记录、服务器 ID（B站游戏接口，需 Cookie）"
+capabilities = ["tools"]
+
+[config]
+# B站 Cookie。部分接口（建造记录）可能需要。
+cookie = ""
+# 游戏 id，固定 182（碧蓝航线）。留成配置项是因为接口改版可能换。
+game_id = "182"
+# 接口主机。改成别的值只为让测试指向本地假服务；生产别动。
+api_host = "https://le3-api.game.bilibili.com"
+# 单次建造查询最多拉多少条（接口上限 500）
+max_build_records = 500
+# 每页多少条（接口分页参数）
+build_page_size = 50
+# 单条结果最多多少行（防超长消息）
+max_lines = 200
+# 单条文本的 UTF-8 字节预算。原插件给 qq_official 的保守值，这里作为统一上限。
+max_text_bytes = 1200
+request_timeout = 20.0

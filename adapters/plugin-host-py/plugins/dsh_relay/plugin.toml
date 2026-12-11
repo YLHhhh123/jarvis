@@ -1,0 +1,16 @@
+id = "dsh_relay"
+main = "main.py"
+version = "0.1.0"
+description = "托管一个 HTTP 中转 API 服务：通道隔离下的命令/状态交换（标准库实现）"
+capabilities = ["tools"]
+
+[config]
+# 监听端口（原插件默认 8787）。0 表示让系统分配（调试用）。
+port = 8787
+# API Key。留空 = 不认证（通道名即凭据，原 Node 版同样语义）。
+# 原插件的默认值是一串写死的密钥，这里默认留空由部署方自己填。
+api_key = ""
+# 监听地址。0.0.0.0 = 所有网卡（原 Node 版 `server.listen(PORT)` 的行为）。
+host = "0.0.0.0"
+# 默认通道名（原插件 default_channel）。
+default_channel = "dsh-mobile"

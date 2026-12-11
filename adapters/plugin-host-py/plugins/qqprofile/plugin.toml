@@ -1,0 +1,18 @@
+id = "qqprofile"
+main = "main.py"
+version = "1.0.0"
+description = "QQ 资料管理：头像/昵称/签名/状态/人格切换（资料写入需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = [
+  "session.context",
+  "host.list_personas",
+  "media.download",
+  "qq.set_qq_avatar",
+  "qq.set_qq_profile",
+  "qq.set_self_longnick",
+  "qq.set_online_status",
+]
+
+[config]
+sync_name = true

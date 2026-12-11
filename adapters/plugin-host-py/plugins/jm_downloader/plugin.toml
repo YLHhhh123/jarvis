@@ -1,0 +1,26 @@
+id = "jm_downloader"
+main = "main.py"
+version = "0.1.0"
+description = "JM 本子查询与下载：搜索/详情/逐张下载并打包（投递与加密需平台能力）"
+capabilities = ["tools"]
+
+# 原插件四个配置项保留同名（enabled / max_search / clean_after_send / proxy），
+# 另加三个站点地址，因为 jmcomic 的镜像探测没法照搬。
+[config]
+# 插件总开关（原插件同名同义）。
+enabled = true
+# 搜索最多显示条数（原插件同名，1–30）。
+max_search = 10
+# 发送后删除本地文件（原插件同名）。本宿主没有投递步骤，见 README。
+clean_after_send = true
+# 代理。只有 http/https 生效；socks5 标准库不支持。
+# 例：http://127.0.0.1:7890
+proxy = ""
+# 工作目录。留空 = <插件目录>/data/downloads，或 $JARVIS_DATA_DIR/jm_downloader/downloads。
+work_dir = ""
+# 三个站点根地址。原插件靠 jmcomic 自动探测镜像；这里必须显式配。
+api_base = "https://www.cdnutc.club"
+web_base = "https://www.cdnutc.club"
+img_base = "https://cdn-msp.cdnutc.club"
+# 单次请求超时（秒）。
+timeout = 20

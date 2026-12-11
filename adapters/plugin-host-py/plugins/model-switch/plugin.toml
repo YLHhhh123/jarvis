@@ -1,0 +1,22 @@
+id = "model-switch"
+main = "main.py"
+version = "0.1.0"
+description = "模型自动切换：按高峰/低峰时段决定该用哪个模型（partial：宿主无法在请求上换模型）"
+capabilities = ["hooks", "tools"]
+
+[config]
+enabled = true
+# 时区偏移（小时）。原插件硬编码北京时间 +8。
+tz_offset_hours = 8
+# 高峰时段，`HH:MM-HH:MM` 列表。原插件硬编码 09:00-12:00 与 14:00-18:00。
+peak_windows = ["09:00-12:00", "14:00-18:00"]
+# 切换规则：低峰模型 -> 高峰模型。用 `低峰=高峰` 的形式，一行一组。
+# 当前会话用的是某一组的低峰模型时，只在该组的两端之间切。
+switch_rules = []
+# 旧版单组配置（原插件的迁移项），switch_rules 为空时生效。
+deepseek_provider_id = ""
+peak_provider_id = ""
+# 决策日志（走 stderr）
+log_decision = true
+# 是否把「当前应使用哪个模型」插进提示词（默认关：会污染上下文）
+announce_model = false

@@ -1,0 +1,26 @@
+id = "workflow-learner"
+main = "main.py"
+version = "1.0.0"
+description = "把 B站视频/帖子/网页提交给 learn-workflow 服务，产出的知识文档导入 Jarvis 知识库"
+capabilities = ["tools"]
+
+[config]
+# learn-workflow 服务地址（原插件默认 127.0.0.1:8765）
+workflow_url = "http://127.0.0.1:8765"
+# 工作流服务调用超时。提交任务要排队，给得宽。
+submit_timeout = 90.0
+fetch_timeout = 60.0
+# 入库时给文档加的前缀，用来区分"学习来的"与人工投稿
+doc_prefix = "learn_"
+# 任务状态轮询：一次最多查多少条
+poll_limit = 40
+# 已通知记录保留条数上限（防 json 无限增长）
+notified_keep = 2000
+# 模型覆盖（留空 = 用工作流服务默认）
+llm_model = ""
+vision_model = ""
+llm_base_url = ""
+llm_api_key = ""
+kb_base_url = "http://127.0.0.1:8787"
+kb_api_key = ""
+request_timeout = 15.0

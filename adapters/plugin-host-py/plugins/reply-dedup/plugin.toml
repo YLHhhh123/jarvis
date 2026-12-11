@@ -1,0 +1,20 @@
+id = "reply-dedup"
+main = "main.py"
+version = "0.1.0"
+description = "工具调用回复去重：本轮调过工具时，只保留最终答复，丢掉开场白/中间说明"
+capabilities = ["hooks", "tools"]
+
+# 原插件的配置项在 _conf_schema.json 里，由 AstrBot 的 WebUI 渲染。
+# Jarvis 的宿主不给插件注入配置（loader 用 record.cls() 无参实例化），
+# 所以配置写在这个 [config] 段里，由插件自己读。
+[config]
+enabled = true
+# keep_last = 只保留最后一段；merge = 全部段落合为一段；off = 不处理
+mode = "keep_last"
+# 触发处理的最小文本段数（段落之间以空行分隔）
+min_text_blocks = 2
+# 仅在本轮确实调用过工具时处理（靠 on_llm_request 的 summarize 阶段判定）
+only_when_tool_called = true
+# merge 模式下顺手剔除开场的「让我查一下」类句子
+strip_leading_preamble = true
+log_enabled = false

@@ -1,0 +1,15 @@
+id = "payqr"
+main = "main.py"
+version = "0.1.0"
+description = "收款码：命中要钱话题时返回收款码图片路径与配文（发图需平台能力）"
+capabilities = ["tools"]
+
+# 原插件的配置项在 _conf_schema.json 里，由 AstrBot 的 WebUI 渲染成上传控件。
+# Jarvis 的宿主不给插件注入配置（loader 用 record.cls() 无参实例化），
+# 所以配置直接写在这个 [config] 段里，由插件自己读。
+[config]
+# 收款码图片。可以是绝对路径，也可以是相对路径（按插件目录解析）。
+# 原字段叫 payment_qr 且是数组（取第一张），这里两者都接受。
+image_path = ""
+# 附在图片旁边的文案，原插件硬编码为「给我打钱！👇」。
+caption = "给我打钱！👇"
