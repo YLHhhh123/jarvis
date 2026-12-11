@@ -93,6 +93,35 @@ export interface LinkRequest {
    * 直接写回会让配置坏掉。
    */
   configChanges?: Array<{ path: string; value: string }>
+  /**
+   * 五道闸门的逐项结论。
+   *
+   * # 为什么要留在图上
+   *
+   * 连接画出来之后，用户能记住的只有「这两个之间有条线」。
+   * 而一条连接为什么成立 / 为什么被拒，恰恰是**闸门**给出的 ——
+   * 只说「不通过」而不说是哪道拦的，用户不知道该改什么。
+   *
+   * 网络错误时没有这个值（压根没走到闸门）。
+   */
+  gates?: Array<{
+    gate: string
+    pass: boolean
+    detail: string
+    by: 'rule' | 'llm'
+  }>
+  /**
+   * 过了全部闸门、**等用户确认**的变更。
+   *
+   * 与 `configChanges` 的区别：后者是模型「建议」的（可能根本不在
+   * 白名单里，只是参考）；这里的每一条都通过了字段校验与风险评估，
+   * 可以直接应用。`reload` 说明改完要不要重启。
+   */
+  pendingChanges?: Array<{
+    path: string
+    value: unknown
+    reload: 'hot' | 'restart'
+  }>
   /** 真正发出去的时刻（unix 毫秒）。用来算「已等 N 秒」。 */
   startedAt?: number
   /** 拿到结果的时刻（unix 毫秒）。用来在结果里显示耗时。 */
@@ -110,4 +139,33 @@ export interface LinkingState {
   from: BlockId
   /** 指针当前位置（逻辑坐标）。 */
   cursor: Pos
+}
+
+/**
+ * 把待确认变更的值渲染成一行可读文本。
+ *
+ * # 为什么要专门处理
+ *
+ * 后端的 `value` 是 `serde_json::Value` —— 形状不固定：字符串、数字、
+ * 布尔、数组、对象都可能。直接 `String(value)` 会得到 `[object Object]`，
+ * 那等于什么都没显示。
+ *
+ * 规则：
+ * - 字符串原样（不加引号 —— 用户看的是值，不是 JSON）
+ * - 其它标量用 `String`（`true` / `42` / `null` 都对）
+ * - 数组与对象用紧凑 JSON，长的话 CSS 那边会 `break-all` 折行
+ *
+ * 放在这里而不是某个组件里：`LinkDetail` 与 `LinkConfirm` 都要用，
+ * 两处各写一份迟早会不一致。
+ */
+export function formatPendingValue(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === null || value === undefined) return 'null'
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  try {
+    return JSON.stringify(value)
+  } catch {
+    // 循环引用之类 —— 不该发生在 JSON 值上，但别让整个面板崩掉
+    return '[无法显示]'
+  }
 }

@@ -166,6 +166,10 @@ export function FlowPage() {
             detail: res.detail,
             decidedBy: res.decided_by,
             configChanges: res.config_changes,
+            // 闸门与待确认变更原样透传 —— 前端不加工，
+            // 因为「哪道闸门拦的」是后端的事实，不是前端的判断。
+            gates: res.gates,
+            pendingChanges: res.pending_changes,
           })
         })
         .catch((e: unknown) => {

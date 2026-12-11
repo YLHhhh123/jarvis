@@ -23,6 +23,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { X, ArrowRight } from 'lucide-react'
 import type { BlockId, LinkRequest } from './linkTypes'
+import { formatPendingValue } from './linkTypes'
 
 /** 超过这个秒数开始念「已等 N 秒」。2 秒以内的等待不需要解释。 */
 const SLOW_AFTER_S = 2
@@ -217,6 +218,127 @@ export function LinkConfirm({
               <div className="text-[11px] text-dim">你取消了这次判断，没有拿到结论。</div>
               <div className="mt-1 text-[11px] text-dim/80">
                 这条连接还留在图上（灰色虚线），可以点它重新判断，也可以删掉。
+              </div>
+            </div>
+          ) : null}
+
+          {/*
+            五道闸门：**成功和失败都要显示**。
+            失败时它回答了「卡在哪」，成功时它证明「为什么可以」——
+            两种都是用户做决定需要的信息。
+          */}
+          {request.gates?.length ? (
+            <div className="mt-3 rounded border border-line bg-bg px-3 py-2">
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="text-[11px] text-ink/90">
+                  闸门
+                  <span className="ml-1.5 text-[10px] text-dim">
+                    {request.gates.filter((g) => g.pass).length}/{request.gates.length} 通过
+                  </span>
+                </div>
+              </div>
+              <ol className="mt-1.5 space-y-1">
+                {request.gates.map((g, i) => (
+                  <li key={`${g.gate}-${i}`} className="flex items-baseline gap-1.5 text-[11px]">
+                    <span className="w-3 shrink-0 text-right font-mono text-[10px] text-dim">
+                      {i + 1}
+                    </span>
+                    <span
+                      className={`shrink-0 ${g.pass ? 'text-ink/90' : 'text-err'}`}
+                      title={g.detail}
+                    >
+                      {g.gate}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded px-1 text-[9px] ${
+                        g.by === 'llm' ? 'bg-accent/15 text-accent' : 'bg-white/[0.06] text-dim'
+                      }`}
+                      title={
+                        g.by === 'llm' ? '决策部（模型）判的，耗时 3-13 秒' : '本地规则判的，秒回'
+                      }
+                    >
+                      {g.by === 'llm' ? '模型' : '规则'}
+                    </span>
+                    <span className={`ml-auto shrink-0 text-[10px] ${g.pass ? 'text-ok' : 'text-err'}`}>
+                      {g.pass ? '✓' : '✗'}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+              {/* 每道闸门的具体说明折叠在下面 —— 想看细节的人能看到，
+                  不想看的人不被长文本淹没。 */}
+              <details className="mt-1.5">
+                <summary className="cursor-pointer text-[10px] text-dim hover:text-ink/80">
+                  展开每道闸门的说明
+                </summary>
+                <div className="mt-1 space-y-1">
+                  {request.gates.map((g, i) => (
+                    <div key={`d-${g.gate}-${i}`} className="text-[10px] leading-relaxed">
+                      <span className={g.pass ? 'text-dim' : 'text-err'}>{g.gate}：</span>
+                      <span className="text-dim/80">{g.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              </details>
+              {(() => {
+                const first = request.gates.find((g) => !g.pass)
+                if (!first) return null
+                return (
+                  <div className="mt-1.5 text-[10px] text-dim/80">
+                    卡在「{first.gate}」。
+                    {first.by === 'rule'
+                      ? '本地规则拦的，改配置能解决。'
+                      : '模型判断的，可能要换个接法。'}
+                  </div>
+                )
+              })()}
+            </div>
+          ) : null}
+
+          {/*
+            待确认的变更：过了**全部**闸门，可以直接应用。
+            与下面「建议的配置变更」的区别：那些是模型随口提的，
+            可能不在白名单里；这些已经过了字段校验与风险评估。
+          */}
+          {request.status === 'ok' && request.pendingChanges?.length ? (
+            <div className="mt-3 rounded border border-ok/30 bg-ok/[0.05] px-3 py-2">
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="text-[11px] text-ok">待确认的变更</div>
+                <div className="text-[10px] text-dim">已过全部闸门</div>
+              </div>
+              <div className="mt-1.5 space-y-1.5">
+                {request.pendingChanges.map((c, i) => (
+                  <div key={`${c.path}-${i}`} className="text-[11px]">
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="break-all font-mono text-dim">{c.path}</span>
+                      <span
+                        className={`ml-auto shrink-0 rounded px-1 text-[9px] ${
+                          c.reload === 'hot' ? 'bg-ok/15 text-ok' : 'bg-accent/15 text-accent'
+                        }`}
+                        title={c.reload === 'hot' ? '存盘即生效' : '需要重启 Jarvis'}
+                      >
+                        {c.reload === 'hot' ? '热加载' : '需重启'}
+                      </span>
+                    </div>
+                    <div className="break-all font-mono text-ink/90">
+                      = {formatPendingValue(c.value)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <span className="text-[10px] text-dim">还没写入配置文件，需要你确认。</span>
+                <a
+                  href="#settings"
+                  onClick={(e) => {
+                    e.preventDefault()
+                    window.location.hash = '#settings'
+                    onDismiss()
+                  }}
+                  className="shrink-0 rounded border border-ok/50 px-2 py-0.5 text-[11px] text-ok transition-colors hover:bg-ok/[0.1]"
+                >
+                  去设置页确认 →
+                </a>
               </div>
             </div>
           ) : null}

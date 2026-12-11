@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   CORE_NODES,
+  formatPendingValue,
   isCoreNode,
   type LinkRequest,
   type ToolBlock,
@@ -109,5 +110,67 @@ describe('LinkRequest / ToolBlock 的数据契约', () => {
     }
     expect(draft.error).toBeUndefined()
     expect(draft.configChanges).toBeUndefined()
+  })
+})
+
+/**
+ * `formatPendingValue` 把 `serde_json::Value` 渲染成一行可读文本。
+ *
+ * # 为什么值得测
+ *
+ * 后端的 `pending_changes[].value` 是 `serde_json::Value` ——
+ * 形状完全由配置字段的类型决定：字符串、数字、布尔、数组、对象。
+ *
+ * 直接 `String(value)` 的话，对象会变成 `[object Object]` ——
+ * 界面上显示「= [object Object]」，用户完全不知道要改成什么。
+ * 这个函数存在的唯一目的就是避免那个。
+ */
+describe('formatPendingValue', () => {
+  it('字符串原样输出（不加引号）', () => {
+    // 用户看的是「值」，不是 JSON 字面量。
+    // 加引号会让人以为引号是值的一部分。
+    expect(formatPendingValue('gpt-4o')).toBe('gpt-4o')
+    expect(formatPendingValue('')).toBe('')
+  })
+
+  it('数字与布尔用 String', () => {
+    expect(formatPendingValue(42)).toBe('42')
+    expect(formatPendingValue(0)).toBe('0')
+    expect(formatPendingValue(-1.5)).toBe('-1.5')
+    expect(formatPendingValue(true)).toBe('true')
+    expect(formatPendingValue(false)).toBe('false')
+  })
+
+  it('null 与 undefined 都显示成 null', () => {
+    // 两者在界面上没有区别 —— 都是「没有值」。
+    // 分开显示反而让用户以为是两种不同的东西。
+    expect(formatPendingValue(null)).toBe('null')
+    expect(formatPendingValue(undefined)).toBe('null')
+  })
+
+  it('数组用紧凑 JSON', () => {
+    expect(formatPendingValue(['a', 'b'])).toBe('["a","b"]')
+    expect(formatPendingValue([1, 2, 3])).toBe('[1,2,3]')
+    expect(formatPendingValue([])).toBe('[]')
+  })
+
+  it('对象用紧凑 JSON，不出现 [object Object]', () => {
+    const out = formatPendingValue({ model: 'm', temperature: 0.7 })
+    expect(out).not.toContain('[object Object]')
+    expect(out).toBe('{"model":"m","temperature":0.7}')
+  })
+
+  it('嵌套结构也能序列化', () => {
+    expect(formatPendingValue({ a: { b: [1, { c: true }] } })).toBe(
+      '{"a":{"b":[1,{"c":true}]}}',
+    )
+  })
+
+  it('循环引用不崩，给占位文案', () => {
+    // 理论上 JSON 值不会有循环引用，但这个函数被直接调用时可能收到。
+    // 让它崩会让整个面板白屏 —— 那比显示「无法显示」糟糕得多。
+    const cyc: Record<string, unknown> = {}
+    cyc.self = cyc
+    expect(formatPendingValue(cyc)).toBe('[无法显示]')
   })
 })

@@ -55,6 +55,19 @@ export interface LinkOutcome {
   /** 后端说这次是规则拒的，还是模型判的。网络错误时没有这个值。 */
   decidedBy?: 'rule' | 'llm'
   configChanges?: Array<{ path: string; value: string }>
+  /** 五道闸门的逐项结论。网络错误时没有（压根没走到闸门）。 */
+  gates?: Array<{
+    gate: string
+    pass: boolean
+    detail: string
+    by: 'rule' | 'llm'
+  }>
+  /** 过了全部闸门、等用户确认的变更。 */
+  pendingChanges?: Array<{
+    path: string
+    value: unknown
+    reload: 'hot' | 'restart'
+  }>
 }
 
 /** 自增 id。不用 randomUUID：旧内核与部分 WebView 没有。 */
@@ -146,6 +159,12 @@ export function useLinkGraph(coreNames: Record<string, string>): LinkGraph {
           result: outcome.ok ? outcome.detail : undefined,
           decidedBy: outcome.decidedBy,
           configChanges: outcome.configChanges?.length ? outcome.configChanges : undefined,
+          // 闸门空数组也存成 undefined：图上不该出现一个「0 道闸门」
+          // 的空面板。有结论才显示。
+          gates: outcome.gates?.length ? outcome.gates : undefined,
+          pendingChanges: outcome.pendingChanges?.length
+            ? outcome.pendingChanges
+            : undefined,
           settledAt: Date.now(),
         }
       }),

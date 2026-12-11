@@ -15,6 +15,7 @@
 
 import { Trash2, X, ArrowRight } from 'lucide-react'
 import type { BlockId, LinkRequest } from './linkTypes'
+import { formatPendingValue } from './linkTypes'
 
 /** 状态 → 中文标签 + 颜色类。 */
 const STATUS: Record<
@@ -106,6 +107,116 @@ export function LinkDetail({ link, nameOf, onOpen, onRemove, onClose }: LinkDeta
             >
               {detail}
             </div>
+          </div>
+        ) : null}
+
+        {/* 五道闸门 */}
+        {link.gates?.length ? (
+          <div>
+            <div className="text-[10px] text-dim">
+              闸门
+              <span className="ml-1 text-dim/60">
+                （{link.gates.filter((g) => g.pass).length}/{link.gates.length} 通过）
+              </span>
+            </div>
+            <ol className="mt-1 space-y-1">
+              {link.gates.map((g, i) => (
+                <li
+                  key={`${g.gate}-${i}`}
+                  className={`rounded border px-2.5 py-1.5 ${
+                    g.pass ? 'border-line bg-bg' : 'border-err/40 bg-err/[0.05]'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5">
+                    {/* 序号让人一眼看出卡在第几道 */}
+                    <span className="shrink-0 font-mono text-[10px] text-dim">{i + 1}</span>
+                    <span
+                      className={`shrink-0 text-[11px] ${g.pass ? 'text-ink/90' : 'text-err'}`}
+                    >
+                      {g.gate}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded px-1 text-[9px] ${
+                        g.by === 'llm'
+                          ? 'bg-accent/15 text-accent'
+                          : 'bg-white/[0.06] text-dim'
+                      }`}
+                      title={
+                        g.by === 'llm'
+                          ? '决策部（模型）判的，耗时 3-13 秒'
+                          : '本地规则判的，秒回'
+                      }
+                    >
+                      {g.by === 'llm' ? '模型' : '规则'}
+                    </span>
+                    <span className={`ml-auto shrink-0 text-[10px] ${g.pass ? 'text-ok' : 'text-err'}`}>
+                      {g.pass ? '通过' : '未过'}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 pl-4 text-[10px] leading-relaxed text-dim">{g.detail}</div>
+                </li>
+              ))}
+            </ol>
+            {/* 第一道没过的闸门才是用户该处理的 —— 说清楚 */}
+            {(() => {
+              const first = link.gates.find((g) => !g.pass)
+              if (!first) return null
+              return (
+                <div className="mt-1 text-[10px] text-dim/80">
+                  卡在「{first.gate}」。
+                  {first.by === 'rule'
+                    ? '这条是本地规则拦的，改配置能解决。'
+                    : '这条是模型判断的，可能要换个接法。'}
+                </div>
+              )
+            })()}
+          </div>
+        ) : null}
+
+        {/* 待确认的变更（过了全部闸门） */}
+        {link.pendingChanges?.length ? (
+          <div>
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-[10px] text-ok">待确认的变更</span>
+              <span className="text-[10px] text-dim/60">（还没写入配置文件）</span>
+            </div>
+            <div className="mt-1 space-y-1 rounded border border-ok/30 bg-ok/[0.05] px-2.5 py-2">
+              {link.pendingChanges.map((c, i) => (
+                <div key={`${c.path}-${i}`} className="text-[11px]">
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="break-all font-mono text-dim">{c.path}</span>
+                    {/* reload 决定用户改完要不要重启 —— 这个信息不能省 */}
+                    <span
+                      className={`ml-auto shrink-0 rounded px-1 text-[9px] ${
+                        c.reload === 'hot'
+                          ? 'bg-ok/15 text-ok'
+                          : 'bg-accent/15 text-accent'
+                      }`}
+                      title={
+                        c.reload === 'hot'
+                          ? '存盘即生效，不用重启'
+                          : '需要重启 Jarvis 才生效'
+                      }
+                    >
+                      {c.reload === 'hot' ? '热加载' : '需重启'}
+                    </span>
+                  </div>
+                  <div className="break-all font-mono text-ink/90">
+                    = {formatPendingValue(c.value)}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <a
+              href="#settings"
+              onClick={(e) => {
+                e.preventDefault()
+                window.location.hash = '#settings'
+              }}
+              className="mt-1.5 inline-block text-[11px] text-ok transition-opacity hover:opacity-80"
+            >
+              去设置页确认并应用 →
+            </a>
           </div>
         ) : null}
 

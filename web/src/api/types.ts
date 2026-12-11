@@ -372,6 +372,49 @@ export interface LinkResponse {
   decided_by: 'rule' | 'llm'
   /** 只在模型建议改配置时出现。 */
   config_changes?: LinkConfigChange[]
+  /**
+   * 五道闸门的逐项结论。
+   *
+   * # 为什么前端要拿到它
+   *
+   * 只说「不通过」而不说是哪道闸门拦的，用户不知道该改什么。
+   * 「规则」拦的改配置能解决，「技术方案」拦的要换接法 ——
+   * 这两种的处理方式完全不同。
+   *
+   * 顺序固定：规则 → 技术方案 → 字段校验 → 风险评估 → 复核。
+   * 前四道任一没过就不会有第五道（省一次模型调用）。
+   */
+  gates?: LinkGate[]
+  /**
+   * 过了全部闸门、**等用户点确认**的变更。
+   *
+   * # 为什么叫 pending 而不是 applied
+   *
+   * 这些还没写进配置文件。闸门能挡住明显错的方案，挡不住
+   * 「看起来对但用户不想要」—— 那只有用户自己知道。
+   */
+  pending_changes?: LinkPendingChange[]
+}
+
+/** 一道闸门的结论。 */
+export interface LinkGate {
+  /** 闸门名，直接显示给用户。 */
+  gate: string
+  pass: boolean
+  /** 人话说明。通过也写（说明它是怎么过的）。 */
+  detail: string
+  /** 谁判的：`rule` 是本地规则（秒回），`llm` 是决策部（要等）。 */
+  by: 'rule' | 'llm'
+}
+
+/** 一条待落地的配置变更（已过闸门校验）。 */
+export interface LinkPendingChange {
+  /** 配置点路径。保证在白名单里。 */
+  path: string
+  /** 值。后端已按字段类型归一，形状不固定。 */
+  value: unknown
+  /** `hot` = 存盘即生效；`restart` = 要重启。用户要知道这个。 */
+  reload: 'hot' | 'restart'
 }
 
 /** `GET /v1/health` 里精简的适配器项（没有时间戳与会话数）。 */
