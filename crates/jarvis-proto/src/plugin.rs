@@ -52,6 +52,32 @@
 //! `stream`，宿主按非流式处理，回 `ChatOk`。
 //!
 //! 这个双向兼容是**刻意**的 —— 两个二进制独立部署，升级顺序不可控。
+//!
+//! # 版本 3：钩子与工具
+//!
+//! 版本 2 的协议只能表达「替我做一次对话」。版本 3 加了两个能力位：
+//!
+//! ```text
+//! 钩子（决策部在主流程的 4 个时机上回调宿主）
+//!   HookList  ──────>  │  「你挂哪些钩子？」
+//!   <──────  HookListOk │  [{hook, priority}, ...]（空数组 = 都不挂）
+//!   HookCall  ──────>  │  {hook, payload}
+//!   <──────  HookResult │  Continue / Modified / Blocked
+//!
+//! 工具（宿主向决策部注册能力，由模型调用）
+//!   ToolList  ──────>  │
+//!   <──────  ToolListOk │  [{name, description, parameters(JSON Schema)}, ...]
+//!   ToolCall  ──────>  │  {tool, arguments}
+//!   <──────  ToolResult │  {ok, content} / {ok: false, error}
+//! ```
+//!
+//! **向后兼容的落点**：`HookListOk` 的 `hooks` / `ToolListOk` 的 `tools`
+//! 都是 `#[serde(default)]` 的空数组。老宿主不认识这两个帧时，
+//! 决策部把「空清单」当成「没有钩子 / 没有工具」，整轮正常跑 ——
+//! 钩子表为空时主流程一个额外帧都不发（见 `RemoteHookHost::has_any`）。
+//!
+//! 这正是「版本不匹配」与「版本匹配但功能缺失」在体验上必须一致的地方：
+//! 用户不该因为宿主的版本号而看到完全不同的对话行为。
 
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +130,284 @@ pub enum PluginFrame {
 
     /// 宿主即将退出（正常关闭）。
     Bye(ByeNotice),
+
+    // ------------------------------------------------------------------
+    // 版本 3：钩子能力位 + 工具能力位
+    // ------------------------------------------------------------------
+    //
+    // # 为什么加这两组帧
+    //
+    // 版本 2 的协议只能表达「替我做一次对话」。而插件真正有用的地方是
+    // **挂在别人的流程上**：改一改提示词、拦一条不该发的回复、注册一个
+    // 自己的工具。AstrBot 用 24 个钩子点覆盖这些场景，这里归并成 4 类
+    // （见 [`HOOK_ON_LLM_REQUEST`] 等常量），因为其余 20 个都能落到这 4 个
+    // 时机上 —— 帧数量少，宿主实现成本就低，跨进程往返也少。
+    //
+    // # 为什么「列清单」也要一个帧
+    //
+    // 决策部不能假设宿主挂了哪些钩子。它必须先问（`HookList`），拿到
+    // 清单后才知道「这轮要不要发 HookCall」。否则每一轮都要盲发 4 个帧，
+    // 而宿主可能一个都不认 —— 那 4 次往返全是白跑的。
+    /// 查询钩子清单：决策部 → 宿主。
+    HookList(HookListRequest),
+
+    /// 钩子清单：宿主 → 决策部。
+    ///
+    /// 空 `hooks` 是**完全合法**的回答，含义是「我什么都不挂」。
+    /// 决策部据此把钩子表当作空表，后续一轮对话里一个钩子帧都不发。
+    HookListOk(HookListResponse),
+
+    /// 调用一个钩子：决策部 → 宿主。
+    HookCall(HookCallRequest),
+
+    /// 钩子结果：宿主 → 决策部。
+    ///
+    /// 三种结果见 [`HookOutcome`]：放行 / 改写 / 拦下。
+    HookResult(HookResultFrame),
+
+    /// 查询工具清单：决策部 → 宿主。
+    ToolList(ToolListRequest),
+
+    /// 工具清单：宿主 → 决策部。
+    ToolListOk(ToolListResponse),
+
+    /// 调用一个工具：决策部 → 宿主。
+    ToolCall(ToolCallRequest),
+
+    /// 工具结果：宿主 → 决策部。
+    ///
+    /// 成功与失败用同一个帧（带 `ok` 字段）而不是两个变体：
+    /// 工具的失败是**业务结果**（参数不对、查不到），不是协议错误，
+    /// 上层要把它当成「模型拿到的一段文本」继续往下走。
+    ToolResult(ToolResultFrame),
+}
+
+// ---------------------------------------------------------------------------
+// 钩子：4 类时机
+// ---------------------------------------------------------------------------
+//
+// AstrBot 有 24 个钩子点，这里归并成 4 个。归并的依据是**决策部主流程上
+// 真正存在的分歧点**，不是「AstrBot 有什么」：
+//
+// | 这里的钩子 | 覆盖 AstrBot 的哪些点 |
+// |---|---|
+// | `on_turn_begin` | 收到消息、预处理、是否响应、限流、唤醒词 |
+// | `on_llm_request` | 请求前改上下文、注入人格、拼工具说明、改模型参数 |
+// | `on_llm_response` | 拿到回复后改写、过滤、补格式、算 token |
+// | `on_turn_end` | 发送后统计、写历史、清理会话状态、失败回调 |
+//
+// 归并的理由：钩子的**能力**取决于它在流程里的位置，不取决于它的名字。
+// 24 个名字里有一半落在同一个位置上（比如「请求前」有 5 个不同的钩子
+// 分别改人格、改上下文、改工具、改参数、改模型），它们能做的事完全一样
+// —— 都是「拿到 messages，交回 messages」。做成 5 个帧只是让宿主多写
+// 5 个 match 分支。
+
+/// 钩子名：调模型之前。可以改写 `messages`。
+pub const HOOK_ON_LLM_REQUEST: &str = "on_llm_request";
+
+/// 钩子名：拿到模型回复之后。可以改写回复文本。
+pub const HOOK_ON_LLM_RESPONSE: &str = "on_llm_response";
+
+/// 钩子名：一轮对话开始（还没调模型）。
+pub const HOOK_ON_TURN_BEGIN: &str = "on_turn_begin";
+
+/// 钩子名：一轮对话结束（回复已定稿，等价于 AstrBot 的 `after_message_sent`）。
+pub const HOOK_ON_TURN_END: &str = "on_turn_end";
+
+/// 全部合法钩子名。
+///
+/// # 为什么要一个数组而不是只写常量
+///
+/// 决策部要能判断「宿主报了一个我不认识的钩子名」并跳过它 —— 那是
+/// 「宿主比决策部新」的正常情况，不该报错。有了这个数组，判断就是一次
+/// 线性查找（4 个元素，比建 HashSet 便宜）。
+pub const KNOWN_HOOKS: [&str; 4] = [
+    HOOK_ON_LLM_REQUEST,
+    HOOK_ON_LLM_RESPONSE,
+    HOOK_ON_TURN_BEGIN,
+    HOOK_ON_TURN_END,
+];
+
+/// 一个钩子的声明。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HookSpec {
+    /// 钩子名。见 [`KNOWN_HOOKS`]。
+    pub hook: String,
+    /// 顺序：**小的先跑**。
+    ///
+    /// # 为什么用整数而不是「注册顺序」
+    ///
+    /// 注册顺序取决于宿主的加载顺序，而那取决于文件系统枚举顺序 ——
+    /// 不可复现。整数是显式的：想插到最前面就写负数，想垫底就写很大。
+    #[serde(default)]
+    pub priority: i32,
+}
+
+/// 查询钩子清单。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HookListRequest {
+    pub request_id: String,
+}
+
+/// 钩子清单应答。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HookListResponse {
+    pub request_id: String,
+    /// 宿主挂了哪些钩子。空 = 一个都没挂（合法）。
+    #[serde(default)]
+    pub hooks: Vec<HookSpec>,
+}
+
+/// 调用一个钩子。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HookCallRequest {
+    pub request_id: String,
+    /// 钩子名。
+    pub hook: String,
+    /// 交给钩子的数据。形状**按钩子而定**（见 `docs/PLUGIN-HOOKS.md`）：
+    ///
+    /// * `on_turn_begin`：`{"user_text": "..."}`
+    /// * `on_llm_request`：`{"messages": [{"role","content"}], "stage": "decide"}`
+    /// * `on_llm_response`：`{"text": "...", "user_text": "..."}`
+    /// * `on_turn_end`：`{"reply": "...", "executed": bool, "task_id": ...}`
+    ///
+    /// # 为什么是 `Value` 而不是为每个钩子定义强类型
+    ///
+    /// 钩子的 payload 是**宿主与决策部共同演化**的部分：决策部想多给一个
+    /// 字段（比如 `stage`），不该逼所有宿主升级。用 `Value` 之后，
+    /// 多给的字段老宿主直接忽略，缺的字段新宿主用 `#[serde(default)]` 兜住。
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+/// 钩子的三种结果。
+///
+/// # 为什么是三个而不是「放行 / 拦下」两个
+///
+/// 「改写」是钩子最常用的能力（补一句系统提示、去掉一段敏感词、
+/// 把回复翻译成另一种语言）。没有它，钩子只能「原样放行」或「整条拦掉」，
+/// 而后者对绝大多数需求都太重。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum HookOutcome {
+    /// 不改，放行。
+    Continue,
+    /// 改了内容。`payload` 的形状按钩子而定，与请求 payload 同形。
+    Modified {
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
+    /// 拦下，并说明原因。
+    ///
+    /// `reason` 会**直接给到用户**（`on_turn_begin` / `on_llm_request` 拦下时
+    /// 就是这一轮的回复）。所以它应当是给人看的话，不是堆栈。
+    Blocked {
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+impl HookOutcome {
+    /// 是不是「放行」。
+    pub fn is_continue(&self) -> bool {
+        matches!(self, HookOutcome::Continue)
+    }
+
+    /// 是不是「拦下」。
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, HookOutcome::Blocked { .. })
+    }
+
+    /// 拦下的原因（不是拦下时为空）。
+    pub fn blocked_reason(&self) -> Option<&str> {
+        match self {
+            HookOutcome::Blocked { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// 钩子调用结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HookResultFrame {
+    pub request_id: String,
+    pub outcome: HookOutcome,
+}
+
+// ---------------------------------------------------------------------------
+// 工具：让 Python 侧能注册工具
+// ---------------------------------------------------------------------------
+
+/// 一个工具的声明。
+///
+/// # 为什么叫 `WireToolSpec` 而不是 `ToolSpec`
+///
+/// 决策部内部已经有 `jarvis_brain::tools::ToolSpec`（带 `kind`、`params`）。
+/// 那是**进程内**的工具模型，与这里的协议模型不是一回事：内部模型已经
+/// 决定了「走执行部还是内部处理」，而宿主注册的工具一律是
+/// 「回调宿主进程」——那对决策部来说是一种 `ToolKind::External`。
+/// 两个类型分开，转换在决策部里做，协议层不认识 `ToolKind`。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WireToolSpec {
+    /// 工具名。模型会用这个名字调用它，所以要挑得像动词。
+    pub name: String,
+    /// 一句话说明。**这段文字会进提示词**，写清「什么时候该用它」。
+    pub description: String,
+    /// 参数 JSON Schema。
+    ///
+    /// 必须是一个 JSON Schema 对象（`{"type":"object","properties":{...}}`），
+    /// 不是自定义格式 —— 宿主侧通常已经有现成的 schema 想直接复用。
+    #[serde(default = "empty_schema")]
+    pub parameters: serde_json::Value,
+}
+
+/// 空参数 schema：`{"type":"object","properties":{}}`。
+///
+/// 不能用 `Value::Null` 当缺省：模型看到 `parameters: null` 会以为
+/// 「这个工具的参数形状未知」，而不是「它不要参数」。
+fn empty_schema() -> serde_json::Value {
+    serde_json::json!({ "type": "object", "properties": {} })
+}
+
+/// 查询工具清单。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolListRequest {
+    pub request_id: String,
+}
+
+/// 工具清单应答。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolListResponse {
+    pub request_id: String,
+    #[serde(default)]
+    pub tools: Vec<WireToolSpec>,
+}
+
+/// 调用一个工具。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCallRequest {
+    pub request_id: String,
+    pub tool: String,
+    /// 参数。按该工具声明的 JSON Schema 组织。
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+/// 工具调用结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolResultFrame {
+    pub request_id: String,
+    /// 工具是否成功完成。
+    ///
+    /// 失败不是协议错误 —— 参数不合法、外部服务查不到、权限不足，
+    /// 这些都是**工具的正常回答**，模型应当看到并据此再组织语言。
+    pub ok: bool,
+    /// 成功时的结果文本（或 JSON 的字符串形式）。
+    #[serde(default)]
+    pub content: String,
+    /// 失败时的原因。
+    #[serde(default)]
+    pub error: String,
 }
 
 /// 协议版本。改动帧结构时递增。
@@ -113,7 +417,20 @@ pub enum PluginFrame {
 /// 决策部与插件宿主是两个**独立部署**的二进制。升级其中一个而另一个没跟上，
 /// 是必然会发生的场景。没有版本号的话，症状是「某个字段解析失败」，
 /// 排查起来要翻两边的代码。
-pub const PROTOCOL_VERSION: u32 = 2;
+/// # 版本历史
+///
+/// | 版本 | 加了什么 | 老宿主不认时的表现 |
+/// |---|---|---|
+/// | 1 | `Hello` / `Ready` / `Chat` / `ChatOk` / `ChatErr` / `Bye` | — |
+/// | 2 | `ChatChunk` / `ChatDone`（流式） | 回 `ChatOk`，失去逐字效果 |
+/// | 3 | `HookList*` / `HookCall` / `HookResult` / `ToolList*` / `ToolCall` / `ToolResult` | 钩子表为空，正常跑 |
+///
+/// 版本 3 的兼容策略与 2 不同：2 是「老宿主回老帧，新决策部认两种收尾」；
+/// 3 是「新决策部**先问**老宿主有哪些钩子，老宿主不认识 `HookList` 就会
+/// 忽略它或直接断开 —— 两种都必须收敛成『没有钩子』，而不是整轮报错」。
+/// 所以 [`crate::plugin::HookListResponse`] 的空 `hooks` 是一个**显式的
+/// 降级信号**，不是错误状态。
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// 握手请求。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -288,14 +605,38 @@ pub struct ByeNotice {
 
 impl PluginFrame {
     /// 这个帧是不是「响应」类（由宿主发出）。
+    ///
+    /// # 判据是「谁发的」而不是「带不带 request_id」
+    ///
+    /// 钩子与工具的两组帧**都带** `request_id` —— 请求帧与响应帧的 id 相同
+    /// （它们是一对）。所以不能用 `request_id().is_some()` 判方向，
+    /// 必须显式列出响应变体。
     pub fn is_response(&self) -> bool {
         matches!(
             self,
-            PluginFrame::Ready(_) | PluginFrame::ChatOk(_) | PluginFrame::ChatErr(_)
+            PluginFrame::Ready(_)
+                | PluginFrame::ChatOk(_)
+                | PluginFrame::ChatErr(_)
+                | PluginFrame::ChatChunk(_)
+                | PluginFrame::ChatDone(_)
+                | PluginFrame::HookListOk(_)
+                | PluginFrame::HookResult(_)
+                | PluginFrame::ToolListOk(_)
+                | PluginFrame::ToolResult(_)
         )
     }
 
     /// 取出请求 id（如果有）。
+    ///
+    /// # 覆盖范围
+    ///
+    /// 所有「成对」的帧：对话（`Chat` / `ChatOk` / `ChatErr` / `ChatChunk` /
+    /// `ChatDone`）、钩子（`HookList` / `HookListOk` / `HookCall` / `HookResult`）、
+    /// 工具（`ToolList` / `ToolListOk` / `ToolCall` / `ToolResult`）。
+    ///
+    /// `Hello` / `Bye` 没有 id：它们在协议上只有一个实例，不需要配对。
+    /// 漏掉任何一个新变体的后果是**读循环收不到分发** —— 那个请求会一直
+    /// 等到超时。`request_id_covers_every_paired_variant` 测试守着这条。
     pub fn request_id(&self) -> Option<&str> {
         match self {
             PluginFrame::Chat(r) => Some(&r.request_id),
@@ -303,8 +644,56 @@ impl PluginFrame {
             PluginFrame::ChatErr(e) => Some(&e.request_id),
             PluginFrame::ChatChunk(c) => Some(&c.request_id),
             PluginFrame::ChatDone(d) => Some(&d.request_id),
+            PluginFrame::HookList(r) => Some(&r.request_id),
+            PluginFrame::HookListOk(r) => Some(&r.request_id),
+            PluginFrame::HookCall(r) => Some(&r.request_id),
+            PluginFrame::HookResult(r) => Some(&r.request_id),
+            PluginFrame::ToolList(r) => Some(&r.request_id),
+            PluginFrame::ToolListOk(r) => Some(&r.request_id),
+            PluginFrame::ToolCall(r) => Some(&r.request_id),
+            PluginFrame::ToolResult(r) => Some(&r.request_id),
             _ => None,
         }
+    }
+
+    /// 这个帧是不是「请求类」（由决策部发出）。
+    ///
+    /// 与 [`Self::is_response`] 互补。做成一正一反两个方法而不是
+    /// `!is_response()` 的原因：`Hello` / `Bye` 两个都不是，
+    /// 用否定会把它们误分类。
+    pub fn is_request(&self) -> bool {
+        matches!(
+            self,
+            PluginFrame::Chat(_)
+                | PluginFrame::HookList(_)
+                | PluginFrame::HookCall(_)
+                | PluginFrame::ToolList(_)
+                | PluginFrame::ToolCall(_)
+        )
+    }
+
+    /// 这个帧是不是「收尾帧」—— 收到它之后，这一个 `request_id` 不该再有后续。
+    ///
+    /// # 为什么这个判据要和 `is_response` 分开
+    ///
+    /// `ChatChunk` 是响应但不是收尾：后面还有 `ChatDone`。读循环靠这个
+    /// 决定「从 pending 表里移除登记」还是「保留登记继续等下一帧」。
+    /// 判错的后果在两种方向上都是 bug：
+    ///
+    /// * 早移除 → 后面的 chunk 变成「无人认领」，逐字效果断在半路；
+    /// * 晚移除 → 登记泄漏，宿主崩溃时那张表里全是死通道。
+    pub fn is_final(&self) -> bool {
+        matches!(
+            self,
+            PluginFrame::ChatOk(_)
+                | PluginFrame::ChatErr(_)
+                | PluginFrame::ChatDone(_)
+                | PluginFrame::HookListOk(_)
+                | PluginFrame::HookResult(_)
+                | PluginFrame::ToolListOk(_)
+                | PluginFrame::ToolResult(_)
+                | PluginFrame::Bye(_)
+        )
     }
 }
 
@@ -412,6 +801,445 @@ mod tests {
                 assert_eq!(r.model, "", "缺省模型名是空");
             }
             other => panic!("类型错了: {other:?}"),
+        }
+    }
+
+    // ===== 版本 3：钩子帧 =====
+
+    #[test]
+    fn protocol_version_is_three() {
+        // 版本号本身是一条契约：改了它，所有已部署宿主都会在握手阶段被拒。
+        // 这条测试让「不小心改回去」变成一次编译后立刻可见的失败。
+        assert_eq!(PROTOCOL_VERSION, 3, "版本 3 才带钩子与工具帧");
+    }
+
+    #[test]
+    fn hook_list_roundtrips() {
+        let f = PluginFrame::HookList(HookListRequest {
+            request_id: "h-1".into(),
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    #[test]
+    fn hook_list_ok_roundtrips_with_priorities() {
+        let f = PluginFrame::HookListOk(HookListResponse {
+            request_id: "h-1".into(),
+            hooks: vec![
+                HookSpec {
+                    hook: HOOK_ON_TURN_BEGIN.into(),
+                    priority: -10,
+                },
+                HookSpec {
+                    hook: HOOK_ON_LLM_REQUEST.into(),
+                    priority: 0,
+                },
+                HookSpec {
+                    hook: HOOK_ON_TURN_END.into(),
+                    priority: 100,
+                },
+            ],
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    #[test]
+    fn hook_call_roundtrips_with_payload() {
+        let f = PluginFrame::HookCall(HookCallRequest {
+            request_id: "h-2".into(),
+            hook: HOOK_ON_LLM_REQUEST.into(),
+            payload: serde_json::json!({
+                "stage": "decide",
+                "messages": [{"role": "system", "content": "你是助手"}],
+            }),
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    #[test]
+    fn hook_result_continue_roundtrips() {
+        let f = PluginFrame::HookResult(HookResultFrame {
+            request_id: "h-2".into(),
+            outcome: HookOutcome::Continue,
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    #[test]
+    fn hook_result_modified_roundtrips() {
+        let f = PluginFrame::HookResult(HookResultFrame {
+            request_id: "h-2".into(),
+            outcome: HookOutcome::Modified {
+                payload: serde_json::json!({"messages": [{"role": "system", "content": "改过"}]}),
+            },
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    #[test]
+    fn hook_result_blocked_roundtrips() {
+        let f = PluginFrame::HookResult(HookResultFrame {
+            request_id: "h-3".into(),
+            outcome: HookOutcome::Blocked {
+                reason: "命中了敏感词".into(),
+            },
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    /// 三种结果在线上必须能被人肉读出来 —— `decision` 是判别式，
+    /// 靠它 match，不靠「有没有 payload 字段」猜。
+    #[test]
+    fn hook_outcome_wire_shape_is_stable() {
+        let cont = serde_json::to_string(&HookOutcome::Continue).unwrap();
+        assert!(cont.contains(r#""decision":"continue""#), "{cont}");
+
+        let modified = serde_json::to_string(&HookOutcome::Modified {
+            payload: serde_json::json!({"text": "x"}),
+        })
+        .unwrap();
+        assert!(modified.contains(r#""decision":"modified""#), "{modified}");
+        assert!(modified.contains(r#""payload""#), "{modified}");
+
+        let blocked = serde_json::to_string(&HookOutcome::Blocked {
+            reason: "no".into(),
+        })
+        .unwrap();
+        assert!(blocked.contains(r#""decision":"blocked""#), "{blocked}");
+        assert!(blocked.contains(r#""reason":"no""#), "{blocked}");
+    }
+
+    /// 空钩子清单是**合法的降级信号**，必须能正常反序列化。
+    ///
+    /// 这条测试守的是 v3 兼容策略的落点：老宿主不认识 `HookList` 时，
+    /// 决策部最终看到的就是这个形状。如果它解析失败，降级路径就没了。
+    #[test]
+    fn empty_hook_list_is_valid() {
+        let json = r#"{"type":"hook_list_ok","request_id":"h-1","hooks":[]}"#;
+        let f: PluginFrame = serde_json::from_str(json).expect("空清单必须可解析");
+        match f {
+            PluginFrame::HookListOk(r) => assert!(r.hooks.is_empty()),
+            other => panic!("类型错了: {other:?}"),
+        }
+    }
+
+    /// `hooks` 字段整体缺席也要能解析 —— 那是最省的「我没有钩子」写法。
+    #[test]
+    fn hook_list_ok_without_hooks_field_tolerated() {
+        let json = r#"{"type":"hook_list_ok","request_id":"h-1"}"#;
+        let f: PluginFrame = serde_json::from_str(json).expect("缺 hooks 字段应当可解析");
+        match f {
+            PluginFrame::HookListOk(r) => assert!(r.hooks.is_empty(), "缺省是空表"),
+            other => panic!("类型错了: {other:?}"),
+        }
+    }
+
+    /// `HookSpec.priority` 缺省为 0 —— 宿主可以只写钩子名。
+    #[test]
+    fn hook_spec_priority_defaults_to_zero() {
+        let json = r#"{"hook":"on_turn_begin"}"#;
+        let spec: HookSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(spec.priority, 0);
+    }
+
+    // ===== 版本 3：工具帧 =====
+
+    #[test]
+    fn tool_list_roundtrips() {
+        let f = PluginFrame::ToolList(ToolListRequest {
+            request_id: "t-1".into(),
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    #[test]
+    fn tool_list_ok_roundtrips_with_schema() {
+        let f = PluginFrame::ToolListOk(ToolListResponse {
+            request_id: "t-1".into(),
+            tools: vec![WireToolSpec {
+                name: "search_notes".into(),
+                description: "在笔记库里搜索".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "关键词"},
+                        "limit": {"type": "integer", "default": 10},
+                    },
+                    "required": ["query"],
+                }),
+            }],
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    /// 工具不声明参数时要补一个空 object schema，而不是 `null`。
+    ///
+    /// # 为什么这条重要
+    ///
+    /// 模型看到 `parameters: null` 会理解成「参数形状未知」，于是乱猜。
+    /// `{"type":"object","properties":{}}` 才明确表达「这个工具不要参数」。
+    #[test]
+    fn tool_spec_defaults_to_empty_object_schema() {
+        let json = r#"{"name":"ping","description":"拍一下"}"#;
+        let spec: WireToolSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(spec.parameters["type"], "object");
+        assert!(
+            spec.parameters["properties"].as_object().unwrap().is_empty(),
+            "缺省 properties 要是空对象: {}",
+            spec.parameters
+        );
+    }
+
+    #[test]
+    fn tool_call_roundtrips_with_arguments() {
+        let f = PluginFrame::ToolCall(ToolCallRequest {
+            request_id: "t-2".into(),
+            tool: "search_notes".into(),
+            arguments: serde_json::json!({"query": "会议", "limit": 3}),
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    #[test]
+    fn tool_result_ok_roundtrips() {
+        let f = PluginFrame::ToolResult(ToolResultFrame {
+            request_id: "t-2".into(),
+            ok: true,
+            content: "找到 3 条".into(),
+            error: String::new(),
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    /// 失败也是**业务结果**，不是协议错误 —— 同一个帧带 `ok: false`。
+    #[test]
+    fn tool_result_failure_roundtrips() {
+        let f = PluginFrame::ToolResult(ToolResultFrame {
+            request_id: "t-3".into(),
+            ok: false,
+            content: String::new(),
+            error: "缺少参数 query".into(),
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    #[test]
+    fn empty_tool_list_is_valid() {
+        let json = r#"{"type":"tool_list_ok","request_id":"t-1","tools":[]}"#;
+        let f: PluginFrame = serde_json::from_str(json).expect("空工具表必须可解析");
+        match f {
+            PluginFrame::ToolListOk(r) => assert!(r.tools.is_empty()),
+            other => panic!("类型错了: {other:?}"),
+        }
+    }
+
+    // ===== 分类方法的覆盖性 =====
+
+    /// **每一个成对帧都必须能被 `request_id()` 取到 id。**
+    ///
+    /// # 这条测试守的是什么
+    ///
+    /// 漏掉一个变体的后果不是编译错误 —— `_ => None` 会兜住它。
+    /// 后果是读循环拿到 `None` 就直接丢弃那个帧，于是对应的请求
+    /// **一直等到超时**才失败。那种 bug 在线上表现为「偶尔卡两分钟」，
+    /// 极难定位。所以用一条测试把所有变体列出来逐个断言。
+    #[test]
+    fn request_id_covers_every_paired_variant() {
+        let cases: Vec<PluginFrame> = vec![
+            PluginFrame::Chat(ChatRequest {
+                request_id: "id-chat".into(),
+                messages: vec![],
+                json_mode: false,
+                stream: false,
+            }),
+            PluginFrame::ChatOk(ChatResponse {
+                request_id: "id-ok".into(),
+                content: String::new(),
+                usage: WireUsage::default(),
+                model: String::new(),
+            }),
+            PluginFrame::ChatErr(ChatError {
+                request_id: "id-err".into(),
+                kind: "x".into(),
+                message: "y".into(),
+            }),
+            PluginFrame::ChatChunk(ChatChunk {
+                request_id: "id-chunk".into(),
+                delta: "d".into(),
+            }),
+            PluginFrame::ChatDone(ChatDone {
+                request_id: "id-done".into(),
+                content: String::new(),
+                usage: WireUsage::default(),
+                model: String::new(),
+                saw_finish: true,
+                frames: 0,
+            }),
+            PluginFrame::HookList(HookListRequest {
+                request_id: "id-hooklist".into(),
+            }),
+            PluginFrame::HookListOk(HookListResponse {
+                request_id: "id-hooklistok".into(),
+                hooks: vec![],
+            }),
+            PluginFrame::HookCall(HookCallRequest {
+                request_id: "id-hookcall".into(),
+                hook: HOOK_ON_TURN_BEGIN.into(),
+                payload: serde_json::Value::Null,
+            }),
+            PluginFrame::HookResult(HookResultFrame {
+                request_id: "id-hookresult".into(),
+                outcome: HookOutcome::Continue,
+            }),
+            PluginFrame::ToolList(ToolListRequest {
+                request_id: "id-toollist".into(),
+            }),
+            PluginFrame::ToolListOk(ToolListResponse {
+                request_id: "id-toollistok".into(),
+                tools: vec![],
+            }),
+            PluginFrame::ToolCall(ToolCallRequest {
+                request_id: "id-toolcall".into(),
+                tool: "t".into(),
+                arguments: serde_json::Value::Null,
+            }),
+            PluginFrame::ToolResult(ToolResultFrame {
+                request_id: "id-toolresult".into(),
+                ok: true,
+                content: String::new(),
+                error: String::new(),
+            }),
+        ];
+
+        for f in cases {
+            assert!(
+                f.request_id().is_some(),
+                "帧 {f:?} 取不到 request_id —— 读循环会丢弃它，对应请求会等到超时"
+            );
+        }
+
+        // 两帧不该有 id：它们在协议上只有一个实例。
+        assert_eq!(
+            PluginFrame::Bye(ByeNotice { reason: "x".into() }).request_id(),
+            None
+        );
+        assert_eq!(
+            PluginFrame::Hello(PluginHello {
+                protocol_version: 3,
+                wants: vec![],
+            })
+            .request_id(),
+            None
+        );
+    }
+
+    /// 每个帧要么是请求、要么是响应，不能两个都不是（`Hello`/`Bye` 除外）。
+    #[test]
+    fn request_and_response_are_complementary() {
+        let paired: Vec<PluginFrame> = vec![
+            PluginFrame::Chat(ChatRequest {
+                request_id: "a".into(),
+                messages: vec![],
+                json_mode: false,
+                stream: false,
+            }),
+            PluginFrame::HookList(HookListRequest {
+                request_id: "b".into(),
+            }),
+            PluginFrame::HookCall(HookCallRequest {
+                request_id: "c".into(),
+                hook: HOOK_ON_TURN_BEGIN.into(),
+                payload: serde_json::Value::Null,
+            }),
+            PluginFrame::ToolCall(ToolCallRequest {
+                request_id: "d".into(),
+                tool: "t".into(),
+                arguments: serde_json::Value::Null,
+            }),
+        ];
+        for f in paired {
+            assert!(f.is_request(), "{f:?} 应当是请求帧");
+            assert!(!f.is_response(), "{f:?} 不该同时是响应帧");
+        }
+
+        let responses: Vec<PluginFrame> = vec![
+            PluginFrame::HookListOk(HookListResponse {
+                request_id: "b".into(),
+                hooks: vec![],
+            }),
+            PluginFrame::HookResult(HookResultFrame {
+                request_id: "c".into(),
+                outcome: HookOutcome::Continue,
+            }),
+            PluginFrame::ToolResult(ToolResultFrame {
+                request_id: "d".into(),
+                ok: true,
+                content: String::new(),
+                error: String::new(),
+            }),
+        ];
+        for f in responses {
+            assert!(f.is_response(), "{f:?} 应当是响应帧");
+            assert!(!f.is_request(), "{f:?} 不该同时是请求帧");
+        }
+    }
+
+    /// `is_final` 必须把 `ChatChunk` 排除在外 —— 它是响应但没结束。
+    ///
+    /// 判错的后果：逐字效果断在半路（早移除），或登记泄漏（晚移除）。
+    #[test]
+    fn chat_chunk_is_response_but_not_final() {
+        let chunk = PluginFrame::ChatChunk(ChatChunk {
+            request_id: "a".into(),
+            delta: "d".into(),
+        });
+        assert!(chunk.is_response(), "chunk 是宿主发的");
+        assert!(!chunk.is_final(), "但后面还有 ChatDone");
+    }
+
+    /// 所有 v3 的响应帧都是收尾帧（它们都没有「后续增量」的概念）。
+    #[test]
+    fn v3_responses_are_all_final() {
+        let frames = vec![
+            PluginFrame::HookListOk(HookListResponse {
+                request_id: "a".into(),
+                hooks: vec![],
+            }),
+            PluginFrame::HookResult(HookResultFrame {
+                request_id: "b".into(),
+                outcome: HookOutcome::Continue,
+            }),
+            PluginFrame::ToolListOk(ToolListResponse {
+                request_id: "c".into(),
+                tools: vec![],
+            }),
+            PluginFrame::ToolResult(ToolResultFrame {
+                request_id: "d".into(),
+                ok: true,
+                content: String::new(),
+                error: String::new(),
+            }),
+        ];
+        for f in frames {
+            assert!(f.is_final(), "{f:?} 应当是收尾帧");
+        }
+    }
+
+    /// 四个钩子名互不相同，且都在 `KNOWN_HOOKS` 里。
+    #[test]
+    fn known_hooks_are_distinct_and_complete() {
+        let mut seen = std::collections::HashSet::new();
+        for h in KNOWN_HOOKS {
+            assert!(seen.insert(h), "钩子名重复：{h}");
+        }
+        assert_eq!(seen.len(), 4, "归并后应当正好 4 个钩子");
+        for h in [
+            HOOK_ON_LLM_REQUEST,
+            HOOK_ON_LLM_RESPONSE,
+            HOOK_ON_TURN_BEGIN,
+            HOOK_ON_TURN_END,
+        ] {
+            assert!(KNOWN_HOOKS.contains(&h), "常量 {h} 不在 KNOWN_HOOKS 里");
         }
     }
 }

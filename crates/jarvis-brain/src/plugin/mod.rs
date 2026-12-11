@@ -50,6 +50,10 @@ pub mod registry;
 /// 见模块文档：坏插件不该让整个决策部停摆。
 pub mod guard;
 pub mod remote;
+/// 跨进程的钩子与工具能力位。
+///
+/// 见模块文档：钩子失败不拖垮一轮对话，是这一层最重要的不变量。
+pub mod remote_hooks;
 pub mod supervised;
 /// 运行中任务对插件的引用登记（卸载保护的基础）。
 pub mod active_turns;

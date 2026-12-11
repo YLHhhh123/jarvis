@@ -408,7 +408,17 @@ mod tests {
     #[tokio::test]
     async fn error_returning_future_is_not_a_panic() {
         // 插件正常返回 Err 不算 panic —— 不该污染计数。
-        let r = guard_async("p", async { Ok::<&str, String>("v") }).await;
+        //
+        // # 这里为什么用独立 label（一起踩过的坑）
+        //
+        // 原本用的是 `"p"`，而 `concurrent_panics_are_all_counted` 也用
+        // `"p"` 连崩 8 次。`BREAKER_THRESHOLD` 是 3 —— 那条测试一跑完，
+        // `"p"` 就已经在全局熔断表里了。于是这条测试拿到的是
+        // 「已熔断，本次直接跳过」的 `Err`，`assert!(r.is_ok())` 随机失败。
+        //
+        // 症状是「单独跑必绿、全量跑约一半红」，红在一条看起来只是
+        // 「返回 Err 不算 panic」的断言上 —— 与熔断毫无关系的样子。
+        let r = guard_async("ok-returns-err", async { Ok::<&str, String>("v") }).await;
         // 插件返回 Ok 时 guard 透传，不该变成 CaughtPanic
         assert!(r.is_ok(), "正常返回不该被当成 panic");
         assert_eq!(r.unwrap().unwrap(), "v");
@@ -465,9 +475,17 @@ mod tests {
         // 并发 panic 不该丢计数。
         reset_panic_count();
         let mut hs = Vec::new();
+        // label 用独有的 `"breaker-test-concurrent"`。
+        //
+        // # 为什么不能用 `"p"`
+        //
+        // 用了它会把 `"p"` 熔断（连崩 8 次 >> 阈值 3），而别的测试
+        // 只要用同一个 label 就会被「直接跳过」—— 症状是那条测试
+        // 随机失败，且失败信息与熔断毫无关系。测试的 label 必须唯一，
+        // 这条是硬约定。
         for i in 0..8 {
             hs.push(tokio::spawn(async move {
-                let _ = guard_async::<_, ()>("p", async move {
+                let _ = guard_async::<_, ()>("breaker-test-concurrent", async move {
                     panic!("boom {i}");
                 })
                 .await;
@@ -480,6 +498,8 @@ mod tests {
             total_panics() >= 8,
             "8 次 panic 至少记 8 次（并发测试间可能累加）"
         );
+        // 收尾：把这条测试自己熔断掉的 label 清掉，别留给后续测试。
+        reset_breaker("breaker-test-concurrent");
     }
 
     // -----------------------------------------------------------------------
@@ -631,6 +651,21 @@ mod tests {
     /// 断言就会随机失败 —— 这类「偶尔红一次」最难查。
     #[test]
     fn broken_plugins_lists_them() {
+        // 与同模块其他改全局状态的测试串行 —— 见 `GLOBAL_STATE_LOCK` 的文档。
+        //
+        // # 这条锁是补上去的（一起踩过的坑）
+        //
+        // 这个测试原本不拿锁，理由是「它只用 bp-x / bp-y 两个独有 label，
+        // 与别人不共享状态」。但 `BREAKERS` 是**一张全局表**，而
+        // `record_failure` 里那句 `map.entry(...).or_insert(...)` 与
+        // `reset_breaker` 的 `map.remove(...)` 在同一张表上竞争：
+        // 别的测试反复 `reset_breaker` 时会与这里的三次 panic 交错，
+        // 表现是「单独跑必绿、并行跑约一半概率红」，红在
+        // `is_broken(name)` 这个断言上 —— 而它看起来完全不该失败。
+        //
+        // 拿同一把锁之后这条就确定性地绿了。代价是这条测试会等其他
+        // 全局状态测试跑完（毫秒级）。
+        let _guard = GLOBAL_STATE_LOCK.blocking_lock();
         for name in ["bp-x", "bp-y"] {
             // 先清一遍：万一上一轮（或别的用例）留下了状态
             reset_breaker(name);
