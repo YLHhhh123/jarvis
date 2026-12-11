@@ -1,0 +1,7 @@
+{
+  "plugins_dir": "plugins",
+  "chunk_size": 20,
+  "drain_timeout": 5.0,
+  "host_id": "",
+  "capabilities": []
+}

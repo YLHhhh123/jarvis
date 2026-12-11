@@ -1,0 +1,362 @@
+[
+  {
+    "name": "astrbot_plugin_relationship",
+    "loc": 1995,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_wakepro",
+    "loc": 1990,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_openai_server",
+    "loc": 1889,
+    "verdict": "SKIP-DUP:jarvis openai_compat.rs"
+  },
+  {
+    "name": "astrbot_plugin_music",
+    "loc": 1865,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_game_vm",
+    "loc": 1861,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_worldbook",
+    "loc": 1826,
+    "verdict": "MERGE:pipeline.worldbook"
+  },
+  {
+    "name": "astrbot_plugin_points_shop",
+    "loc": 1822,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_context_pipeline",
+    "loc": 1636,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_quote_pool",
+    "loc": 1634,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_session_gate",
+    "loc": 1542,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_touhou_kb",
+    "loc": 1479,
+    "verdict": "DATA:kb-import-script"
+  },
+  {
+    "name": "astrbot_plugin_broadcast",
+    "loc": 1451,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_kb_inbox",
+    "loc": 1270,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_quote_timer",
+    "loc": 1185,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_chat_memory_kb",
+    "loc": 1105,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_pokepro",
+    "loc": 1028,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_bot_guard",
+    "loc": 1016,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_portrayal",
+    "loc": 996,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_tattle",
+    "loc": 909,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_ticket",
+    "loc": 901,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_pc_remote",
+    "loc": 829,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_webchat",
+    "loc": 796,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_emoji_like",
+    "loc": 705,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_smart_segmentation",
+    "loc": 680,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_hutao_panel",
+    "loc": 676,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_forward_parser",
+    "loc": 653,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_update_notice",
+    "loc": 635,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_web_learner",
+    "loc": 629,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_cmd_index",
+    "loc": 581,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_video_vision",
+    "loc": 574,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_anysearch",
+    "loc": 562,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_ignore_user",
+    "loc": 540,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_self_iterative_core",
+    "loc": 534,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_account_bind",
+    "loc": 531,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_prompt_compress",
+    "loc": 519,
+    "verdict": "MERGE:pipeline.prompt_compress"
+  },
+  {
+    "name": "astrbot_plugin_ai_bridge",
+    "loc": 515,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_kb_topic_ask",
+    "loc": 500,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_tg_kit",
+    "loc": 487,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_dsh_memory_sync",
+    "loc": 476,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_add_supplier",
+    "loc": 470,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_LLMPerception",
+    "loc": 465,
+    "verdict": "MERGE:pipeline.llm_perception"
+  },
+  {
+    "name": "astrbot_plugin_group_llm_guard",
+    "loc": 436,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_jm_downloader",
+    "loc": 436,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_workflow_learner",
+    "loc": 410,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_wbank",
+    "loc": 406,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_restart",
+    "loc": 395,
+    "verdict": "SKIP-OPS:systemd"
+  },
+  {
+    "name": "多模态临时路由",
+    "loc": 387,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_group_context",
+    "loc": 386,
+    "verdict": "MERGE:pipeline.group_context"
+  },
+  {
+    "name": "astrbot_plugin_dsh_relay",
+    "loc": 386,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_stop_hutao",
+    "loc": 367,
+    "verdict": "SKIP-OPS:hardcoded env"
+  },
+  {
+    "name": "astrbot_plugin_promise_keeper",
+    "loc": 353,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_group_album",
+    "loc": 337,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_feature_toggle",
+    "loc": 333,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_cross_group_memory",
+    "loc": 310,
+    "verdict": "MERGE:pipeline.cross_group_memory"
+  },
+  {
+    "name": "astrbot_plugin_qzone_share_resolver",
+    "loc": 309,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_qqprofile",
+    "loc": 247,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_zanwo",
+    "loc": 239,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_wx_binder",
+    "loc": 229,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_cross_group",
+    "loc": 222,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_account_link",
+    "loc": 204,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_azurlane_assistant",
+    "loc": 203,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_at_all",
+    "loc": 197,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_monitor",
+    "loc": 163,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_msg_search",
+    "loc": 160,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_tool_reply_dedup",
+    "loc": 136,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_txapi_status",
+    "loc": 126,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_cmd_llm_guard",
+    "loc": 122,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_napcat_restart",
+    "loc": 121,
+    "verdict": "SKIP-OPS:no napcat"
+  },
+  {
+    "name": "astrbot_plugin_deepseek_automatic_switch",
+    "loc": 113,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_cascade_router",
+    "loc": 85,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_payqr",
+    "loc": 76,
+    "verdict": "PORT"
+  },
+  {
+    "name": "astrbot_plugin_customized_active_reply_prompt",
+    "loc": 66,
+    "verdict": "MERGE:pipeline.active_reply_prompt"
+  }
+]

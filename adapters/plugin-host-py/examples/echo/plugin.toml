@@ -1,0 +1,5 @@
+id = "echo"
+main = "main.py"
+version = "0.1.0"
+description = "最小示例：回显最后一条 user 消息，并演示钩子与工具"
+capabilities = ["chat", "hooks", "tools"]
