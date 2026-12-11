@@ -1,0 +1,36 @@
+name = "matrix"
+version = "1.0.0"
+description = "Matrix Client-Server API 适配器（/sync 长轮询）"
+entry = "adapter:MatrixAdapter"
+
+[config_schema]
+# 家服务器根地址。不要带 /_matrix 前缀，api.py 自己拼。
+homeserver = { type = "string", default = "https://matrix.org" }
+
+# 两种认证方式二选一，优先级：access_token > user_id + password。
+# access_token 是常态（用一次 login 换来的长期凭证）；
+# 留空时才用 user_id + password 现场登录一次，适合首次部署。
+# 两者都没配时 start() 会抛一条说清原因的 RuntimeError。
+access_token = { type = "string", default = "", secret = true }
+user_id = { type = "string", default = "" }
+password = { type = "string", default = "", secret = true }
+
+# 登录时申请的 device 显示名，方便在 Element 的「已登录设备」里认出来。
+device_name = { type = "string", default = "jarvis-adapter" }
+
+# Matrix 没有「指令」概念，这里沿用其它插件的约定：
+# 正文去掉左侧空白后以此开头即 is_command=True。空串 = 不识别指令。
+command_prefix = { type = "string", default = "!" }
+
+# 只响应这些房间（逗号/空格分隔，空 = 全部）。房间 id 形如 !abc:matrix.org。
+allow_room_ids = { type = "string", default = "" }
+
+# /sync 的长轮询挂起时长（毫秒）。服务端会在「有事件」或「超时」时返回。
+# 太短 = 空转请求多；太长 = 停止时最多要等这么久才退出（stop 会 cancel，不受影响）。
+sync_timeout_ms = { type = "integer", default = 30000 }
+
+# 单次 REST 调用的超时（秒）。/sync 会在此基础上额外加余量，见 api.SYNC_TIMEOUT_MARGIN。
+request_timeout_seconds = { type = "integer", default = 10 }
+
+# event_id 去重窗口。2048 足够覆盖「服务端重复投递 + 我们自己重连」的场景。
+dedupe_capacity = { type = "integer", default = 2048 }

@@ -1,0 +1,38 @@
+name = "slack"
+version = "1.0.0"
+description = "Slack 适配器（Socket Mode / Events API）"
+entry = "adapter:SlackAdapter"
+
+[config_schema]
+# bot token，形如 xoxb-...。用于调 Web API（发消息、取历史）。
+bot_token = { type = "string", required = true, secret = true }
+
+# app-level token，形如 xapp-...。**只有 socket 模式需要**。
+# 它用于 apps.connections.open 换取 wss URL，与 bot_token 是两套凭据。
+app_token = { type = "string", default = "", secret = true }
+
+# signing_secret 用于 Events API 模式的请求签名校验（HMAC-SHA256）。
+# **http 模式必填**：不填等于谁都能往这个端口 POST 假消息。
+signing_secret = { type = "string", default = "", secret = true }
+
+# socket = WebSocket 长连接（无需公网，推荐）
+# http   = Events API（需要公网可达 + 后台配置 Request URL）
+mode = { type = "string", default = "socket" }
+
+# Slack Web API 根地址。这是 Slack 官方地址，一般不用改；
+# 留这个字段是为了让自建代理/企业网关可以覆盖。
+base_url = { type = "string", default = "https://slack.com/api" }
+
+# 消息去重的窗口秒数。Slack 会重投事件（网络抖动、ACK 超时），
+# 用 event_id / ts 在这段时间内只处理一次。
+dedupe_window_seconds = { type = "integer", default = 300 }
+
+# 只处理 @ 了机器人的消息。群聊里开着它才不会被每句话触发。
+require_mention = { type = "boolean", default = true }
+
+command_prefix = { type = "string", default = "/" }
+
+# http 模式才需要
+webhook_bind = { type = "string", default = "0.0.0.0" }
+webhook_port = { type = "integer", default = 8893 }
+webhook_path = { type = "string", default = "/slack/events" }

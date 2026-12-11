@@ -1,0 +1,28 @@
+name = "lark"
+version = "1.0.0"
+description = "飞书/Lark 适配器（事件回调 + 主动发消息）"
+entry = "adapter:LarkAdapter"
+
+[config_schema]
+# ---- 应用凭证（开发者后台「凭证与基础信息」）----
+app_id = { type = "string", required = true }
+app_secret = { type = "string", required = true, secret = true }
+
+# ---- 事件订阅（开发者后台「事件与回调 → 加密策略」）----
+# encrypt_key 留空 = 不加密（飞书不发签名头，也不加密事件体）。
+# 生产环境应当填上：否则任何人知道 URL 就能伪造事件。
+encrypt_key = { type = "string", default = "", secret = true }
+verification_token = { type = "string", default = "", secret = true }
+
+# ---- 回调服务 ----
+bind = { type = "string", default = "0.0.0.0" }
+port = { type = "integer", default = 8892 }
+path = { type = "string", default = "/lark/event" }
+
+# ---- 行为 ----
+# 本机器人的 open_id（形如 ou_xxx）。只有配了它，群聊里的 @ 才会被识别成
+# 点名（mentions_me）。私聊不依赖它。
+bot_open_id = { type = "string", default = "" }
+# API 根地址：国内飞书 https://open.feishu.cn，国际版 Lark https://open.larksuite.com。
+base_url = { type = "string", default = "https://open.feishu.cn" }
+command_prefix = { type = "string", default = "/" }

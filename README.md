@@ -5,8 +5,9 @@
 ## 这是什么
 
 **Jarvis（贾维斯）是一个自托管的常驻 AI 助手内核。** 它接消息平台（QQ / Telegram /
-Discord / 企业微信 / 微信 iLink），带长期记忆和可演化但不可篡改的人格，能真的在
-服务器上执行命令 —— 而不是只会说「我建议你运行 `rm -rf`」。
+Discord / 企业微信 / 微信 iLink / 飞书 / Slack / 钉钉 / Matrix），带长期记忆和
+可演化但不可篡改的人格，能真的在服务器上执行命令 —— 而不是只会说「我建议你运行
+`rm -rf`」。
 
 它解决的核心问题是：**LLM 会瞎编，而执行命令的后果不可撤销。**
 
@@ -34,7 +35,7 @@ Discord / 企业微信 / 微信 iLink），带长期记忆和可演化但不可�
 |---|---|---|
 | 决策部 `jarvis-brain` | 6 种能力 trait | 8 个内置插件 |
 | 执行部 `jarvis-exec` | `ExecBackend` | local + MCP |
-| 消息适配器 `adapters/` | `AdapterPlugin` | 5 个平台 |
+| 消息适配器 `adapters/` | `AdapterPlugin` | 9 个平台 |
 
 **和别的方案差别在哪。** 它不是又一个「Python 里拼几个 LLM 调用」的项目，也不是
 某个现成框架的插件。它是一个 Rust workspace：决策部和执行部是两个 crate，通过
@@ -59,7 +60,7 @@ stdio 上的 JSON Lines 协议通信，可以跑在同一个进程树里，也�
 | 双实现向量内核 | Rust 与 C 逐位一致，C 是可选的加速 | [ARCHITECTURE.md](ARCHITECTURE.md#七设计取舍记录) |
 | MCP 支持 | JSON-RPC 2.0 over stdio，`mcp:server.tool {...}` 路由 | [ARCHITECTURE.md](ARCHITECTURE.md#33-mcp-集成) |
 | OpenAI 兼容 | `/v1/models`、`/v1/chat/completions`、`/v1/audio/*` | [ARCHITECTURE.md](ARCHITECTURE.md#五接口) |
-| 五平台适配器 | qq / telegram / discord / wecom / ilink | [docs/PLUGIN-ADAPTER.md](docs/PLUGIN-ADAPTER.md) |
+| 九平台适配器 | qq / telegram / discord / wecom / ilink / lark / slack / dingtalk / matrix | [docs/PLUGIN-ADAPTER.md](docs/PLUGIN-ADAPTER.md) |
 | 语音一等能力 | STT 多后端降级链 + TTS，失败降级成文字不丢消息 | [docs/internal/VOICE-ASSISTANT.md](docs/internal/VOICE-ASSISTANT.md) |
 | 多智能体团队 | 主代理分诊，委派给 coder / researcher / ops | [ARCHITECTURE.md](ARCHITECTURE.md#二决策部jarvis-brain) |
 
@@ -194,7 +195,7 @@ bot_token = "123456:ABC-DEF..."   # 必须是 BotFather 给的 token
                              │ IncomingMessage / OutgoingMessage
 ┌────────────────────────────▼─────────────────────────────────────┐
 │ adapters/  适配器进程（Python）                                   │
-│  插件层 qq / telegram / discord / wecom / ilink                   │
+│  插件层 qq/telegram/discord/wecom/ilink/lark/slack/dingtalk/matrix │
 │  框架层 Router（要不要回）→ Session（会话 id）→ Media（语音转写）   │
 └────────────────────────────┬─────────────────────────────────────┘
                              │ HTTP  POST /v1/chat

@@ -1,4 +1,10 @@
 # Jarvis 配置文件
+#
+# ===========================================================================
+# 这是一份**模板**。带 `""` 的必填项不填，启动会直接报错并指出是哪一项。
+# 至少要填：[llm] base_url、[llm] model。
+# ===========================================================================
+#
 # 所有字段都可用环境变量覆盖：JARVIS__LLM__API_KEY 对应 llm.api_key
 # 凭据建议只走环境变量（配置文件通常跟着仓库走，写进去容易误提交）：
 #   JARVIS_LLM_KEY   覆盖 llm.api_key
@@ -6,21 +12,40 @@
 # 相对路径（memory.db_path / memory.index_path / persona.db_path）相对本文件所在目录解析，
 # 不是相对当前工作目录。
 
+# ---------------------------------------------------------------------------
+# 模型端点
+# ---------------------------------------------------------------------------
+#
+# # 这里刻意不预置任何厂商地址
+#
+# 只认「OpenAI 兼容」这一个协议，不认厂商。任何提供 `/chat/completions`
+# 的服务都能接：自建的 llama.cpp / vLLM / LM Studio / Ollama、各类网关、
+# 以及各家云服务 —— 它们都填同一个 `base_url`。
+#
+# 所以下面留空是**故意的**，不是没写完。填什么由你决定：
+#
+#   base_url = "http://127.0.0.1:8080/v1"        # 本地 llama.cpp
+#   base_url = "https://网关地址/v1"              # 自建网关
+#   base_url = "https://厂商地址/v1"              # 云端服务
+#
+# `base_url` 带不带 `/v1` 都能用，客户端会自己拼 `/chat/completions`
+# （若你已写全路径，它不会重复拼）。
+
 [llm]
 # 主对话模型
-base_url = "http://api.example.com:3000/v1"
+base_url = ""             # 必填：你的 OpenAI 兼容端点
 api_key = ""              # 留空则读环境变量 JARVIS_LLM_KEY
-model = "sensenova-6.8-flash-lite"
+model = ""                # 必填：端点上的模型名
 timeout_seconds = 120
 max_retries = 2
 temperature = 0.7
 max_tokens = 4096
 
 [embedding]
-# 向量模型
-base_url = "http://api.example.com:3000/v1"
+# 向量模型（可选：不配则语义检索降级为关键词检索）
+base_url = ""             # 留空则复用 [llm] 的端点
 api_key = ""              # 留空则读环境变量 JARVIS_EMBED_KEY
-model = "nvidia/nemotron-3.5-embed-8b"
+model = ""                # 留空则语义检索不可用
 batch_size = 32
 timeout_seconds = 60
 
@@ -99,9 +124,9 @@ level = "info"
 #
 # 【形态一：只走 OpenAI 兼容 HTTP（老写法，仍然完全可用）】
 #   [audio.stt]
-#   base_url = "http://api.example.com:3000/v1"
+#   base_url = "http://你的端点/v1"
 #   api_key  = ""
-#   model    = "paraformer-v2"          # 可用 /v1/models 查实际有哪些
+#   model    = "你的语音模型名"          # 可用 /v1/models 查实际有哪些
 #   language = "zh"
 #
 # 【形态二：只走本地 CLI（不需要任何 HTTP 上游）】
@@ -121,8 +146,8 @@ level = "info"
 #   backends = ["local", "openai"]
 #
 #   [audio.stt.openai]
-#   base_url = "http://api.example.com:3000/v1"   # 省略则继承 [audio.stt].base_url
-#   model    = "paraformer-v2"
+#   base_url = ""                             # 省略则继承 [audio.stt].base_url
+#   model    = "你的语音模型名"
 #
 #   [audio.stt.local]
 #   command = "/usr/local/bin/whisper-cli"
@@ -134,14 +159,14 @@ level = "info"
 # 环境变量也能配多后端：
 #   JARVIS_AUDIO__STT__BACKENDS=local,openai
 #   JARVIS_AUDIO__STT__LOCAL__COMMAND=/usr/local/bin/whisper-cli
-#   JARVIS_AUDIO__STT__OPENAI__MODEL=paraformer-v2
+#   JARVIS_AUDIO__STT__OPENAI__MODEL=你的模型名
 
 [audio.stt]
 # 不写 backends 时：配了 [audio.stt.local] 就 local 优先，否则走扁平字段的 openai
 # backends = ["local", "openai"]
-base_url = "http://api.example.com:3000/v1"   # 可只到 /v1，也可给完整 /v1/audio/transcriptions
+base_url = ""                             # 你的 OpenAI 兼容端点（可只到 /v1，也可给完整路径）
 api_key = ""                              # 留空则读 JARVIS_AUDIO_STT_KEY
-model = "whisper-1"                       # 也可用 paraformer-v2 / qwen-audio-3.0-asr-flash-streaming
+model = ""                                # 你的语音识别模型名
 language = "zh"                           # 可选；不写交给上游自动识别
 # [audio.stt.local]
 # command = "/usr/local/bin/whisper-cli"
@@ -155,9 +180,9 @@ language = "zh"                           # 可选；不写交给上游自动识
 # model = ""          # 空 = 继承 [audio.stt].model
 
 # [audio.tts]
-# base_url = "http://api.example.com:3000/v1"
+# base_url = "http://你的端点/v1"
 # api_key = ""                              # 留空则读 JARVIS_AUDIO_TTS_KEY
-# model = "sambert-zhide-v1"                # 也可用 tts-1（若上游有该渠道）
+# model = ""                                # 你的语音合成模型名
 # voice = "zhide"                           # 默认音色；空表示走上游默认
 
 # ---------------------------------------------------------------------------

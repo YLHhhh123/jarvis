@@ -1,0 +1,40 @@
+name = "dingtalk"
+version = "1.0.0"
+description = "钉钉适配器（机器人回调 + 主动发消息）"
+entry = "adapter:DingTalkAdapter"
+
+[config_schema]
+# 应用凭据（钉钉开放平台「应用信息」里）
+app_key = { type = "string", required = true }
+app_secret = { type = "string", required = true, secret = true }
+
+# 机器人自己的 appKey。回调报文尾部会带它（owner_key），
+# 用来判断「这条回调是不是发给本应用的」—— 共用一个回调 URL 时尤其重要。
+robot_code = { type = "string", default = "" }
+
+# 加解密用。钉钉后台「数据加密密钥」自动生成的就是 43 位。
+# **不填则只走明文通道**（依赖 header 签名 + 时间窗）。
+aes_key = { type = "string", default = "", secret = true }
+
+# 明文通道的签名 token。钉钉后台「自定义关键词 / 加签」里那一串。
+token = { type = "string", default = "", secret = true }
+
+# 钉钉 Open API 根地址。官方地址，一般不用改；
+# 留字段是为了让企业内网代理可以覆盖。
+base_url = { type = "string", default = "https://oapi.dingtalk.com" }
+
+# 回调服务
+webhook_bind = { type = "string", default = "0.0.0.0" }
+webhook_port = { type = "integer", default = 8894 }
+webhook_path = { type = "string", default = "/dingtalk/callback" }
+
+# 回调必须在 1 秒内返回，否则钉钉重投。收到后立刻 200，再异步处理。
+ack_immediately = { type = "boolean", default = true }
+
+# 去重窗口。钉钉重投时 MsgId 不变，用它挡。
+dedupe_window_seconds = { type = "integer", default = 300 }
+
+# 只处理单聊（conversationType == "1"）。群里刷屏时关掉它。
+direct_only = { type = "boolean", default = false }
+
+command_prefix = { type = "string", default = "/" }
