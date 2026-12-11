@@ -81,6 +81,49 @@ class TestChatSuccess:
             "platform": "qq",
         }
 
+    async def test_group_id_sent_when_given(self, mock_Jarvis: MockJarvis) -> None:
+        """群聊时 `group_id` 要真的进请求体。
+
+        # 为什么这条必须存在
+
+        「按群白黑名单」类插件（`group-llm-guard` / `session-gate` /
+        `feature-toggle`）的判定完全依赖这个字段。它断了不会报错 ——
+        只会让那些插件永远走「不知道是哪个群」的降级分支，
+        表现为「配置了白名单但不生效」。
+        """
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with _client(mock_Jarvis) as client:
+            await client.chat("qq:group:123", "hi", "1", "qq", group_id="123")
+
+        import json
+
+        body = json.loads(mock_Jarvis.calls[0]["body"])
+        assert body["group_id"] == "123"
+        # 其余字段不受影响
+        assert body["session_id"] == "qq:group:123"
+        assert body["platform"] == "qq"
+
+    async def test_group_id_omitted_when_empty(self, mock_Jarvis: MockJarvis) -> None:
+        """私聊时**不带**这个键，而不是带一个空串。
+
+        # 为什么要区分「不传」和「传空」
+
+        内核那边是 `#[serde(default)] group_id: String`，空串与缺失
+        都会解成同一个值。但**协议语义**不同：缺失 = 「没有群信息」，
+        空串 = 「有一个 id 为空的群」。前者让插件走「不知道」分支，
+        后者会让 `group_id.is_empty()` 这类判定误以为是「在群里但没有号」。
+
+        省掉这个键还有一个实际好处：私聊占多数，payload 少一个字段。
+        """
+        mock_Jarvis.on("/v1/chat", (200, {"reply": "ok"}))
+        async with _client(mock_Jarvis) as client:
+            await client.chat("qq:u1", "hi", "1", "qq")
+
+        import json
+
+        body = json.loads(mock_Jarvis.calls[0]["body"])
+        assert "group_id" not in body, f"私聊不该带 group_id: {body}"
+
     async def test_reply_non_str_coerced(self, mock_Jarvis: MockJarvis) -> None:
         """有的实现会把 reply 塞成数字，宽容转成字符串。"""
         mock_Jarvis.on("/v1/chat", (200, {"reply": 12345}))

@@ -330,6 +330,10 @@ class Pipeline:
                 text=text,
                 user_id=msg.user_id,
                 platform=msg.platform,
+                # 群聊时 `channel_id` 就是群号（见 `IncomingMessage` 的文档：
+                # 「群聊时这是**群**的 id，不是发言者」）。私聊时不传 ——
+                # 内核据此知道「这不是群」，而不是收到一个假的群号。
+                group_id=msg.channel_id if msg.is_group else "",
             )
         except BrainError as exc:
             self.stats.brain_failed += 1

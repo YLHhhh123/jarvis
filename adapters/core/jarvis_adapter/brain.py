@@ -179,6 +179,7 @@ class BrainClient:
         text: str,
         user_id: str,
         platform: str,
+        group_id: str = "",
     ) -> ChatResult:
         """调 ``POST /v1/chat``。
 
@@ -198,6 +199,13 @@ class BrainClient:
             "user_id": str(user_id),
             "platform": platform,
         }
+        # 群 id 只在群聊时才有值。**不传**的语义是「不知道」，
+        # 而不是「空字符串是个群」—— 空值就从 payload 里省掉，
+        # 让内核那边 `#[serde(default)]` 生效。见 `TurnIdentity` 的文档：
+        # 内核不从 `session_id` 里猜哪一段是群，因为猜错会让按群白黑名单
+        # 把私聊当成群（误 ban）或把群当成私聊（绕过限制）。
+        if group_id:
+            payload["group_id"] = str(group_id)
         data = await self._transport.request("/v1/chat", payload)
         return ChatResult.from_payload(data)
 
