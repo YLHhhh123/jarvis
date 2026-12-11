@@ -23,16 +23,25 @@
 
 ### 1. 协议层 `crates/jarvis-proto/src/plugin.rs`
 
-`PluginFrame` 枚举，六个变体：
+`PluginFrame` 枚举，八个变体：
 
 ```
-Hello   →  握手请求（带协议版本）
-Ready   →  握手应答（带已加载插件列表）
-Chat    →  一次对话请求（带 request_id）
-ChatOk  →  成功（带内容 + 用量 + 模型名）
-ChatErr →  失败（带错误分类 + 说明）
-Bye     →  退出通知
+Hello     →  握手请求（带协议版本）
+Ready     →  握手应答（带已加载插件列表）
+Chat      →  一次对话请求（带 request_id；stream 标志决定走哪条收尾）
+ChatOk    →  非流式成功（带内容 + 用量 + 模型名）
+ChatErr   →  失败（带错误分类 + 说明）
+ChatChunk →  流式增量（一批文本，零到多帧）
+ChatDone  →  流式收尾（完整正文 + 用量 + saw_finish + frames）
+Bye       →  退出通知
 ```
+
+**流式为什么是三个帧而不是一个**：`ChatChunk` 负责「逐字显示」，
+`ChatDone` 负责「最终结果」。两者分开的理由 —— 增量可能被调用方丢弃
+（前端不显示打字机效果），但完整正文永远需要；而用量只在最后才知道。
+
+**为什么必须批量刷出**：逐 token 一帧会让跨进程开销占到 LLM 延迟的
+**27%**，每 20 个一帧降到 **1.4%**。这是硬前提，不是优化项。
 
 **为什么与执行部的 `Frame` 分开**：执行部协议是「任务生命周期」，
 插件协议是「请求-响应」。混在一个枚举里，两边的演化会互相牵制。
@@ -160,14 +169,29 @@ test abort_provider_is_available ... ok
 
 ## 五、还不完整的地方（诚实清单）
 
-### 1. 流式没接
+### 1. 流式已接（原缺口，已补）
 
-现有 `ChatProvider` trait 本身没有流式方法（`chat` / `chat_json_value`
-都是「给完整结果」）。所以协议里暂时没有 `ChatChunk`。
+`ChatProvider::chat_stream` 加进来之后，协议补了 `ChatChunk` + `ChatDone`，
+`RemoteChatProvider` 实现了真正的流式透传（不是降级成「拿全文再一次性给」）。
 
-等 trait 真加了流式，必须**批量刷出**（每 20 个 token 一帧）。
-评估数据：逐 token 一帧会让跨进程开销占到 LLM 延迟的 **27%**，
-每 20 个一帧降到 **1.4%**。这是硬前提，不是优化项。
+实现上有两个细节值得记：
+
+**`oneshot` 必须换成 `mpsc`**。非流式请求只回一帧，`oneshot` 够用；
+但流式要回多帧，`oneshot` 收完第一帧就关通道，后面的增量全丢。
+
+**读循环不能「发完就删登记」**。判据必须是帧类型（`ChatOk` / `ChatErr` /
+`ChatDone` 才是最后一帧），不是「发过了没」—— 后者在有多个 chunk 时
+会让第二个 chunk 变成「无人认领」。
+
+**中断时保留已收到的内容**。宿主崩溃时读循环会合成 `ChatErr(host_dead)`；
+流被掐断时通道直接关闭。两种情况下已吐出去的字都是真实输出，丢掉会让
+用户看到一半而调用方拿到空回复。所以这两种都返回部分内容 + `saw_finish=false`，
+只有「一帧都没收到」才报错。
+
+**双向兼容**：协议版本升到 2。老宿主不认识 `stream` 字段（有
+`#[serde(default)]`），会照旧回 `ChatOk`，`RemoteChatProvider` 认这种收尾，
+只是没有逐字效果。老决策部发 `Chat` 不带 `stream`，新宿主按非流式处理。
+升级顺序不可控，这个兼容是刻意的。
 
 ### 2. 只隔离了主对话
 
@@ -274,14 +298,11 @@ Windows 时钟分辨率约 100ns 级，并行测试在同一时间片里调用�
 
 ## 八、下一步
 
-1. **流式 + 批量刷出**：等 `ChatProvider` 加了流式方法再做，别提前造
-   一个用不上的协议。逐 token 会让跨进程开销占到 LLM 延迟的 27%，
-   每 20 个 token 一帧降到 1.4% —— 这是硬前提，不是优化项。
-2. **`host_dead` 不够精确**：`SupervisedChatProvider` 每次重启会换新的
+1. **`host_dead` 不够精确**：`SupervisedChatProvider` 每次重启会换新的
    内部 `RemoteChatProvider`，所以它的死活标记是「会跟着换的」句柄，
    那不是 `Arc<AtomicBool>` 能表达的。目前 `host_dead` 反映的是装配期
    那个宿主。更可靠的信号是 `restarts`（会涨）。这一点写在代码注释里。
-3. **`audio` 的合成路径没进注册表** —— 目前只接了识别（`SttRouter`）。
+2. **`audio` 的合成路径没进注册表** —— 目前只接了识别（`SttRouter`）。
    TTS 仍走 `openai_compat` 里那条路，不进插件体系。
 
 ## 九、team / audio 也进注册表了

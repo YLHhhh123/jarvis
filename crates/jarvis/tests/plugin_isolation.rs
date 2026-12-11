@@ -98,6 +98,7 @@ async fn host_abort_is_detected_quickly_and_we_survive() {
             content: "触发自杀".into(),
         }],
         json_mode: false,
+        stream: false,
     });
 
     let send_at = Instant::now();
@@ -157,6 +158,7 @@ async fn normal_host_roundtrip_works() {
             content: "你好".into(),
         }],
         json_mode: false,
+        stream: false,
     });
     t.send(&req).await.expect("发送失败");
 
@@ -195,6 +197,7 @@ async fn concurrent_requests_do_not_cross_wires() {
                 content: format!("消息{i}"),
             }],
             json_mode: false,
+            stream: false,
         });
         t.send(&req).await.expect("发送失败");
     }

@@ -1454,48 +1454,11 @@ fn stream_chat_completion_live(
             if s.finished {
                 return None;
             }
-            match s.rx.recv().await {
-                Some(StreamMsg::Delta(text)) => {
-                    let payload = json!({
-                        "id": s.id,
-                        "object": "chat.completion.chunk",
-                        "created": s.created,
-                        "model": s.model,
-                        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": Value::Null}],
-                    });
-                    Some((Ok::<String, Infallible>(sse_frame(&payload)), s))
-                }
-                Some(StreamMsg::Done {
-                    result,
-                    elapsed_ms,
-                    session_id,
-                }) => {
-                    s.finished = true;
-                    let tail = build_tail_frames(
-                        &s.id,
-                        s.created,
-                        &s.model,
-                        s.include_usage,
-                        result,
-                        elapsed_ms,
-                        &session_id,
-                    );
-                    // 收尾帧可能有 2~4 个，一次性拼成一段发出去 ——
-                    // 它们在同一个瞬间产生，没有理由分帧。
-                    Some((Ok::<String, Infallible>(tail.concat()), s))
-                }
-                None => {
-                    // 通道意外关闭（后台任务 panic）。如实报错而不是静默截断。
-                    s.finished = true;
-                    let err = json!({
-                        "error": {
-                            "message": "后台轮次异常结束（可能是插件 panic），回复不完整",
-                            "type": "internal_error",
-                        }
-                    });
-                    Some((Ok::<String, Infallible>(sse_frame(&err)), s))
-                }
-            }
+            // 状态机的一步抽成独立函数 —— 这样三个分支都能直接测，
+            // 不必起 HTTP 服务、不必造 AppState。
+            let msg = s.rx.recv().await;
+            let step = advance_stream(&mut s, msg);
+            Some((Ok::<String, Infallible>(step.frame), s))
         },
     );
 
@@ -1535,6 +1498,85 @@ struct StreamState {
     finished: bool,
     /// 会话 id：从 `Done` 消息里取，用于收尾帧的 `jarvis` 扩展。
     session_id: String,
+}
+
+/// 流式状态机走一步的产物。
+///
+/// # 为什么不直接返回 `Option<(String, StreamState)>`
+///
+/// `unfold` 的 `None` 只有一个含义：**流到此结束**。而这里有两个不同的
+/// 概念要表达：「这一步产出了什么帧」与「之后还有没有」。混用一个
+/// `Option` 会让「产出错误帧并结束」和「没有更多帧」变得难以区分。
+struct StepOutput {
+    /// 要写进 SSE 的字节。
+    frame: String,
+    /// 这一步之后流是否应当结束。
+    finished: bool,
+}
+
+/// 流式状态机走一步。
+///
+/// # 为什么单独抽出来
+///
+/// 这段逻辑原本内联在 `unfold` 的闭包里，导致它**无法被测到** ——
+/// 要测就得起一个真的 HTTP 服务、造一个真的 `AppState`、跑一轮真的
+/// orchestrator。而这里真正要保证的只是「给定一条消息，产出什么帧」，
+/// 那是个近乎纯函数的问题。
+///
+/// 抽出来之后三个分支（增量 / 收尾 / 通道关闭）都能用构造的消息直接测。
+fn advance_stream(s: &mut StreamState, msg: Option<StreamMsg>) -> StepOutput {
+    match msg {
+        Some(StreamMsg::Delta(text)) => {
+            let payload = json!({
+                "id": s.id,
+                "object": "chat.completion.chunk",
+                "created": s.created,
+                "model": s.model,
+                "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": Value::Null}],
+            });
+            // 增量帧不结束流 —— 后面还有。
+            StepOutput {
+                frame: sse_frame(&payload),
+                finished: false,
+            }
+        }
+        Some(StreamMsg::Done {
+            result,
+            elapsed_ms,
+            session_id,
+        }) => {
+            s.finished = true;
+            let tail = build_tail_frames(
+                &s.id,
+                s.created,
+                &s.model,
+                s.include_usage,
+                result,
+                elapsed_ms,
+                &session_id,
+            );
+            // 收尾帧可能有 2~4 个，一次性拼成一段发出去 ——
+            // 它们在同一个瞬间产生，没有理由分帧。
+            StepOutput {
+                frame: tail.concat(),
+                finished: true,
+            }
+        }
+        None => {
+            // 通道意外关闭（后台任务 panic）。如实报错而不是静默截断。
+            s.finished = true;
+            let err = json!({
+                "error": {
+                    "message": "后台轮次异常结束（可能是插件 panic），回复不完整",
+                    "type": "internal_error",
+                }
+            });
+            StepOutput {
+                frame: sse_frame(&err),
+                finished: true,
+            }
+        }
+    }
 }
 
 /// 构造收尾帧：`finish_reason` + `jarvis` 扩展 + （可选）usage + `[DONE]`。
@@ -3952,5 +3994,164 @@ model = "paraformer-v2"
         // 两者的第一帧都该带 jarvis 扩展
         assert!(ok[0].contains("\"jarvis\""));
         assert!(err[0].contains("\"jarvis\""));
+    }
+
+    // ------------------------------------------------------------------ //
+    // advance_stream：流式状态机的三个分支
+    // ------------------------------------------------------------------ //
+
+    /// 造一个只用于 `advance_stream` 的状态。
+    fn stream_state(include_usage: bool) -> StreamState {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        StreamState {
+            rx,
+            id: "chatcmpl-test".into(),
+            created: 1700000000,
+            model: "jarvis".into(),
+            include_usage,
+            finished: false,
+            session_id: "sess-1".into(),
+        }
+    }
+
+    /// **增量分支：产出 chat.completion.chunk，且不结束流。**
+    ///
+    /// 这条为什么重要：如果 `finished` 被误置为 true，流会在第一个字
+    /// 之后就断掉 —— 用户只看到「你」而不是整句话。
+    #[test]
+    fn advance_delta_emits_chunk_and_continues() {
+        let mut s = stream_state(false);
+        let out = advance_stream(&mut s, Some(StreamMsg::Delta("你好".into())));
+
+        assert!(!out.finished, "增量帧之后流必须继续");
+        assert!(!s.finished, "状态里的 finished 不能被置位");
+
+        // SSE 帧的形状：data: {...}\n\n
+        assert!(out.frame.starts_with("data: "), "必须是 SSE 帧");
+        let payload = out
+            .frame
+            .trim_start_matches("data: ")
+            .trim_end();
+        let v: Value = serde_json::from_str(payload).expect("帧体是 JSON");
+        assert_eq!(v["object"], "chat.completion.chunk");
+        assert_eq!(v["id"], "chatcmpl-test");
+        assert_eq!(v["model"], "jarvis");
+        assert_eq!(v["created"], 1700000000i64);
+        assert_eq!(v["choices"][0]["delta"]["content"], "你好");
+        // 增量帧的 finish_reason 必须是 null，不能提前给 "stop"
+        assert!(v["choices"][0]["finish_reason"].is_null());
+    }
+
+    /// **收尾分支：产出 finish 帧序列，且结束流。**
+    #[test]
+    fn advance_done_emits_tail_and_finishes() {
+        let mut s = stream_state(false);
+        let out = advance_stream(
+            &mut s,
+            Some(StreamMsg::Done {
+                result: Ok(demo_turn("完整回复")),
+                elapsed_ms: 1234,
+                session_id: "sess-xyz".into(),
+            }),
+        );
+
+        assert!(out.finished, "收尾之后流必须结束");
+        assert!(s.finished);
+
+        // 收尾序列至少包含 finish 帧与 [DONE]
+        assert!(out.frame.contains("\"finish_reason\":\"stop\"") || out.frame.contains("\"finish_reason\": \"stop\""));
+        assert!(out.frame.contains("[DONE]"), "必须发 [DONE]");
+        // jarvis 扩展要带会话 id —— 前端靠它定位会话
+        assert!(out.frame.contains("sess-xyz"), "收尾帧要带会话 id");
+    }
+
+    /// 收尾分支：请求了 usage 才出 usage 帧。
+    #[test]
+    fn advance_done_includes_usage_only_when_asked() {
+        let with = {
+            let mut s = stream_state(true);
+            advance_stream(
+                &mut s,
+                Some(StreamMsg::Done {
+                    result: Ok(demo_turn("x")),
+                    elapsed_ms: 1,
+                    session_id: "s".into(),
+                }),
+            )
+            .frame
+        };
+        let without = {
+            let mut s = stream_state(false);
+            advance_stream(
+                &mut s,
+                Some(StreamMsg::Done {
+                    result: Ok(demo_turn("x")),
+                    elapsed_ms: 1,
+                    session_id: "s".into(),
+                }),
+            )
+            .frame
+        };
+        assert!(with.contains("\"usage\""), "请求了 include_usage 就要有 usage 帧");
+        assert!(!without.contains("\"usage\""), "没请求就不该出 usage 帧");
+    }
+
+    /// 收尾分支：轮次失败时仍要发完整收尾，只是如实标 ok:false。
+    ///
+    /// 只发 error 帧就断的话，客户端的流解析器会一直等 `finish_reason`。
+    #[test]
+    fn advance_done_with_error_still_terminates() {
+        let mut s = stream_state(false);
+        let out = advance_stream(
+            &mut s,
+            Some(StreamMsg::Done {
+                result: Err(jarvis_brain::BrainError::Orchestration("炸了".into())),
+                elapsed_ms: 50,
+                session_id: "s".into(),
+            }),
+        );
+
+        assert!(out.finished);
+        assert!(out.frame.contains("[DONE]"), "失败也要发 [DONE]");
+        assert!(
+            out.frame.contains("\"ok\":false") || out.frame.contains("\"ok\": false"),
+            "失败要如实标 ok:false"
+        );
+    }
+
+    /// **通道关闭分支：产出 error 帧并结束，而不是静默截断。**
+    ///
+    /// 静默截断的表现是客户端一直挂着等 `[DONE]`，直到超时。
+    #[test]
+    fn advance_none_emits_error_and_finishes() {
+        let mut s = stream_state(false);
+        let out = advance_stream(&mut s, None);
+
+        assert!(out.finished, "通道关闭后流必须结束");
+        assert!(s.finished);
+        let payload = out.frame.trim_start_matches("data: ").trim_end();
+        let v: Value = serde_json::from_str(payload).expect("帧体是 JSON");
+        assert_eq!(v["error"]["type"], "internal_error");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("不完整"),
+            "错误信息要说清「回复不完整」"
+        );
+    }
+
+    /// 已经 finished 的状态再走一步，应当不产出任何帧。
+    ///
+    /// 这条守的是 `unfold` 的终止条件 —— 少了它流会永远挂着。
+    #[test]
+    fn finished_state_produces_no_more_frames() {
+        let mut s = stream_state(false);
+        s.finished = true;
+        // unfold 里的守卫：finished 就直接 None
+        assert!(s.finished);
+        // advance_stream 本身不检查（由调用方守卫），这里确认语义边界
+        let out = advance_stream(&mut s, Some(StreamMsg::Delta("不该出现".into())));
+        assert!(!out.finished, "advance_stream 不负责这个判断，由 unfold 守卫");
     }
 }

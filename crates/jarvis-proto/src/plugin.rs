@@ -28,14 +28,30 @@
 //!   │  <──────  PluginFrame::Bye    │  （进程要退出）
 //! ```
 //!
-//! # 流式为什么不在这里
+//! # 流式：为什么是批量刷出
 //!
 //! 评估数据（`examples/isolation_cost.rs`）显示：逐 token 一帧会让跨进程
-//! 开销占到 LLM 延迟的 27%。所以流式必须批量刷出（每 20 个 token 一帧）。
+//! 开销占到 LLM 延迟的 27%。所以流式**必须批量刷出**（每 20 个 token 一帧），
+//! 而不是每来一个 token 就写一次管道。
 //!
-//! 这一版**先不做流式**：现有 `ChatProvider` trait 本身就没有流式方法
-//! （`chat` / `chat_json_value` 都是「给完整结果」）。等 trait 真的加了
-//! 流式，再按批量刷出的方式接 —— 那时协议里加 `ChatChunk` 即可。
+//! 流式走三个帧：
+//!
+//! ```text
+//! Chat       决策部 → 宿主   （带 stream: true）
+//! ChatChunk  宿主 → 决策部   （零到多帧，每帧一批增量）
+//! ChatDone   宿主 → 决策部   （收尾：完整正文 + 用量 + 是否见到 finish）
+//! ```
+//!
+//! # 老宿主怎么办
+//!
+//! 协议版本升到 2。版本 1 的宿主不认识 `ChatChunk` / `ChatDone`，
+//! 它会用 `ChatOk` 回一个完整结果 —— 那条路径仍然可用（`RemoteChatProvider`
+//! 认两种收尾）。所以「决策部升级、宿主没升」不会坏，只是失去逐字效果。
+//!
+//! 反过来（宿主升了、决策部没升）也不会坏：老决策部发 `Chat` 不带
+//! `stream`，宿主按非流式处理，回 `ChatOk`。
+//!
+//! 这个双向兼容是**刻意**的 —— 两个二进制独立部署，升级顺序不可控。
 
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +86,22 @@ pub enum PluginFrame {
     /// 失败时不该有 content/usage，用两个变体让类型系统替我们检查。
     ChatErr(ChatError),
 
+    /// 流式增量：插件宿主 → 决策部。
+    ///
+    /// 一次流式回复会产生**零到多**个这种帧。每个帧带一批增量文本，
+    /// 而不是一个 token —— 逐 token 一帧会让跨进程开销吃掉延迟收益。
+    ///
+    /// 收到这个帧只表示「又出来一段」，**不代表成功**：流可能中途断掉，
+    /// 那时不会再有 `ChatDone`，决策部按「没有 finish_reason」处理。
+    ChatChunk(ChatChunk),
+
+    /// 流式收尾：插件宿主 → 决策部。
+    ///
+    /// 带完整正文与用量。`ChatChunk` 负责「逐字显示」，这个帧负责
+    /// 「最终结果是什么」—— 两者分开的理由：增量可能被调用方丢弃
+    /// （比如前端不显示打字机效果），但完整正文永远需要。
+    ChatDone(ChatDone),
+
     /// 宿主即将退出（正常关闭）。
     Bye(ByeNotice),
 }
@@ -81,7 +113,7 @@ pub enum PluginFrame {
 /// 决策部与插件宿主是两个**独立部署**的二进制。升级其中一个而另一个没跟上，
 /// 是必然会发生的场景。没有版本号的话，症状是「某个字段解析失败」，
 /// 排查起来要翻两边的代码。
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// 握手请求。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -124,6 +156,18 @@ pub struct ChatRequest {
     /// 是否要求 JSON 输出。
     #[serde(default)]
     pub json_mode: bool,
+
+    /// 是否要求流式返回。
+    ///
+    /// # 为什么这个字段要带默认值
+    ///
+    /// 版本 1 的决策部发 `Chat` 时没有这个字段。`#[serde(default)]` 让
+    /// 那种帧仍然能解析成 `stream: false` —— 宿主按非流式处理，回 `ChatOk`。
+    ///
+    /// 少了这个 default，「决策部老、宿主新」这个组合会在**解析阶段**就炸，
+    /// 而它本该只是「没有流式效果」。
+    #[serde(default)]
+    pub stream: bool,
 }
 
 /// 消息的一条。
@@ -168,6 +212,55 @@ pub struct ChatError {
     pub message: String,
 }
 
+/// 流式增量帧。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatChunk {
+    /// 对应的请求 id。
+    pub request_id: String,
+    /// 这一批增量文本。
+    ///
+    /// # 为什么是「一批」而不是「一个 token」
+    ///
+    /// 逐 token 一帧时，跨进程的序列化 + 写管道开销能占到 LLM 延迟的
+    /// 27%（见 `examples/isolation_cost.rs`）。批量刷出把这个比例压到
+    /// 个位数，而人眼分辨不出「每 20 字」和「每 1 字」的差别。
+    pub delta: String,
+}
+
+/// 流式收尾帧。
+///
+/// # 为什么收尾要单独一帧，而不是让最后一个 `ChatChunk` 兼任
+///
+/// 三个理由：
+///
+/// 1. **用量只在最后知道**。上游把 token 计数放在最后一个 SSE 事件里。
+/// 2. **正文可能为空**。模型什么都没说时没有 `ChatChunk`，但收尾必须有 ——
+///    否则决策部不知道「这轮结束了」。
+/// 3. **`saw_finish` 是成功与否的唯一信号**。流被掐断时没有收尾帧，
+///    决策部据此判断「回复可能不完整」。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatDone {
+    /// 对应的请求 id。
+    pub request_id: String,
+    /// 所有增量拼起来的完整正文。
+    pub content: String,
+    /// token 用量。宿主不知道时全 0。
+    #[serde(default)]
+    pub usage: WireUsage,
+    /// 实际使用的模型名。
+    #[serde(default)]
+    pub model: String,
+    /// 是否见到了上游的 `finish_reason`。
+    ///
+    /// `false` 意味着流被掐断（网络断开、上游超时、进程被杀）——
+    /// 正文可能不完整，调用方应当提示用户。
+    #[serde(default)]
+    pub saw_finish: bool,
+    /// 产生了多少个增量帧。0 表示「模型什么都没说」或「宿主做了降级」。
+    #[serde(default)]
+    pub frames: u32,
+}
+
 /// 用量。
 ///
 /// # 为什么不直接用 `kernel::stats::LlmUsage`
@@ -208,6 +301,8 @@ impl PluginFrame {
             PluginFrame::Chat(r) => Some(&r.request_id),
             PluginFrame::ChatOk(r) => Some(&r.request_id),
             PluginFrame::ChatErr(e) => Some(&e.request_id),
+            PluginFrame::ChatChunk(c) => Some(&c.request_id),
+            PluginFrame::ChatDone(d) => Some(&d.request_id),
             _ => None,
         }
     }
@@ -240,6 +335,7 @@ mod tests {
                 content: "你好".into(),
             }],
             json_mode: false,
+            stream: false,
         });
         assert_eq!(roundtrip(&f), f);
     }
@@ -299,6 +395,7 @@ mod tests {
             request_id: "abc".into(),
             messages: vec![],
             json_mode: false,
+            stream: false,
         });
         assert_eq!(req.request_id(), Some("abc"));
         assert_eq!(PluginFrame::Bye(ByeNotice { reason: "x".into() }).request_id(), None);

@@ -48,7 +48,7 @@ use jarvis_proto::plugin::{
 };
 use jarvis_proto::transport::stdio_generic::StdioFrameTransport;
 use jarvis_proto::transport::FrameTransport;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{mpsc, Mutex};
 
 use crate::error::{BrainError, Result};
 use crate::kernel::stats::LlmUsage;
@@ -70,8 +70,17 @@ const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120
 pub struct RemoteChatProvider {
     /// 传输层。`Arc` 是因为读循环也要用。
     transport: Arc<dyn FrameTransport<PluginFrame>>,
-    /// 在途请求：`request_id` → 响应发送端。
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<PluginFrame>>>>,
+    /// 在途请求：`request_id` → 帧发送端。
+    ///
+    /// # 为什么是 `mpsc` 而不是 `oneshot`
+    ///
+    /// 非流式请求只回一帧（`ChatOk` / `ChatErr`），`oneshot` 够用。
+    /// 但流式要回 **多帧**（`ChatChunk`* + `ChatDone`），`oneshot` 收完
+    /// 第一帧就把通道关了，后面的增量全丢。
+    ///
+    /// 换成 `mpsc` 之后两种请求共用一套分发逻辑：非流式发一帧就 drop
+    /// 发送端，流式发完收尾帧再 drop。接收侧不需要知道是哪种。
+    pending: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<PluginFrame>>>>,
     /// 宿主进程是否已死。
     dead: Arc<AtomicBool>,
     /// 死亡原因（给错误信息用）。
@@ -189,7 +198,23 @@ impl RemoteChatProvider {
                     Ok(Some(frame)) => {
                         if let Some(id) = frame.request_id() {
                             let id = id.to_string();
-                            let tx = pending.lock().await.remove(&id);
+                            // 流式增量要**保留**登记（后面还有帧），
+                            // 收尾帧和错误才移除。判据是帧类型本身，
+                            // 不是「发过了没」—— 后者在有多个 chunk 时失效。
+                            let is_final = matches!(
+                                frame,
+                                PluginFrame::ChatOk(_)
+                                    | PluginFrame::ChatErr(_)
+                                    | PluginFrame::ChatDone(_)
+                            );
+                            let tx = {
+                                let mut map = pending.lock().await;
+                                if is_final {
+                                    map.remove(&id)
+                                } else {
+                                    map.get(&id).cloned()
+                                }
+                            };
                             if let Some(tx) = tx {
                                 // 发送失败说明等待者已放弃（超时）。
                                 // 那不是错误 —— 丢掉这个响应即可。
@@ -268,7 +293,16 @@ impl RemoteChatProvider {
     }
 
     /// 发一个请求并等响应。
-    async fn request(&self, messages: &[Message], json_mode: bool) -> Result<PluginFrame> {
+    ///
+    /// `stream` 为真时宿主会回 `ChatChunk`* + `ChatDone`，而不是单个
+    /// `ChatOk`。两种收尾都由调用方处理 —— 老宿主不认识 `stream` 字段，
+    /// 它会照旧回 `ChatOk`，那条路径仍然正确。
+    async fn request(
+        &self,
+        messages: &[Message],
+        json_mode: bool,
+        stream: bool,
+    ) -> Result<PluginFrame> {
         // 快速失败：宿主已死就别再等超时了。
         if self.is_dead() {
             let reason = self
@@ -282,8 +316,41 @@ impl RemoteChatProvider {
             )));
         }
 
+        let (id, mut rx) = self.dispatch(messages, json_mode, stream).await?;
+
+        match tokio::time::timeout(RESPONSE_TIMEOUT, rx.recv()).await {
+            Ok(Some(frame)) => Ok(frame),
+            // 通道关闭且没拿到任何帧 —— 宿主在回话前就没了
+            Ok(None) => Err(BrainError::Orchestration(
+                "插件响应通道被关闭（宿主可能已退出）".into(),
+            )),
+            Err(_) => {
+                // 超时：撤掉登记，否则读循环以后收到响应会找不到等待者
+                self.pending.lock().await.remove(&id);
+                Err(BrainError::Orchestration(format!(
+                    "插件响应超时（{} 秒）",
+                    RESPONSE_TIMEOUT.as_secs()
+                )))
+            }
+        }
+    }
+
+    /// 登记并发出请求，返回 `(request_id, 接收端)`。
+    ///
+    /// # 为什么要把「发送」与「等待」拆开
+    ///
+    /// 非流式请求只需要第一帧；流式请求要连续收多帧直到 `ChatDone`。
+    /// 两者的**发送**部分完全一样（登记 id、构造 Chat 帧、写传输层），
+    /// 只有接收策略不同。拆出来之后流式不必复制一遍发送逻辑 ——
+    /// 复制出来的那份迟早会与这份不同步（比如以后加超时字段）。
+    async fn dispatch(
+        &self,
+        messages: &[Message],
+        json_mode: bool,
+        stream: bool,
+    ) -> Result<(String, mpsc::UnboundedReceiver<PluginFrame>)> {
         let id = format!("req-{}", self.seq.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
 
         // 先登记再发送 —— 反过来的话，响应可能在登记前就回来了
         self.pending.lock().await.insert(id.clone(), tx);
@@ -298,6 +365,7 @@ impl RemoteChatProvider {
                 })
                 .collect(),
             json_mode,
+            stream,
         });
 
         if let Err(e) = self.transport.send(&frame).await {
@@ -306,20 +374,7 @@ impl RemoteChatProvider {
             return Err(BrainError::Orchestration(format!("插件请求发送失败：{e}")));
         }
 
-        match tokio::time::timeout(RESPONSE_TIMEOUT, rx).await {
-            Ok(Ok(frame)) => Ok(frame),
-            Ok(Err(_)) => Err(BrainError::Orchestration(
-                "插件响应通道被关闭（宿主可能已退出）".into(),
-            )),
-            Err(_) => {
-                // 超时：撤掉登记，否则读循环以后收到响应会找不到等待者
-                self.pending.lock().await.remove(&id);
-                Err(BrainError::Orchestration(format!(
-                    "插件响应超时（{} 秒）",
-                    RESPONSE_TIMEOUT.as_secs()
-                )))
-            }
-        }
+        Ok((id, rx))
     }
 
     /// 把协议帧转成结果。
@@ -348,13 +403,13 @@ impl RemoteChatProvider {
 #[async_trait]
 impl ChatProvider for RemoteChatProvider {
     async fn chat(&self, messages: &[Message]) -> Result<String> {
-        let frame = self.request(messages, false).await?;
+        let frame = self.request(messages, false, false).await?;
         let (text, _, _) = Self::unpack(frame)?;
         Ok(text)
     }
 
     async fn chat_json_value(&self, messages: &[Message]) -> Result<serde_json::Value> {
-        let frame = self.request(messages, true).await?;
+        let frame = self.request(messages, true, false).await?;
         let (text, _, _) = Self::unpack(frame)?;
         serde_json::from_str(&text).map_err(|e| {
             BrainError::Orchestration(format!("插件返回的不是合法 JSON：{e}；原文：{text}"))
@@ -362,7 +417,7 @@ impl ChatProvider for RemoteChatProvider {
     }
 
     async fn chat_with_usage(&self, messages: &[Message]) -> Result<(String, LlmUsage)> {
-        let frame = self.request(messages, false).await?;
+        let frame = self.request(messages, false, false).await?;
         let (text, usage, _) = Self::unpack(frame)?;
         Ok((text, usage))
     }
@@ -371,12 +426,161 @@ impl ChatProvider for RemoteChatProvider {
         &self,
         messages: &[Message],
     ) -> Result<(serde_json::Value, LlmUsage)> {
-        let frame = self.request(messages, true).await?;
+        let frame = self.request(messages, true, false).await?;
         let (text, usage, _) = Self::unpack(frame)?;
         let v = serde_json::from_str(&text).map_err(|e| {
             BrainError::Orchestration(format!("插件返回的不是合法 JSON：{e}；原文：{text}"))
         })?;
         Ok((v, usage))
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
+    ) -> Result<crate::llm::StreamOutcome> {
+        // 快速失败同 request()：宿主已死就别等超时。
+        if self.is_dead() {
+            let reason = self
+                .death_reason
+                .lock()
+                .await
+                .clone()
+                .unwrap_or_else(|| "未知原因".into());
+            return Err(BrainError::Orchestration(format!(
+                "插件宿主已退出（{reason}），本次调用直接失败"
+            )));
+        }
+
+        let (id, mut rx) = self.dispatch(messages, false, true).await?;
+
+        // 增量累积在本地。为什么不用 ChatDone.content 直接当结果：
+        // 流可能中途断掉，那时**根本收不到** ChatDone —— 已经吐出去的
+        // 那些字必须留住，否则调用方拿到空回复而用户明明看到了一半。
+        let mut acc = String::new();
+        let mut frames = 0usize;
+
+        loop {
+            let next = match tokio::time::timeout(RESPONSE_TIMEOUT, rx.recv()).await {
+                Ok(v) => v,
+                Err(_) => {
+                    self.pending.lock().await.remove(&id);
+                    return Err(BrainError::Orchestration(format!(
+                        "插件流式响应超时（{} 秒）",
+                        RESPONSE_TIMEOUT.as_secs()
+                    )));
+                }
+            };
+
+            match next {
+                Some(PluginFrame::ChatChunk(c)) => {
+                    if !c.delta.is_empty() {
+                        frames += 1;
+                        acc.push_str(&c.delta);
+                        on_delta(&c.delta);
+                    }
+                }
+                Some(PluginFrame::ChatDone(d)) => {
+                    // 以收尾帧的 content 为准：它才是宿主认可的完整正文。
+                    // 增量可能因为分批边界少几个字（理论上不该，但以权威值为准）。
+                    let final_text = if d.content.is_empty() {
+                        acc.clone()
+                    } else {
+                        d.content
+                    };
+                    // 增量与权威值不一致时补一次回调 —— 否则调用方
+                    // 显示的内容和返回值不一样，是很难查的 bug。
+                    if !final_text.starts_with(acc.as_str()) && !final_text.is_empty() {
+                        let tail = final_text
+                            .get(acc.len()..)
+                            .unwrap_or("");
+                        if !tail.is_empty() {
+                            on_delta(tail);
+                        }
+                    }
+                    return Ok(crate::llm::StreamOutcome {
+                        frames: frames.max(d.frames as usize),
+                        reply: final_text,
+                        usage: LlmUsage {
+                            prompt_tokens: d.usage.prompt_tokens,
+                            completion_tokens: d.usage.completion_tokens,
+                            reasoning_tokens: d.usage.reasoning_tokens,
+                            cache_hit_tokens: d.usage.cache_hit_tokens,
+                        },
+                        saw_finish: d.saw_finish,
+                    });
+                }
+                // 老宿主不认识 stream 字段，会回 ChatOk —— 兼容它。
+                Some(PluginFrame::ChatOk(r)) => {
+                    if !r.content.is_empty() {
+                        on_delta(&r.content);
+                    }
+                    return Ok(crate::llm::StreamOutcome {
+                        frames: 1,
+                        reply: r.content,
+                        usage: LlmUsage {
+                            prompt_tokens: r.usage.prompt_tokens,
+                            completion_tokens: r.usage.completion_tokens,
+                            reasoning_tokens: r.usage.reasoning_tokens,
+                            cache_hit_tokens: r.usage.cache_hit_tokens,
+                        },
+                        saw_finish: true,
+                    });
+                }
+                Some(PluginFrame::ChatErr(e)) => {
+                    // `host_dead` 是读循环在宿主崩溃时**合成**的错误帧 ——
+                    // 它不是「模型报错」，而是「通道没了」。两者要区别对待：
+                    // 模型报错时已收到的内容没有意义（它没说完就放弃了），
+                    // 但宿主崩溃时已经吐出来的那些字是真实输出，丢掉
+                    // 会让用户看到一半而调用方拿到空回复。
+                    if e.kind == "host_dead" && !acc.is_empty() {
+                        self.pending.lock().await.remove(&id);
+                        tracing::warn!(
+                            request_id = %id,
+                            frames,
+                            reason = %e.message,
+                            "宿主在流式收尾前退出，返回已收到的部分内容"
+                        );
+                        return Ok(crate::llm::StreamOutcome {
+                            frames,
+                            reply: acc,
+                            usage: LlmUsage::default(),
+                            saw_finish: false,
+                        });
+                    }
+                    return Err(BrainError::Orchestration(format!(
+                        "插件返回错误（{}）：{}",
+                        e.kind, e.message
+                    )));
+                }
+                Some(other) => {
+                    return Err(BrainError::Orchestration(format!(
+                        "流式响应里收到意外帧 {other:?}"
+                    )));
+                }
+                None => {
+                    // 通道关闭但没有收尾帧：宿主死了或流被掐断。
+                    // 已经收到的增量仍然有价值 —— 返回它，标记 saw_finish=false。
+                    self.pending.lock().await.remove(&id);
+                    if acc.is_empty() {
+                        return Err(BrainError::Orchestration(
+                            "插件流式响应中断，且没有收到任何内容".into(),
+                        ));
+                    }
+                    tracing::warn!(
+                        request_id = %id,
+                        frames,
+                        "插件流在收尾帧之前中断，返回已收到的部分内容"
+                    );
+                    return Ok(crate::llm::StreamOutcome {
+                        frames,
+                        reply: acc,
+                        usage: LlmUsage::default(),
+                        saw_finish: false,
+                    });
+                }
+            }
+        }
     }
 
     fn model(&self) -> String {
@@ -630,6 +834,238 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("不是合法 JSON"), "{e}");
+    }
+
+    /// **流式：多帧增量要按序交给回调，收尾帧给完整正文与用量。**
+    ///
+    /// # 这条为什么关键
+    ///
+    /// 改 `oneshot` → `mpsc` 之后，最容易犯的错是「读完第一帧就把登记
+    /// 删掉」，那会让第二个 chunk 变成「无人认领」。这条测试用三帧
+    /// 增量确保那个错不会溜过去。
+    #[tokio::test]
+    async fn stream_delivers_all_chunks_in_order() {
+        use jarvis_proto::plugin::{ChatChunk, ChatDone, WireUsage};
+
+        let t = FakeTransport::new();
+        t.push_response(ready_frame());
+        let p = RemoteChatProvider::handshake(t.clone(), vec![]).await.unwrap();
+
+        // 三帧增量 + 一个收尾
+        for delta in ["你好", "，", "世界"] {
+            t.push_response(PluginFrame::ChatChunk(ChatChunk {
+                request_id: "req-0".into(),
+                delta: delta.into(),
+            }));
+        }
+        t.push_response(PluginFrame::ChatDone(ChatDone {
+            request_id: "req-0".into(),
+            content: "你好，世界".into(),
+            usage: WireUsage {
+                prompt_tokens: 7,
+                completion_tokens: 3,
+                reasoning_tokens: 0,
+                cache_hit_tokens: 2,
+            },
+            model: "m".into(),
+            saw_finish: true,
+            frames: 3,
+        }));
+
+        let mut got = String::new();
+        let outcome = p
+            .chat_stream(&[Message::user("hi")], &mut |d| got.push_str(d))
+            .await
+            .expect("流式应当成功");
+
+        assert_eq!(got, "你好，世界", "三帧增量要按序拼起来");
+        assert_eq!(outcome.reply, "你好，世界");
+        assert_eq!(outcome.frames, 3);
+        assert!(outcome.saw_finish);
+        assert_eq!(outcome.usage.prompt_tokens, 7);
+        assert_eq!(outcome.usage.cache_hit_tokens, 2);
+    }
+
+    /// 请求帧要带 `stream: true`。
+    #[tokio::test]
+    async fn stream_request_sets_stream_flag() {
+        use jarvis_proto::plugin::{ChatDone, WireUsage};
+
+        let t = FakeTransport::new();
+        t.push_response(ready_frame());
+        let p = RemoteChatProvider::handshake(t.clone(), vec![]).await.unwrap();
+
+        t.push_response(PluginFrame::ChatDone(ChatDone {
+            request_id: "req-0".into(),
+            content: "x".into(),
+            usage: WireUsage::default(),
+            model: "m".into(),
+            saw_finish: true,
+            frames: 0,
+        }));
+
+        let _ = p.chat_stream(&[Message::user("x")], &mut |_| {}).await;
+
+        let sent = t.sent.lock().unwrap();
+        let chat = sent
+            .iter()
+            .find_map(|f| match f {
+                PluginFrame::Chat(c) => Some(c),
+                _ => None,
+            })
+            .expect("应当发过 Chat 帧");
+        assert!(chat.stream, "流式请求要置 stream 标志");
+        assert!(!chat.json_mode);
+    }
+
+    /// **老宿主回 `ChatOk` 时，流式仍要能用。**
+    ///
+    /// 这是双向兼容的一半：决策部升级、宿主没升级。
+    /// 表现是「没有逐字效果，但结果正确」——不是失败。
+    #[tokio::test]
+    async fn stream_accepts_legacy_chat_ok() {
+        use jarvis_proto::plugin::WireUsage;
+
+        let t = FakeTransport::new();
+        t.push_response(ready_frame());
+        let p = RemoteChatProvider::handshake(t.clone(), vec![]).await.unwrap();
+
+        t.push_response(PluginFrame::ChatOk(ChatResponse {
+            request_id: "req-0".into(),
+            content: "老宿主的完整回复".into(),
+            usage: WireUsage {
+                prompt_tokens: 5,
+                completion_tokens: 4,
+                ..Default::default()
+            },
+            model: "old".into(),
+        }));
+
+        let mut got = String::new();
+        let outcome = p
+            .chat_stream(&[Message::user("x")], &mut |d| got.push_str(d))
+            .await
+            .expect("老宿主的回复应当被接受");
+
+        assert_eq!(outcome.reply, "老宿主的完整回复");
+        assert_eq!(got, "老宿主的完整回复", "降级路径也要回调一次");
+        assert_eq!(outcome.frames, 1, "降级只算一帧");
+        assert!(outcome.saw_finish, "完整响应必然已结束");
+        assert_eq!(outcome.usage.prompt_tokens, 5);
+    }
+
+    /// 流在收尾帧之前断掉：已收到的内容要留下，标记 `saw_finish = false`。
+    ///
+    /// 丢掉已收到的内容是最糟的处理 —— 用户明明看到了一半，
+    /// 调用方却拿到空回复。
+    #[tokio::test]
+    async fn stream_interrupted_keeps_partial_content() {
+        use jarvis_proto::plugin::ChatChunk;
+
+        let t = FakeTransport::new();
+        t.push_response(ready_frame());
+        let p = RemoteChatProvider::handshake(t.clone(), vec![]).await.unwrap();
+
+        t.push_response(PluginFrame::ChatChunk(ChatChunk {
+            request_id: "req-0".into(),
+            delta: "说了一半".into(),
+        }));
+        // 没有 ChatDone，直接 EOF
+        t.set_eof();
+
+        let mut got = String::new();
+        let outcome = p
+            .chat_stream(&[Message::user("x")], &mut |d| got.push_str(d))
+            .await
+            .expect("部分内容应当被返回，而不是报错");
+
+        assert_eq!(outcome.reply, "说了一半");
+        assert!(!outcome.saw_finish, "没有 finish_reason 要如实标记");
+        assert_eq!(got, "说了一半");
+    }
+
+    /// 一帧都没有就断了：这才是真错误。
+    #[tokio::test]
+    async fn stream_interrupted_without_content_is_error() {
+        let t = FakeTransport::new();
+        t.push_response(ready_frame());
+        let p = RemoteChatProvider::handshake(t.clone(), vec![]).await.unwrap();
+
+        t.set_eof();
+
+        let e = p
+            .chat_stream(&[Message::user("x")], &mut |_| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        // 读循环会合成 `host_dead` 错误帧，所以这里看到的是「宿主已退出」；
+        // 若通道直接关闭则是「中断」。两种都算正确 —— 关键是**必须报错**，
+        // 而不是返回一个空回复让上层以为模型什么都没说。
+        assert!(
+            e.contains("中断") || e.contains("没有任何内容") || e.contains("host_dead"),
+            "空流必须报错: {e}"
+        );
+    }
+
+    /// 流式过程中收到错误帧 → 立刻失败，不继续等。
+    #[tokio::test]
+    async fn stream_error_frame_aborts() {
+        use jarvis_proto::plugin::ChatChunk;
+
+        let t = FakeTransport::new();
+        t.push_response(ready_frame());
+        let p = RemoteChatProvider::handshake(t.clone(), vec![]).await.unwrap();
+
+        t.push_response(PluginFrame::ChatChunk(ChatChunk {
+            request_id: "req-0".into(),
+            delta: "开头".into(),
+        }));
+        t.push_response(PluginFrame::ChatErr(ChatError {
+            request_id: "req-0".into(),
+            kind: "network".into(),
+            message: "连接被重置".into(),
+        }));
+
+        let e = p
+            .chat_stream(&[Message::user("x")], &mut |_| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("network"), "{e}");
+        assert!(e.contains("连接被重置"), "{e}");
+    }
+
+    /// 空增量帧不该被算进 frames，也不该触发回调。
+    #[tokio::test]
+    async fn stream_ignores_empty_chunks() {
+        use jarvis_proto::plugin::{ChatChunk, ChatDone, WireUsage};
+
+        let t = FakeTransport::new();
+        t.push_response(ready_frame());
+        let p = RemoteChatProvider::handshake(t.clone(), vec![]).await.unwrap();
+
+        t.push_response(PluginFrame::ChatChunk(ChatChunk {
+            request_id: "req-0".into(),
+            delta: "".into(),
+        }));
+        t.push_response(PluginFrame::ChatDone(ChatDone {
+            request_id: "req-0".into(),
+            content: "".into(),
+            usage: WireUsage::default(),
+            model: "m".into(),
+            saw_finish: true,
+            frames: 0,
+        }));
+
+        let mut calls = 0;
+        let outcome = p
+            .chat_stream(&[Message::user("x")], &mut |_| calls += 1)
+            .await
+            .expect("空回复是合法结果");
+
+        assert_eq!(outcome.reply, "");
+        assert_eq!(calls, 0, "空增量不该触发回调");
+        assert_eq!(outcome.frames, 0);
     }
 
     /// 请求要真的发出去，且带正确的 json_mode。
