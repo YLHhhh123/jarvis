@@ -104,14 +104,20 @@ pub use config::Config;
 pub use error::{CoreError, Result};
 pub use kb::{IngestOutcome, IngestRequest, KbService, SearchRequest};
 pub use model::{
-    normalize_owner, Memory, MemoryKind, MemoryOrigin, MemoryOwner, OwnerScope,
+    normalize_owner, Memory, MemoryKind, MemoryOrigin, MemoryOwner, MemoryState, RecallDecision,
 };
+// `OwnerScope` 已废弃，但**必须继续导出**：它是迁移路径要用到的类型
+// （`OwnerScope::to_owner` 把 v1 的 owner_scope 列翻成混合维度），
+// 而 `jarvis-core` 之外的回滚/运维工具会用到它。
+#[allow(deprecated)]
+pub use model::OwnerScope;
 pub use store::{
-    BackendCapabilities, Identity, IdentityAlias, IdentityKind, InMemoryBackend, InMemoryKbBackend,
-    InMemoryPersonaBackend, KbBackend, KbChunk, KbDocument, KbHit, KbStats, MemoryBackend,
-    MemoryStore, OwnerContext, OwnerFilter, OwnerTier, PersonaBackend, PersonaStore, SearchQuery,
+    BackendCapabilities, FailMode, Identity, IdentityAlias, IdentityKind, InMemoryBackend,
+    InMemoryKbBackend, InMemoryPersonaBackend, KbBackend, KbChunk, KbDocument, KbHit, KbStats,
+    LifecycleConfig, LifecycleOutcome, LifecyclePlan, LifecycleSweep, MemoryBackend, MemoryStore,
+    OwnerContext, OwnerFilter, OwnerTier, PersonaBackend, PersonaStore, Resolution, SearchQuery,
     SessionOwnership, SqliteIdentityBackend, SqliteKbBackend, SqliteMemoryBackend,
-    SqlitePersonaBackend, StoreConfig, StoreRegistry,
+    SqlitePersonaBackend, SqliteUserSettingsBackend, StoreConfig, StoreRegistry,
 };
 pub use vector::{EmbedConfig, Embedder, MemoryIndex, VectorIndex};
 

@@ -11,6 +11,10 @@ jarvis-proto = { path = "../jarvis-proto" }
 jarvis-cvec = { path = "../jarvis-cvec" }
 serde.workspace = true
 serde_json.workspace = true
+# `store::life` 的 `MemorySimplifier` 是 async trait —— 简化必须能由
+# jarvis-brain 的 LLM 实现，而 core 不认识那个客户端。async-trait 让
+# core 只声明契约、不引入 reqwest。
+async-trait.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

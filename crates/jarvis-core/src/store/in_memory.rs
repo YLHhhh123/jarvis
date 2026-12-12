@@ -39,8 +39,15 @@ use crate::store::backend::{
 /// `RwLock<HashMap>` 而不是 `Mutex`：读多写少（召回远多于写入），
 /// 读锁能并发。这里不存在「读到一半被写坏」的问题 —— 我们是整条替换，
 /// 不是就地改字段。
+///
+/// `recall_log` 也在这里（`HashSet<(memory_id, session_id)>` + 时间戳）：
+/// 没有它，生命周期在内存后端上无法做「按会话算相对频率」这件事 ——
+/// 而那正是两个后端「给出相同结果」这条契约的一部分。
 pub struct InMemoryBackend {
     items: RwLock<HashMap<String, Memory>>,
+    /// `(memory_id, session_id) → (owner_user, at_ms)`。
+    /// 主键语义与 SQLite 的 `recall_log` 一致：同一对只留一行。
+    recall_log: RwLock<HashMap<(String, String), (Option<String>, i64)>>,
 }
 
 impl Default for InMemoryBackend {
@@ -54,6 +61,7 @@ impl InMemoryBackend {
     pub fn new() -> Self {
         Self {
             items: RwLock::new(HashMap::new()),
+            recall_log: RwLock::new(HashMap::new()),
         }
     }
 
@@ -81,6 +89,22 @@ impl InMemoryBackend {
             .write()
             .map_err(|_| CoreError::Invalid("内存记忆库写锁已中毒（先前有线程 panic）".into()))
     }
+
+    fn read_log(
+        &self,
+    ) -> Result<RwLockReadGuard<'_, HashMap<(String, String), (Option<String>, i64)>>> {
+        self.recall_log
+            .read()
+            .map_err(|_| CoreError::Invalid("内存召回日志读锁已中毒（先前有线程 panic）".into()))
+    }
+
+    fn write_log(
+        &self,
+    ) -> Result<RwLockWriteGuard<'_, HashMap<(String, String), (Option<String>, i64)>>> {
+        self.recall_log
+            .write()
+            .map_err(|_| CoreError::Invalid("内存召回日志写锁已中毒（先前有线程 panic）".into()))
+    }
 }
 
 impl MemoryBackend for InMemoryBackend {
@@ -93,7 +117,6 @@ impl MemoryBackend for InMemoryBackend {
         let mut memory = memory.clone();
         memory.owner = crate::model::normalize_owner(memory.owner);
         memory.origin = memory.origin.filter(|o| !o.is_empty());
-
         let mut guard = self.write()?;
         match guard.get_mut(&memory.id) {
             // 同 id 覆盖，但**保留原来的 created_at** ——
@@ -447,6 +470,107 @@ impl InMemoryBackend {
         // 与 SQL 的 `ORDER BY kind` 对齐（按 `as_str` 的字典序）。
         out.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // 生命周期：与 SQLite 版同名同义
+    // -----------------------------------------------------------------------
+
+    /// 设置状态。返回是否真的改了。
+    pub fn set_state(&self, id: &str, state: crate::model::MemoryState) -> Result<bool> {
+        let now = crate::model::now_ms();
+        let mut guard = self.write()?;
+        match guard.get_mut(id) {
+            Some(m) if m.state != state => {
+                m.state = state;
+                m.updated_at = now;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// 当前状态。
+    pub fn state_of(&self, id: &str) -> Result<Option<crate::model::MemoryState>> {
+        Ok(self.read()?.get(id).map(|m| m.state))
+    }
+
+    /// 给一批记忆打「被检索用到过」的标记。
+    pub fn mark_used_many(&self, ids: &[String], now_ms: i64) -> Result<usize> {
+        let mut guard = self.write()?;
+        let mut n = 0usize;
+        for id in ids {
+            if let Some(m) = guard.get_mut(id) {
+                m.last_used_at = now_ms;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// 记一次召回打点（幂等：同一对 `(memory, session)` 只留一行）。
+    pub fn log_recall(
+        &self,
+        memory_id: &str,
+        session_id: &str,
+        owner_user: Option<&str>,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.write_log()?.insert(
+            (memory_id.to_string(), session_id.to_string()),
+            (owner_user.map(|s| s.to_string()), now_ms),
+        );
+        Ok(())
+    }
+
+    /// 批量版。
+    pub fn log_recall_many(
+        &self,
+        memory_ids: &[String],
+        session_id: &str,
+        owner_user: Option<&str>,
+        now_ms: i64,
+    ) -> Result<usize> {
+        let mut guard = self.write_log()?;
+        for id in memory_ids {
+            guard.insert(
+                (id.clone(), session_id.to_string()),
+                (owner_user.map(|s| s.to_string()), now_ms),
+            );
+        }
+        Ok(memory_ids.len())
+    }
+
+    /// 一条记忆在多少个不同会话里被召回过。
+    pub fn recall_session_count(&self, memory_id: &str) -> Result<usize> {
+        let guard = self.read_log()?;
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (mid, sid) in guard.keys() {
+            if mid == memory_id {
+                seen.insert(sid.as_str());
+            }
+        }
+        Ok(seen.len())
+    }
+
+    /// 某个 owner 相关的总会话数。
+    pub fn total_recall_sessions(&self, owner_user: Option<&str>) -> Result<usize> {
+        let guard = self.read_log()?;
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for ((_, sid), (owner, _)) in guard.iter() {
+            if owner.as_deref() == owner_user {
+                seen.insert(sid.as_str());
+            }
+        }
+        Ok(seen.len())
+    }
+
+    /// 清理旧的打点。
+    pub fn prune_recall_log(&self, before_ms: i64) -> Result<usize> {
+        let mut guard = self.write_log()?;
+        let before = guard.len();
+        guard.retain(|_, (_, at)| *at >= before_ms);
+        Ok(before - guard.len())
     }
 }
 

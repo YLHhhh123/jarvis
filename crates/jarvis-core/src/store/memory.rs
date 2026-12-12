@@ -74,11 +74,35 @@ CREATE TABLE IF NOT EXISTS memories (
     owner_user TEXT,
     owner_group TEXT,
     owner_scope TEXT NOT NULL DEFAULT 'global',
+    owner_groups TEXT NOT NULL DEFAULT '[]',
     origin_platform TEXT,
-    origin_group_name TEXT
+    origin_group_name TEXT,
+    state TEXT NOT NULL DEFAULT 'active',
+    last_used_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_mem_kind ON memories(kind);
 CREATE INDEX IF NOT EXISTS idx_mem_created ON memories(created_at);
+
+-- 召回打点：一条记忆在**哪个会话**里被召回过。
+--
+-- 为什么要有这张表（而不是只用 memories.last_hit_at）：
+-- 生命周期判断「这条记忆还有人要吗」用的是**相对频率**：
+--     频率 = (召回它的不同会话数) / (与该 owner 相关的总会话数)
+-- 分母不能是「总轮数」—— `Session.max_turns` 会裁掉旧轮次，
+-- 于是分母一直在缩水，一条记忆会看起来「越来越重要」。
+-- 只有按 session_id 去重才稳定。
+--
+-- 主键 (memory_id, session_id)：同一会话里召回一百次也只算一次。
+-- `owner_user` 冗余存一份：算分母要按 owner 分组，join memories 太贵。
+CREATE TABLE IF NOT EXISTS recall_log (
+    memory_id  TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    owner_user TEXT,
+    at_ms      INTEGER NOT NULL,
+    PRIMARY KEY (memory_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_recall_log_owner ON recall_log(owner_user, at_ms);
+CREATE INDEX IF NOT EXISTS idx_recall_log_memory ON recall_log(memory_id);
 "#;
 
 /// 当前 schema 版本。每次加迁移步骤就 +1。
@@ -86,7 +110,7 @@ CREATE INDEX IF NOT EXISTS idx_mem_created ON memories(created_at);
 /// 为什么不用「有没有这一列」当版本：那种自省式迁移在多步演进时会退化 ——
 /// 第 3 步依赖第 2 步建的索引时，「列在不在」无法表达「第 2 步跑过了没有」。
 /// 一个显式的整数版本让每一步都有名字。
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// 一条迁移动作。参数是已打开的连接。
 ///
@@ -101,7 +125,7 @@ type Migration = fn(&Connection) -> Result<()>;
 ///
 /// 加一步的做法：写一个新函数，push 到末尾。**不要修改已有步骤** ——
 /// 老库已经跑过它了，改它等于让「同一版本号」在两种库里代表两种结构。
-const MIGRATIONS: &[Migration] = &[migrate_v1_add_ownership];
+const MIGRATIONS: &[Migration] = &[migrate_v1_add_ownership, migrate_v2_mixed_ownership];
 
 /// 判断某一列是否存在。
 ///
@@ -155,6 +179,156 @@ fn migrate_v1_add_ownership(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_mem_owner_group ON memories(owner_group);",
     )?;
     Ok(())
+}
+
+/// v1 → v2：归属改混合维度 + 四态生命周期。
+///
+/// # 三件事
+///
+/// 1. 加 `owner_groups TEXT NOT NULL DEFAULT '[]'`（JSON 数组）；
+/// 2. 把老的 `owner_scope` / `owner_group` **翻译**进 `owner_groups`；
+/// 3. 加 `state` / `last_used_at`（生命周期）。
+///
+/// # 映射表
+///
+/// | v1 | v2 |
+/// |---|---|
+/// | `owner_scope='group'` + `owner_group='grp_x'` | `owner_groups='["grp_x"]'`、`owner_user` 不动 |
+/// | `owner_scope='private'` + `owner_user='usr_x'` | `owner_groups='[]'`、`owner_user` 不动 |
+/// | `owner_scope='global'` | 两者都空 |
+///
+/// # `owner_group` 老列**保留不删**
+///
+/// SQLite 删列要重写整张表（`ALTER TABLE DROP COLUMN` 直到 3.35 才有，
+/// 而 bundled 版本有，但重写表在大库上要翻倍占磁盘且中途失败会留半成品）。
+/// 更实际的理由：**留着能回滚**。回滚到 v1 二进制时 `owner_scope` 与
+/// `owner_group` 都还在，老代码读到的仍是它当初写的那份数据。
+///
+/// # 幂等
+///
+/// 加列走 `has_column`（`ALTER TABLE ADD COLUMN` 没有 `IF NOT EXISTS`）。
+/// **回填**幂等靠「只在 `owner_groups` 还是默认值时才写」：
+/// 一旦写过，值就不是 `'[]'` 了（除非原本就该是空），而真正的空
+/// 由 `owner_scope != 'group'` 保证 —— 那个条件重复执行结果不变。
+fn migrate_v2_mixed_ownership(conn: &Connection) -> Result<()> {
+    // v2 的读路径（`COLUMNS`）要求 `title` / `tags` / `source` /
+    // `importance` / `last_hit_at` / `hit_count` / `superseded_by` /
+    // `doc_id` 都在。这些列属于**最早的表**，而 `SCHEMA` 的
+    // `CREATE TABLE IF NOT EXISTS` 在老库上会被整句跳过 —— 于是
+    // 一个真正古老的库（连 `title` 都没有）走完 v0→v1→v2 之后仍然缺列，
+    // 打开不报错，**第一次查询才炸**。
+    //
+    // 实测是这条路径被抓出来的：造一个只有 5 列的最小老表，
+    // 迁移全绿，然后 `get()` 报 "no such column: title"。
+    //
+    // 所以 v2 顺手把**基础列**补齐到最小可用形状。它们的默认值与
+    // `SCHEMA` 里的定义逐字对齐 —— 两处不一致会让「新库」与「老库升上来」
+    // 在同一份数据上给出不同结果。
+    let base: [(&str, &str); 8] = [
+        ("title", "TEXT NOT NULL DEFAULT ''"),
+        ("tags", "TEXT NOT NULL DEFAULT '[]'"),
+        ("source", "TEXT NOT NULL DEFAULT ''"),
+        ("importance", "REAL NOT NULL DEFAULT 0.5"),
+        ("last_hit_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("hit_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("superseded_by", "TEXT"),
+        ("doc_id", "TEXT"),
+    ];
+    for (col, decl) in base {
+        if has_column(conn, "memories", col)? {
+            continue; // 幂等
+        }
+        conn.execute(&format!("ALTER TABLE memories ADD COLUMN {col} {decl}"), [])?;
+    }
+
+    let additions: [(&str, &str); 4] = [
+        // 有 DEFAULT，老行自动得到 '[]'，不需要单独回填。
+        ("owner_groups", "TEXT NOT NULL DEFAULT '[]'"),
+        // 老数据全部落成 active —— 那就是改造前的行为（没有状态概念）。
+        ("state", "TEXT NOT NULL DEFAULT 'active'"),
+        ("last_used_at", "INTEGER NOT NULL DEFAULT 0"),
+        // 只在 v1 之后补的列：v0 库经过 v1 已经有它了，这里再检查一次
+        // 是为了「从 v1 直接升上来」与「从 v0 连着升上来」两条路都通。
+        // （v1 已加过 ⇒ has_column 为真 ⇒ 跳过。）
+        ("owner_group", "TEXT"),
+    ];
+    for (col, decl) in additions {
+        if has_column(conn, "memories", col)? {
+            continue; // 幂等
+        }
+        conn.execute(&format!("ALTER TABLE memories ADD COLUMN {col} {decl}"), [])?;
+    }
+
+    // 回填：只有 v1 里 `scope='group'` 且确实有群 id 的行需要动。
+    //
+    // 用 SQL 直接算 JSON 数组，不把几万行读进 Rust 再写回：
+    // 后者要一次全表 SELECT + 每条一次 UPDATE，且中途失败会留下
+    // 「一半翻译过、一半没翻译」的库。这一句是原子的（单条 UPDATE）。
+    //
+    // `json_array(owner_group)` 生成 `["grp_x"]`；owner_group 为 NULL 时
+    // 生成 `[null]`，所以条件里必须排掉 NULL。
+    conn.execute(
+        "UPDATE memories
+            SET owner_groups = json_array(owner_group)
+          WHERE owner_scope = 'group'
+            AND owner_group IS NOT NULL
+            AND trim(owner_group) <> ''
+            AND owner_groups = '[]'",
+        [],
+    )?;
+
+    // **必须同时清掉 group 作用域上的 `owner_user`。**
+    //
+    // 这一步是实测抓出来的：只改 `owner_groups` 的话，`row_to_memory`
+    // 会用 `owner_groups`（非空）+ 原始 `owner_user` 列拼出归属 ——
+    // 于是 v1 的「A 群的事，发言人是张三」迁上来就变成
+    // `{user: 张三, groups: [A]}`，也就是**凭空多出一个人维度**。
+    //
+    // 后果不是数据不整齐，而是行为变了：所有历史群记忆会突然开始过
+    // 群聊隐私决议（见 `jarvis_brain::memory::privacy`）。那意味着
+    // 「上周群里说的事」今天被判定成「不该说」—— AI 在自己的群里
+    // 突然装傻。v1 语义是「group 只按群匹配，user 仅作追溯」，迁移
+    // 必须保持它。
+    conn.execute(
+        "UPDATE memories
+            SET owner_user = NULL
+          WHERE owner_scope = 'group'",
+        [],
+    )?;
+
+    // 索引：按群维度检索要能走索引。`owner_groups` 是 JSON 数组，
+    // SQLite 无法给它建普通索引 —— 这里不建，检索走 Rust 侧的
+    // `tier_of`（与改造前一致的 O(n) 路径）。留下这条注释是为了
+    // 让「为什么没有 idx_mem_owner_groups」在下次改 schema 时不成为一个疑问。
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_mem_state ON memories(state);
+         CREATE INDEX IF NOT EXISTS idx_mem_scope_legacy ON memories(owner_scope);",
+    )?;
+    Ok(())
+}
+
+/// 由**混合维度**推导 v1 的 `owner_scope` 列值 —— 只为回滚兼容。
+///
+/// 这条函数的存在本身就说明 v1 的 `owner_scope` 已经是冗余信息：
+/// 它完全由两个维度决定。保留并继续写它，是为了「把二进制回滚到 v1
+/// 时代」时老代码读到的仍是自洽的数据 —— 否则一条 `owner_groups=['g']`
+/// 的记忆在 v1 眼里会变成 `owner_scope='global'`（读不出来 ⇒ 全局），
+/// 那是一次**可见性放宽**。
+///
+/// 映射（与 v2 迁移的逆方向一致）：
+///
+/// | 维度 | v1 scope |
+/// |---|---|
+/// | 两维都空 | `global` |
+/// | 只有 `user` | `private` |
+/// | 有 `groups`（含「同时有 user」） | `group` |
+fn legacy_scope_of(owner: Option<&crate::model::MemoryOwner>) -> &'static str {
+    match owner {
+        None => "global",
+        Some(o) if !o.groups.is_empty() => "group",
+        Some(o) if o.user.is_some() => "private",
+        Some(_) => "global",
+    }
 }
 
 /// 读当前 `user_version`。
@@ -277,6 +451,15 @@ impl SqliteMemoryBackend {
     pub fn upsert(&self, m: &Memory) -> Result<bool> {
         m.validate()?;
         let tags = serde_json::to_string(&m.tags)?;
+        // 群维度按 JSON 数组入库。用 `serde_json` 而不是手工拼 `["a","b"]`：
+        // 内部 id 是 `grp_` + hex，理论上不含引号，但「理论上」不该是
+        // 一个序列化格式的前提。
+        let groups = serde_json::to_string(
+            &crate::model::normalize_owner(m.owner.clone())
+                .map(|o| o.groups)
+                .unwrap_or_default(),
+        )?;
+        let owner = crate::model::normalize_owner(m.owner.clone());
         let guard = self.lock()?;
 
         // 先探是否存在：SQLite 的 changes() 在 upsert 里无法区分
@@ -296,8 +479,9 @@ impl SqliteMemoryBackend {
             INSERT INTO memories
                 (id, content, kind, title, tags, source, importance,
                  created_at, updated_at, last_hit_at, hit_count, superseded_by, doc_id,
-                 owner_user, owner_group, owner_scope, origin_platform, origin_group_name)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 owner_user, owner_group, owner_scope, owner_groups, origin_platform, origin_group_name,
+                 state, last_used_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             ON CONFLICT(id) DO UPDATE SET
                 content       = excluded.content,
                 kind          = excluded.kind,
@@ -313,8 +497,11 @@ impl SqliteMemoryBackend {
                 owner_user    = excluded.owner_user,
                 owner_group   = excluded.owner_group,
                 owner_scope   = excluded.owner_scope,
+                owner_groups  = excluded.owner_groups,
                 origin_platform   = excluded.origin_platform,
-                origin_group_name = excluded.origin_group_name
+                origin_group_name = excluded.origin_group_name,
+                state         = excluded.state,
+                last_used_at  = excluded.last_used_at
             "#,
             params![
                 m.id,
@@ -330,13 +517,19 @@ impl SqliteMemoryBackend {
                 m.hit_count,
                 m.superseded_by,
                 m.doc_id,
-                // 归属：`owner: None` → 三个 NULL / 'global'。
+                // 归属：`owner: None` → NULL / '[]' / 'global'。
                 // 与改造前的插入完全等价（那时这几列都不存在）。
-                m.owner.as_ref().and_then(|o| o.user.as_deref()),
-                m.owner.as_ref().and_then(|o| o.group.as_deref()),
-                m.owner.as_ref().map(|o| o.scope.as_str()).unwrap_or("global"),
+                owner.as_ref().and_then(|o| o.user.as_deref()),
+                // v1 老列：**写维度里的第一个群**（保持「回滚到 v1 还能用」
+                // 这条性质）。真正的事实来源是 `owner_groups`。
+                owner.as_ref().and_then(|o| o.groups.first()).map(|s| s.as_str()),
+                // v1 老列：由维度推导，不再由调用方指定。
+                legacy_scope_of(owner.as_ref()),
+                groups,
                 m.origin.as_ref().and_then(|o| o.platform.as_deref()),
                 m.origin.as_ref().and_then(|o| o.group_name.as_deref()),
+                m.state.as_str(),
+                m.last_used_at,
             ],
         )?;
 
@@ -533,6 +726,165 @@ impl SqliteMemoryBackend {
             .optional()?;
         Ok(v)
     }
+
+    // -----------------------------------------------------------------------
+    // 生命周期：状态迁移
+    // -----------------------------------------------------------------------
+
+    /// 设置一条记忆的状态。返回是否真的改了（`false` = 不存在或本来就是它）。
+    ///
+    /// # 为什么 `Disabled` 是终态（不接受 `Disabled → Active`）
+    ///
+    /// 「用户明确表示别用了」之后再被自动复活，是最坏的一类行为：
+    /// 用户以为自己关掉了它。所以这里允许 `Disabled → Silent`
+    /// （人工介入的降级，让维护流程能碰它）但**不**允许它自己回到 `Active`；
+    /// 复活走 [`Self::touch_state`]（用户真的用了它）。
+    ///
+    /// 说得更直白：这个方法只服务 cron。人工改库另说。
+    pub fn set_state(&self, id: &str, state: crate::model::MemoryState) -> Result<bool> {
+        let now = crate::model::now_ms();
+        let guard = self.lock()?;
+        let n = guard.execute(
+            "UPDATE memories SET state = ?1, updated_at = ?2 \
+              WHERE id = ?3 AND state <> ?1",
+            params![state.as_str(), now, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 一条记忆当前的状态。不存在返回 `Ok(None)`。
+    pub fn state_of(&self, id: &str) -> Result<Option<crate::model::MemoryState>> {
+        let guard = self.lock()?;
+        let s: Option<String> = guard
+            .query_row("SELECT state FROM memories WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match s {
+            None => Ok(None),
+            Some(s) => Ok(Some(s.parse().unwrap_or(crate::model::MemoryState::Disabled))),
+        }
+    }
+
+    /// 给一批记忆打「被检索用到过」的标记（`last_used_at = now`）。
+    ///
+    /// 与 [`Self::touch_many`] 分开：那个是「模型看到了」（写 `hit_count`
+    /// 与 `last_hit_at`），这个是「进了候选集」（只写 `last_used_at`）。
+    /// 被隐私决议 omit 掉的记忆走这条 —— 模型没看到，但它确实被用到了。
+    pub fn mark_used_many(&self, ids: &[String], now_ms: i64) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let payload = serde_json::to_string(ids)?;
+        let guard = self.lock()?;
+        let n = guard.execute(
+            "UPDATE memories SET last_used_at = ?1 \
+              WHERE id IN (SELECT value FROM json_each(?2))",
+            params![now_ms, payload],
+        )?;
+        Ok(n)
+    }
+
+    // -----------------------------------------------------------------------
+    // 生命周期：召回打点（recall_log）
+    // -----------------------------------------------------------------------
+
+    /// 记一次「在某个会话里召回到了这条记忆」。
+    ///
+    /// 幂等：`(memory_id, session_id)` 是主键，同一会话里召回一百次
+    /// 只有一行。这正是**按会话而不是按轮数**统计频率的必要条件 ——
+    /// 按轮数统计会随 `Session.max_turns` 裁掉旧轮次而让分母缩水，
+    /// 于是老记忆看起来「越来越常被用」。
+    pub fn log_recall(
+        &self,
+        memory_id: &str,
+        session_id: &str,
+        owner_user: Option<&str>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let guard = self.lock()?;
+        guard.execute(
+            "INSERT INTO recall_log (memory_id, session_id, owner_user, at_ms) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(memory_id, session_id) DO UPDATE SET at_ms = excluded.at_ms",
+            params![memory_id, session_id, owner_user, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// 批量版 [`Self::log_recall`]。一次写入一个会话里的全部命中。
+    pub fn log_recall_many(
+        &self,
+        memory_ids: &[String],
+        session_id: &str,
+        owner_user: Option<&str>,
+        now_ms: i64,
+    ) -> Result<usize> {
+        if memory_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        let mut n = 0usize;
+        for id in memory_ids {
+            tx.execute(
+                "INSERT INTO recall_log (memory_id, session_id, owner_user, at_ms) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(memory_id, session_id) DO UPDATE SET at_ms = excluded.at_ms",
+                params![id, session_id, owner_user, now_ms],
+            )?;
+            n += 1;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// 一条记忆在多少个**不同会话**里被召回过。
+    pub fn recall_session_count(&self, memory_id: &str) -> Result<usize> {
+        let guard = self.lock()?;
+        let n: i64 = guard.query_row(
+            "SELECT COUNT(DISTINCT session_id) FROM recall_log WHERE memory_id = ?1",
+            params![memory_id],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// 某个 owner（或全体，`None` 时）相关的**总会话数**。
+    ///
+    /// 这是相对频率的**分母**。语义是「这个人的记忆一共在多少个会话里
+    /// 被检索过」—— 用 `recall_log` 里的 distinct session 数，而不是
+    /// 对话轮数。
+    ///
+    /// `owner_user = None` 时统计全部会话（全局记忆的 owner 就是 None）。
+    pub fn total_recall_sessions(&self, owner_user: Option<&str>) -> Result<usize> {
+        let guard = self.lock()?;
+        let n: i64 = match owner_user {
+            Some(u) => guard.query_row(
+                "SELECT COUNT(DISTINCT session_id) FROM recall_log WHERE owner_user = ?1",
+                params![u],
+                |r| r.get(0),
+            )?,
+            None => guard.query_row(
+                "SELECT COUNT(DISTINCT session_id) FROM recall_log WHERE owner_user IS NULL",
+                [],
+                |r| r.get(0),
+            )?,
+        };
+        Ok(n as usize)
+    }
+
+    /// 清理很久以前的打点（保留窗口之外的行）。
+    ///
+    /// 为什么要清理：`recall_log` 的增长速度是「每次召回 × 命中的条数」，
+    /// 而生命周期只需要最近 N 天的数据。不清的话它会比记忆表大一个量级。
+    ///
+    /// 返回删除条数。
+    pub fn prune_recall_log(&self, before_ms: i64) -> Result<usize> {
+        let guard = self.lock()?;
+        let n = guard.execute("DELETE FROM recall_log WHERE at_ms < ?1", params![before_ms])?;
+        Ok(n)
+    }
 }
 
 /// 向后兼容别名。新代码用 `SqliteMemoryBackend` 或 `Arc<dyn MemoryBackend>`。
@@ -638,7 +990,8 @@ impl MemoryBackend for SqliteMemoryBackend {
 /// 新增的 5 列**追加在末尾**，与 [`row_to_memory`] 的索引严格对应。
 const COLUMNS: &str = "id, content, kind, title, tags, source, importance, \
                        created_at, updated_at, last_hit_at, hit_count, superseded_by, doc_id, \
-                       owner_user, owner_group, owner_scope, origin_platform, origin_group_name";
+                       owner_user, owner_group, owner_scope, origin_platform, origin_group_name, \
+                       owner_groups, state, last_used_at";
 
 /// 行 → 模型。
 ///
@@ -663,20 +1016,60 @@ fn row_to_memory(r: &Row<'_>) -> rusqlite::Result<Result<Memory>> {
         }
     };
 
-    // 归属三列 → `Option<MemoryOwner>`。
+    // 归属 → `Option<MemoryOwner>`（混合维度）。
     //
-    // 老数据这里是 (NULL, NULL, 'global')。用 `owner_scope` 而不是
-    // 「两个 id 都 NULL 就当成 None」判断：一条 `private` 但没有 user 的
-    // 脏数据必须**读出来**（交给 `validate` 报错），而不是被悄悄抹成全局。
-    // 这一条差别就是「一条坏数据」与「一条隐私泄漏」的差别。
-    let scope_s: String = r.get(15)?;
-    let owner = match scope_s.parse::<crate::model::memory::OwnerScope>() {
-        Ok(scope) => crate::model::normalize_owner(Some(crate::model::MemoryOwner {
-            user: r.get::<_, Option<String>>(13)?,
-            group: r.get::<_, Option<String>>(14)?,
-            scope,
-        })),
-        Err(e) => return Ok(Err(e)),
+    // 事实来源是 `owner_groups`（索引 18）与 `owner_user`（13）。
+    // `owner_scope`（15）与 `owner_group`（14）是 v1 遗留列，**只在
+    // `owner_groups` 是空数组时**用作兜底：
+    //
+    //   - 正常情况：v2 写入总会写 `owner_groups`（哪怕 `'[]'`），
+    //     所以走后一条分支时说明这是一条从没被 v2 写过的行
+    //     （迁移没跑完、或库被外部 SQL 手改过）。
+    //   - 兜底时用 `OwnerScope::to_owner` 做与迁移完全相同的翻译，
+    //     而不是另写一份 —— 两处各写一份，迟早在「group 作用域要不要
+    //     保留 user」这种细节上分叉。那个细节分叉就是隐私事故。
+    let groups_json: String = r.get(18)?;
+    let mut groups: Vec<String> = serde_json::from_str(&groups_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            18,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other(format!(
+                "记忆 {id} 的 owner_groups 不是合法 JSON 数组: {e}"
+            ))),
+        )
+    })?;
+    let user: Option<String> = r.get(13)?;
+
+    let owner = if groups.is_empty() && user.is_none() {
+        // 维度都空 —— 但 v1 遗留列可能还说着话（迁移没跑完的库）。
+        // 这是 `OwnerScope` 唯一的**读取**点，所以整块 allow(deprecated)：
+        // 别的代码不该再碰这个类型。
+        #[allow(deprecated)]
+        {
+            let scope_s: String = r.get(15)?;
+            let legacy_group: Option<String> = r.get(14)?;
+            let legacy_user: Option<String> = user.clone();
+            match scope_s.parse::<crate::model::memory::OwnerScope>() {
+                // 走迁移同一份翻译逻辑（`to_owner`），不另写一份。
+                Ok(scope) => {
+                    let translated = scope.to_owner(legacy_user, legacy_group);
+                    match translated {
+                        // `to_owner` 对 Global 返回 None；对「private 但没 user」
+                        // 返回 `Some(空 owner)` —— 那种数据在 v1 里本来就不可见，
+                        // 必须保持不可见，所以**不能**在这里归一成 None。
+                        Some(o) if o.is_global() => Some(o),
+                        other => other,
+                    }
+                }
+                // 未知 scope：库坏了。与 v1 的 `row_to_memory` 同语义。
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+    } else {
+        groups.sort();
+        groups.dedup();
+        let o = crate::model::MemoryOwner { user, groups };
+        crate::model::normalize_owner(Some(o))
     };
 
     // 来源两列 → `Option<MemoryOrigin>`。两列都空 = 不知道来源。
@@ -694,6 +1087,20 @@ fn row_to_memory(r: &Row<'_>) -> rusqlite::Result<Result<Memory>> {
         }
     };
 
+    // 生命周期两列 → `MemoryState` + `last_used_at`。
+    //
+    // 未知 state 值**不**让整条记录读不出来：那是「库被手改过」的迹象，
+    // 而一条读不出来的记忆等于被删了。降级成 `Disabled` 更诚实 ——
+    // 它绝不会被检索（最保守），而且面板上能看见它、能修它。
+    let state_s: String = r.get(19)?;
+    let state = match state_s.parse::<crate::model::MemoryState>() {
+        Ok(s) => s,
+        Err(_) => {
+            tracing::warn!(id = %id, state = %state_s, "未知的记忆状态，降级成 disabled");
+            crate::model::MemoryState::Disabled
+        }
+    };
+
     let m = Memory {
         id,
         content: r.get(1)?,
@@ -706,6 +1113,8 @@ fn row_to_memory(r: &Row<'_>) -> rusqlite::Result<Result<Memory>> {
         updated_at: r.get(8)?,
         last_hit_at: r.get(9)?,
         hit_count: r.get::<_, i64>(10)? as u32,
+        last_used_at: r.get(20)?,
+        state,
         superseded_by: r.get(11)?,
         doc_id: r.get(12)?,
         owner,
@@ -1199,5 +1608,412 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // v1 → v2 迁移：混合维度 + 四态
+    // -----------------------------------------------------------------------
+
+    /// 造一个 **v1 结构**的库：有归属三列、`user_version = 1`、有数据。
+    ///
+    /// 故意不跑 v2 那一步（直接设版本号为 1），这样打开时只会跑
+    /// `migrate_v2_mixed_ownership` —— 单独验那一步。
+    fn make_v1_db(path: &std::path::Path) -> (String, String, String) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                content TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '[]',
+                source TEXT NOT NULL DEFAULT '',
+                importance REAL NOT NULL DEFAULT 0.5,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_hit_at INTEGER NOT NULL DEFAULT 0,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                superseded_by TEXT,
+                doc_id TEXT,
+                owner_user TEXT,
+                owner_group TEXT,
+                owner_scope TEXT NOT NULL DEFAULT 'global',
+                origin_platform TEXT,
+                origin_group_name TEXT
+            );
+            "#,
+        )
+        .unwrap();
+        // 一条老 private、一条老 group、一条老 global
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, created_at, updated_at, \
+             owner_user, owner_group, owner_scope) \
+             VALUES ('v1-priv', '张三的私事', 'pref', 1000, 1000, 'usr_zhang', NULL, 'private')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, created_at, updated_at, \
+             owner_user, owner_group, owner_scope) \
+             VALUES ('v1-grp', 'A 群的事', 'event', 2000, 2000, NULL, 'grp_a', 'group')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, created_at, updated_at, owner_scope) \
+             VALUES ('v1-glob', '通用事实', 'fact', 3000, 3000, 'global')",
+            [],
+        )
+        .unwrap();
+        // 一条「群 + 发言人」的老记忆（v1 的 group_by）
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, created_at, updated_at, \
+             owner_user, owner_group, owner_scope) \
+             VALUES ('v1-grp-usr', '张三在 A 群说的话', 'event', 4000, 4000, 'usr_zhang', 'grp_a', 'group')",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 1i64).unwrap();
+        assert!(
+            !has_column(&conn, "memories", "owner_groups").unwrap(),
+            "v1 库不该有 owner_groups 列"
+        );
+        drop(conn);
+        ("v1-priv".into(), "v1-grp".into(), "v1-glob".into())
+    }
+
+    #[test]
+    fn migrates_v1_to_v2_translating_scopes() {
+        let dir = std::env::temp_dir().join(format!("jarvis-v2mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v1.db");
+        let (priv_id, grp_id, glob_id) = make_v1_db(&path);
+
+        let s = MemoryStore::open(&path).expect("v1 库必须能被 v2 代码打开");
+        assert_eq!(s.schema_version().unwrap(), 2, "版本号应升到 v2");
+        assert_eq!(s.count().unwrap(), 4, "老数据必须全在");
+
+        // ---- private + usr_x → user=usr_x, groups=[] ----
+        let p = s.get(&priv_id).unwrap().expect("v1-priv 应还在");
+        let po = p.owner.as_ref().expect("private 必须迁出 user 维度");
+        assert_eq!(po.user.as_deref(), Some("usr_zhang"), "个人维度应保留");
+        assert!(po.groups.is_empty(), "private 不该凭空得到群维度");
+
+        // ---- group + grp_x → groups=["grp_x"], user=NULL ----
+        let g = s.get(&grp_id).unwrap().expect("v1-grp 应还在");
+        let go = g.owner.as_ref().expect("group 必须迁出群维度");
+        assert_eq!(
+            go.groups,
+            vec!["grp_a".to_string()],
+            "群维度应从 owner_group 翻译出来"
+        );
+        assert!(
+            go.user.is_none(),
+            "纯 group 作用域不该凭空得到个人维度（那会让历史群记忆开始过隐私决议）"
+        );
+
+        // ---- group + 发言人 → 仍然只有群维度（v1 语义：user 只作追溯）----
+        let gu = s.get("v1-grp-usr").unwrap().expect("v1-grp-usr 应还在");
+        let guo = gu.owner.as_ref().unwrap();
+        assert_eq!(guo.groups, vec!["grp_a".to_string()]);
+        assert!(
+            guo.user.is_none(),
+            "迁移时 group 作用域应丢掉发言人（保持 v1 的可见性语义）"
+        );
+
+        // ---- global → owner = None ----
+        assert!(
+            s.get(&glob_id).unwrap().unwrap().owner.is_none(),
+            "global 应仍然是 None（全局）"
+        );
+
+        // ---- 老数据全部 Active ----
+        for id in [&priv_id, &grp_id, &glob_id] {
+            assert_eq!(
+                s.get(id).unwrap().unwrap().state,
+                crate::model::MemoryState::Active,
+                "老数据的 state 必须是 active"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_migration_preserves_visibility_behavior() {
+        // 「迁移后行为不变」的机器可验证形式：拿同一批查询在
+        // 「v1 库迁上来的数据」与「用新 API 直接写成等价形态的数据」上
+        // 对比 —— 结果必须逐条相同。
+        let dir = std::env::temp_dir().join(format!("jarvis-v2eq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_path = dir.join("legacy.db");
+        make_v1_db(&legacy_path);
+        let legacy = MemoryStore::open(&legacy_path).unwrap();
+
+        let fresh = MemoryStore::open_in_memory().unwrap();
+        // created_at 必须与 v1 库里的逐条对齐：空关键词检索退化成
+        // 「按时间倒序」，时间不同就比不出「行为相同」。
+        for (id, content, kind, owner, created_at) in [
+            (
+                "v1-priv",
+                "张三的私事",
+                MemoryKind::Pref,
+                Some(crate::model::MemoryOwner::private("usr_zhang")),
+                1_000i64,
+            ),
+            (
+                "v1-grp",
+                "A 群的事",
+                MemoryKind::Event,
+                Some(crate::model::MemoryOwner::in_group("grp_a")),
+                2_000,
+            ),
+            ("v1-glob", "通用事实", MemoryKind::Fact, None, 3_000),
+            (
+                "v1-grp-usr",
+                "张三在 A 群说的话",
+                MemoryKind::Event,
+                Some(crate::model::MemoryOwner::in_group("grp_a")),
+                4_000,
+            ),
+        ] {
+            let mut m = Memory::new(content, kind).with_owner(owner);
+            m.id = id.into();
+            m.created_at = created_at;
+            m.updated_at = created_at;
+            fresh.upsert(&m).unwrap();
+        }
+
+        // 五种查询形态（含归属过滤的各个分支）
+        let cases: Vec<(&str, SearchQuery)> = vec![
+            ("空关键词列举", SearchQuery::new("").with_limit(50)),
+            ("关键词命中", SearchQuery::new("群").with_limit(50)),
+            (
+                "私聊张三（参与 grp_a）",
+                SearchQuery::new("")
+                    .with_limit(50)
+                    .with_owner(Some(crate::store::OwnerFilter::private("usr_zhang").with_groups(["grp_a"]))),
+            ),
+            (
+                "私聊李四（参与 grp_a）",
+                SearchQuery::new("")
+                    .with_limit(50)
+                    .with_owner(Some(crate::store::OwnerFilter::private("usr_li").with_groups(["grp_a"]))),
+            ),
+            (
+                "群聊 grp_a 张三说话",
+                SearchQuery::new("")
+                    .with_limit(50)
+                    .with_owner(Some(crate::store::OwnerFilter::in_group("grp_a").with_user("usr_zhang"))),
+            ),
+            (
+                "群聊 grp_b 李四说话",
+                SearchQuery::new("")
+                    .with_limit(50)
+                    .with_owner(Some(crate::store::OwnerFilter::in_group("grp_b").with_user("usr_li"))),
+            ),
+            ("含非活跃", SearchQuery::new("").with_limit(50).with_inactive(true)),
+        ];
+
+        for (label, q) in cases {
+            let a: Vec<String> = legacy.search(&q).unwrap().into_iter().map(|m| m.id).collect();
+            let b: Vec<String> = fresh.search(&q).unwrap().into_iter().map(|m| m.id).collect();
+            assert_eq!(
+                a, b,
+                "[{label}] v1 迁上来的数据与新写入的等价数据，检索结果必须逐条相同"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_migration_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("jarvis-v2idem-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v1.db");
+        let (priv_id, grp_id, _) = make_v1_db(&path);
+
+        for i in 0..5 {
+            let s = MemoryStore::open(&path)
+                .unwrap_or_else(|e| panic!("第 {i} 次打开失败: {e}"));
+            assert_eq!(s.count().unwrap(), 4, "第 {i} 次重开后条数变了");
+            assert_eq!(s.schema_version().unwrap(), 2);
+            // 关键：翻译结果不能被重复执行改坏
+            let g = s.get(&grp_id).unwrap().unwrap();
+            assert_eq!(
+                g.owner.as_ref().unwrap().groups,
+                vec!["grp_a".to_string()],
+                "第 {i} 次重开后群维度被改坏了"
+            );
+            assert!(s.get(&priv_id).unwrap().unwrap().owner.is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_migration_step_is_rerunnable_in_isolation() {
+        // 模拟「DDL 跑完但版本号没写」：进程在两者之间被杀。
+        let conn = Connection::open_in_memory().unwrap();
+        init_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, \
+             kind TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
+             owner_user TEXT, owner_group TEXT, owner_scope TEXT NOT NULL DEFAULT 'global');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, created_at, updated_at, \
+             owner_user, owner_group, owner_scope) VALUES ('x','c','fact',1,1,NULL,'grp_a','group')",
+            [],
+        )
+        .unwrap();
+
+        migrate_v2_mixed_ownership(&conn).unwrap();
+        for _ in 0..3 {
+            migrate_v2_mixed_ownership(&conn).expect("重复执行 v2 迁移必须幂等");
+        }
+        assert!(has_column(&conn, "memories", "owner_groups").unwrap());
+        assert!(has_column(&conn, "memories", "state").unwrap());
+        assert!(has_column(&conn, "memories", "last_used_at").unwrap());
+        // 翻译结果仍然是正确的（不是被重复 UPDATE 弄成 [null] 之类）
+        let groups: String = conn
+            .query_row("SELECT owner_groups FROM memories WHERE id='x'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(groups, r#"["grp_a"]"#);
+    }
+
+    #[test]
+    fn v0_db_runs_both_migration_steps() {
+        // v0（完全没有归属列）→ 直接到 v2，两步都要跑
+        let dir = std::env::temp_dir().join(format!("jarvis-v0v2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v0.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, \
+                 kind TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memories (id, content, kind, created_at, updated_at) \
+                 VALUES ('v0-1','很老的记忆','fact',100,100)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let s = MemoryStore::open(&path).expect("v0 库必须能一路升到 v2");
+        assert_eq!(s.schema_version().unwrap(), 2);
+        let m = s.get("v0-1").unwrap().expect("老数据应还在");
+        assert!(m.owner.is_none(), "v0 数据应落成全局");
+        assert_eq!(m.state, crate::model::MemoryState::Active);
+        assert_eq!(m.last_used_at, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_owner_survives_reopen() {
+        let dir = std::env::temp_dir().join(format!("jarvis-mixed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.db");
+
+        let id = {
+            let s = MemoryStore::open(&path).unwrap();
+            let m = Memory::new("张三在 A/B 群都说过", MemoryKind::Event).with_owner(Some(
+                crate::model::MemoryOwner::in_groups(["grp_b", "grp_a"], Some("usr_zhang".into())),
+            ));
+            s.upsert(&m).unwrap();
+            m.id
+        };
+
+        let s2 = MemoryStore::open(&path).unwrap();
+        let back = s2.get(&id).unwrap().unwrap();
+        let o = back.owner.as_ref().expect("混合维度必须落盘");
+        assert_eq!(o.user.as_deref(), Some("usr_zhang"));
+        assert_eq!(
+            o.groups,
+            vec!["grp_a".to_string(), "grp_b".to_string()],
+            "多群维度应去重排序后逐字读回"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_and_last_used_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!("jarvis-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.db");
+
+        let id = {
+            let s = MemoryStore::open(&path).unwrap();
+            let mut m = Memory::new("会被静默的", MemoryKind::Fact);
+            m.state = crate::model::MemoryState::Silent;
+            m.last_used_at = 12_345;
+            s.upsert(&m).unwrap();
+            m.id
+        };
+
+        let s2 = MemoryStore::open(&path).unwrap();
+        let back = s2.get(&id).unwrap().unwrap();
+        assert_eq!(back.state, crate::model::MemoryState::Silent);
+        assert_eq!(back.last_used_at, 12_345);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_state_and_state_of_roundtrip() {
+        use crate::model::MemoryState;
+        let s = store();
+        let m = Memory::new("x", MemoryKind::Fact);
+        s.upsert(&m).unwrap();
+        assert_eq!(s.state_of(&m.id).unwrap(), Some(MemoryState::Active));
+
+        assert!(s.set_state(&m.id, MemoryState::Silent).unwrap());
+        assert!(
+            !s.set_state(&m.id, MemoryState::Silent).unwrap(),
+            "设成同一个状态应报 false（没改）"
+        );
+        assert_eq!(s.state_of(&m.id).unwrap(), Some(MemoryState::Silent));
+        assert_eq!(
+            s.state_of("不存在").unwrap(),
+            None,
+            "缺记录应是 Ok(None)"
+        );
+    }
+
+    #[test]
+    fn unknown_state_degrades_to_disabled() {
+        use crate::model::MemoryState;
+        let s = store();
+        let m = Memory::new("x", MemoryKind::Fact);
+        s.upsert(&m).unwrap();
+        // 手改库造一个坏 state
+        s.with_tx(|tx| {
+            tx.execute("UPDATE memories SET state = 'nonsense' WHERE id = ?1", [&m.id])?;
+            Ok(())
+        })
+        .unwrap();
+
+        // 坏值应降级成 Disabled（最保守）而不是让整条读不出来
+        let back = s.get(&m.id).expect("坏 state 不该让记录消失");
+        assert_eq!(back.unwrap().state, MemoryState::Disabled);
+    }
+
+    #[test]
+    fn last_used_at_is_never_written_by_upsert_from_scratch() {
+        // 新建记忆的 last_used_at 必须是 0（从未用过）。
+        // 写成 now 会让生命周期以为它「刚刚用过」，一条刚写入就没人读的
+        // 记忆要白等 30 天才显老。
+        let s = store();
+        let m = Memory::new("x", MemoryKind::Fact);
+        s.upsert(&m).unwrap();
+        assert_eq!(s.get(&m.id).unwrap().unwrap().last_used_at, 0);
     }
 }

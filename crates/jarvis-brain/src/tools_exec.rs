@@ -183,8 +183,7 @@ pub struct MemoryToolHandler {
     /// 为什么来源很重要：同一句话在 A 会话被记住、在 B 会话被反问时，
     /// 事后排查「这条记忆哪来的」只能靠它。空串表示调用方不关心，
     /// 此时来源退化成 `tool:remember`，不额外造一个尾巴冒号。
-    session_id: String,
-}
+    session_id: String,}
 
 impl MemoryToolHandler {
     pub fn new(index: Arc<dyn MemoryAccess>, session_id: impl Into<String>) -> Self {

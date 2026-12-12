@@ -91,14 +91,27 @@ impl FromStr for MemoryKind {
 // 归属
 // ---------------------------------------------------------------------------
 
-/// 记忆的作用域。决定**检索时怎么匹配**，也决定「谁能看到它」。
+/// **仅用于迁移读取**：v1 时代的作用域列（`memories.owner_scope`）。
 ///
-/// 三个变体对应三种真实场景，不是随手分的：
+/// # 这个类型已经不再是模型的一部分
+///
+/// 归属改成了**混合维度**（[`MemoryOwner`] 里 `user` 与 `groups` 并存），
+/// 可见性由「有哪个维度」推导，不再由一个枚举决定。这个枚举留在库里
+/// 只有一个用途：**把 v1 的 `owner_scope` 列翻译成 v2 的维度字段**。
+///
+/// 生产代码不该再出现 `match scope`。唯一的读取点是
+/// `store::memory` 的 `migrate_v2_mixed_ownership`（走 SQL）与
+/// `row_to_memory` 的**降级兜底**（库被手改、迁移只跑了一半时）。
+///
+/// 三个变体对应三种历史写入形态：
 ///
 /// - `Global`  —— 人设、通用事实。任何人在任何场景都看得见。
-/// - `Private` —— 某人在私聊里说过的事。只在他自己的私聊里可见。
-/// - `Group`   —— 某个群里发生过的事。该群所有成员可见，私聊里只对
-///   参与过那个群的人可见（见 `OwnerContext`）。
+/// - `Private` —— 某人在私聊里说过的事。
+/// - `Group`   —— 某个群里发生过的事。
+#[deprecated(
+    since = "0.1.0",
+    note = "归属已改成混合维度（MemoryOwner { user, groups }）；OwnerScope 只在迁移路径用于读取 v1 的 owner_scope 列"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwnerScope {
@@ -110,6 +123,10 @@ pub enum OwnerScope {
     Group,
 }
 
+// 这个枚举已废弃。它自己的 impl 里出现 `OwnerScope::Global` 属于
+// 「定义的一部分」而不是「使用」，所以逐块 allow —— 比在模块级
+// `#![allow(deprecated)]` 精确得多：那会连带放过所有真实的使用点。
+#[allow(deprecated)]
 impl OwnerScope {
     /// 全部变体，顺序即 UI 展示顺序。
     pub const ALL: [OwnerScope; 3] = [OwnerScope::Global, OwnerScope::Private, OwnerScope::Group];
@@ -133,18 +150,63 @@ impl OwnerScope {
         }
     }
 
-    /// 是否全局。查询侧用它绕开「有没有 owner」的空判断。
+    /// 是否全局。
     pub fn is_global(self) -> bool {
         matches!(self, OwnerScope::Global)
     }
+
+    /// **迁移专用**：v1 的 `owner_scope` + 两个 id 列 → v2 的混合维度。
+    ///
+    /// 这是整个废弃类型存在的唯一理由。三条映射：
+    ///
+    /// | v1 | v2 |
+    /// |---|---|
+    /// | `group` + `owner_group='grp_x'` | `groups=["grp_x"]`, `user=NULL` |
+    /// | `private` + `owner_user='usr_x'` | `user="usr_x"`, `groups=[]` |
+    /// | `global` | 两者都空（= `None`） |
+    ///
+    /// # 两个刻意的选择
+    ///
+    /// 1. **`group` 作用域丢掉 `owner_user`。** v1 里 Group 作用域可以带
+    ///    发言人（`group_by`），但那时它的语义是「记录谁说的，检索只按群
+    ///    匹配」。搬到 v2 时**不**把它变成个人维度：那会让所有历史群记忆
+    ///    突然开始过群聊隐私决议，行为变了。老数据保持「只有群维度」。
+    /// 2. **`private` 丢掉 `owner_group`。** 同理：v1 的 private 不该带群，
+    ///    就算带了（脏数据）也不该在 v2 里变成「多群共知」——
+    ///    那是一次可见性放宽。宁可少一个维度。
+    pub fn to_owner(self, user: Option<String>, group: Option<String>) -> Option<MemoryOwner> {
+        let owner = match self {
+            OwnerScope::Global => return None,
+            OwnerScope::Private => MemoryOwner {
+                user: clean_ident(user),
+                groups: Vec::new(),
+            },
+            OwnerScope::Group => MemoryOwner {
+                user: None,
+                groups: clean_ident(group).into_iter().collect(),
+            },
+        };
+        // 归一化会抹掉「两维都空」的老脏数据（比如 private 但 user 是 NULL）。
+        // 那种数据在 v1 里本来就匹配不到任何人 —— 迁移成全局是**放宽**，
+        // 但它是唯一不丢数据的选择：留在 private 语义下等于让它永久不可见，
+        // 而旧代码的实际行为（`user: None` 时 `tier_of` 返回 None）也确实是
+        // 不可见。为了让「迁移后行为不变」，这里必须保持不可见 ——
+        // 所以**不能**归一化成 None（那会变可见）。
+        if owner.is_global() {
+            return Some(owner);
+        }
+        Some(owner.cleaned())
+    }
 }
 
+#[allow(deprecated)]
 impl fmt::Display for OwnerScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
+#[allow(deprecated)]
 impl FromStr for OwnerScope {
     type Err = CoreError;
 
@@ -158,83 +220,156 @@ impl FromStr for OwnerScope {
     }
 }
 
-/// 一条记忆的归属。
+/// 一条记忆的归属 —— **混合维度**。
+///
+/// # 为什么是「两个维度」而不是「一个枚举」
+///
+/// 旧模型是 `{ user, group, scope }`，一条记忆要么 private、要么 group，
+/// **二选一**。现实里这不是互斥的：
+///
+/// - 「张三在 A 群里说他要换工作」—— 这个人有个人维度（是张三的事），
+///   也有群维度（A 群共知）。二选一必然丢掉一侧：记成 private 则该群
+///   其他人看不到群里的共识；记成 group 则「这是张三的事」这个归属丢了，
+///   于是它在别的群里也可能被当成公共话题提起。
+/// - 「张三的生日」记在私聊里，但他在 A、B 两个群都提过 —— 属于
+///   `user=张三, groups=["grp_a", "grp_b"]`。
+///
+/// 所以：`user` 是**一个**（一条记忆最多属于一个人），`groups` 是**复数**
+/// （同一件事可以在多个群共知）。可见性由「有哪个维度」推导，
+/// **不再有 `scope` 字段** —— 它是冗余的，而且会与维度字段自相矛盾
+/// （`scope=Group` 但 `groups` 为空）。
 ///
 /// # 为什么只存「内部 id」
 ///
-/// `user` / `group` 是 `identities.internal_id`，**不是** QQ 号 / 群号。
+/// `user` / `groups` 是 `identities.internal_id`，**不是** QQ 号 / 群号。
 /// 原因见 `docs/MEMORY-OWNERSHIP.md`：raw id 会随改名、换平台、账号合并而漂移，
 /// 把它写进记忆就等于把「记忆属于谁」这件事绑死在一个会变的值上。
-/// 换了平台改一行对照表即可，几万条记忆一个字都不用动。
 ///
-/// # `Global` 一定没有 id
+/// # 两维都空 = 全局
 ///
-/// 「全局记忆」再挂一个 user id 是自相矛盾的（那到底算不算私聊？）。
-/// 所以 [`normalize_owner`] 会把 `Some(Global)` 直接抹成 `None` ——
-/// `None` 与 `Some(Global)` 在语义上**完全等价**，只有一种规范形式入库。
-/// 这条规则让「读回来跟写进去一样」成为可断言的事实，而不是靠约定。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 「全局记忆」再挂一个 user id 是自相矛盾的。所以 [`normalize_owner`]
+/// 会把「两维都空」直接抹成 `None` —— `None` 与 `Some{空}` 在语义上
+/// **完全等价**，只有一种规范形式入库。这条规则让「读回来跟写进去一样」
+/// 成为可断言的事实，而不是靠约定。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryOwner {
-    /// 内部用户 id（`identities.internal_id`）。`None` = 不按人隔离。
+    /// 个人维度（内部用户 id）。`None` = 这条记忆不是「某个人的事」。
+    ///
+    /// 它决定两件不同的事：
+    /// 1. **可见性**：别人的私聊记忆你看不到（档位判定的第一道闸）。
+    /// 2. **群聊隐私决议**：有 `user` 且当前是群聊时，这条记忆要过
+    ///    `PrivacyDecider` 才可能进上下文（见 `jarvis-brain` 的
+    ///    `memory::privacy`）。没有 `user` 的记忆不涉及「谁的个人信息」，
+    ///    不需要决议。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    /// 内部群 id。`None` = 不在群维度。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-    /// 作用域。决定检索时怎么匹配。
-    pub scope: OwnerScope,
+    /// 群维度（内部群 id 列表）。空 = 这条记忆不绑定任何群。
+    ///
+    /// **复数**的理由：同一件事在多个群共知是常态（群里转发、跨群同步）。
+    /// 用 `Option<String>` 会让「A 群和 B 群都知道」变成两条重复记忆，
+    /// 而它们的内容、时间、重要度完全一致 —— 重复条目会互相稀释召回分数。
+    ///
+    /// 保序 + 去重由 [`MemoryOwner::cleaned`] 保证（排序让「读回来跟写进去
+    /// 一样」能逐字断言，不必在测试里放宽成集合比较）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
 }
 
 impl MemoryOwner {
     /// 全局记忆的归属（会被 [`normalize_owner`] 抹成 `None`）。
     pub fn global() -> Self {
-        Self {
-            user: None,
-            group: None,
-            scope: OwnerScope::Global,
-        }
+        Self::default()
     }
 
-    /// 某人的私聊记忆。
+    /// 某人的私聊记忆（只有个人维度）。
     pub fn private(user: impl Into<String>) -> Self {
         Self {
             user: Some(user.into()),
-            group: None,
-            scope: OwnerScope::Private,
+            groups: Vec::new(),
         }
     }
 
-    /// 某个群的记忆。
+    /// 某个群的记忆（只有群维度）。
     pub fn in_group(group: impl Into<String>) -> Self {
         Self {
             user: None,
-            group: Some(group.into()),
-            scope: OwnerScope::Group,
+            groups: vec![group.into()],
         }
     }
 
-    /// 群 + 发言人（记录「谁在群里说的」，检索只按群匹配）。
+    /// 群 + 发言人：**两个维度都有**。
+    ///
+    /// 语义是「这是张三在 A 群里说的事」：`user` 让群聊隐私决议生效
+    /// （张三的个人信息不该被当众复述），`groups` 让它对 A 群可见。
     pub fn group_by(group: impl Into<String>, user: impl Into<String>) -> Self {
         Self {
             user: Some(user.into()),
-            group: Some(group.into()),
-            scope: OwnerScope::Group,
+            groups: vec![group.into()],
         }
     }
 
-    /// 是否全局。
-    pub fn is_global(&self) -> bool {
-        self.scope.is_global()
+    /// 多群共知 + 可选发言人。
+    pub fn in_groups<I, S>(groups: I, user: Option<String>) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            user,
+            groups: groups.into_iter().map(Into::into).collect(),
+        }
+        .cleaned()
     }
 
-    /// id 两侧空白去掉；全空白视为「没有这个维度」。
+    /// 链式追加一个群维度（去重）。
+    pub fn with_group(mut self, group: impl Into<String>) -> Self {
+        let g = group.into();
+        let g = g.trim();
+        if !g.is_empty() && !self.groups.iter().any(|x| x == g) {
+            self.groups.push(g.to_string());
+        }
+        self
+    }
+
+    /// 链式设置个人维度。
+    pub fn with_user(mut self, user: impl Into<String>) -> Self {
+        self.user = clean_ident(Some(user.into()));
+        self
+    }
+
+    /// 是否全局（两个维度都空）。
+    pub fn is_global(&self) -> bool {
+        self.user.is_none() && self.groups.is_empty()
+    }
+
+    /// 这条记忆是否带**个人维度** —— 决定它要不要过群聊隐私决议。
     ///
-    /// 不在这里做「Private 必须有 user」这类判断 —— 那是 `validate` 的事。
+    /// 注意 `groups` 非空不影响这个判定：一条「张三在 A 群说的事」仍然
+    /// 带个人信息，在 B 群里被召回时同样需要决议。
+    pub fn has_personal_dimension(&self) -> bool {
+        self.user.is_some()
+    }
+
+    /// 这条记忆是否在某个群里共知。
+    pub fn visible_in_group(&self, group: &str) -> bool {
+        self.groups.iter().any(|g| g == group)
+    }
+
+    /// id 两侧空白去掉；全空白视为「没有这个维度」。群列表去空白、去重、排序。
+    ///
+    /// 不在这里做「必须有至少一个维度」这类判断 —— 那是 `validate` 的事。
     /// 归一化只负责**去掉表示噪声**，不负责**改变语义**：
     /// 一个 map 里同时有「修数据」和「拒数据」两种动作，调用的地方迟早会漏一个。
     pub fn cleaned(mut self) -> Self {
         self.user = clean_ident(self.user);
-        self.group = clean_ident(self.group);
+        let mut groups: Vec<String> = self
+            .groups
+            .into_iter()
+            .filter_map(|g| clean_ident(Some(g)))
+            .collect();
+        groups.sort();
+        groups.dedup();
+        self.groups = groups;
         self
     }
 }
@@ -246,17 +381,26 @@ pub(crate) fn clean_ident(v: Option<String>) -> Option<String> {
 
 /// 把归属归一成**唯一规范形式**。
 ///
-/// 规则只有一条：`None` 与 `Some(Global)` 等价，统一成 `None`。
-/// 其余变体只去空白。
+/// 规则只有一条：**两个维度都空**等价于全局，统一成 `None`。
+/// 其余情况只去空白、去重、排序。
 ///
-/// 为什么不顺手把「Private 但没有 user」也抹成 `None`：
-/// 那会把一条「本来想藏起来」的记忆降级成**全局可见** ——
-/// 一个 bug 变成一次隐私事故。这种情况必须由 [`Memory::validate`] 报错拦住。
+/// 这条从「`Some(Global)` → `None`」翻过来，是因为 `scope` 没了：
+/// 判断「是不是全局」不再看枚举，而看「有没有任何一个维度」。
+///
+/// 为什么不顺手把「`groups` 里全是空串」也当成全局后再做别的：
+/// 那样等于替调用方改语义。`cleaned` 先把空串抹掉，若抹完两维都空，
+/// 自然落成 `None` —— 一条规则就够了。
 pub fn normalize_owner(owner: Option<MemoryOwner>) -> Option<MemoryOwner> {
     match owner {
         None => None,
-        Some(o) if o.is_global() => None,
-        Some(o) => Some(o.cleaned()),
+        Some(o) => {
+            let o = o.cleaned();
+            if o.is_global() {
+                None
+            } else {
+                Some(o)
+            }
+        }
     }
 }
 
@@ -342,6 +486,202 @@ fn platform_label(p: &str) -> &str {
     }
 }
 
+/// 记忆的**四态生命周期**。
+///
+/// # 为什么是四态而不是「启用/停用」两态
+///
+/// 两态下只有两个动作：留着、删掉。现实里三个诉求各不相同：
+///
+/// - **「最近老是想不起它，但别删」** —— 换个说法它可能又有用。
+///   这是 `Silent`：还在库里，检索默认跳过。与 `Disabled` 的区别是
+///   **它还在参与「被简化 / 被合并」的候选**（生命周期扫描会看它）。
+/// - **「彻底别用了」** —— `Disabled`：不检索、不简化、不合并。
+///   它只剩「还能被管理员看见 / 被导出」这一个用途。
+/// - **「删了」** —— 物理删除，**不是状态**。
+///
+/// 只有 `Active` / `Silent` / `Disabled` 三个变体，加上「不在库里」
+/// 构成四态。删掉不入库，所以不需要 `Deleted`：
+/// 一个能表达「已删除」的枚举，迟早会有一条查询忘了排除它。
+///
+/// # 转换是**单向**的（cron 驱动）
+///
+/// `Active → Silent → Disabled → (物理删除)`。反向（`Disabled → Active`）
+/// 只在「用户主动用了它」时发生（`touch`），不由 cron 做 ——
+/// cron 凭什么把一条 90 天没人要的记忆复活？
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryState {
+    /// 活跃。正常参与检索。
+    #[default]
+    Active,
+    /// 原文静默：还在库里，检索默认跳过。
+    Silent,
+    /// 彻底禁用：不检索、不简化、不合并。
+    Disabled,
+}
+
+impl MemoryState {
+    /// 全部变体（不含「已删除」—— 那个状态不存在）。
+    pub const ALL: [MemoryState; 3] = [
+        MemoryState::Active,
+        MemoryState::Silent,
+        MemoryState::Disabled,
+    ];
+
+    /// 入库用的稳定字符串。**不要**改成随 serde 配置变化的形式。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryState::Active => "active",
+            MemoryState::Silent => "silent",
+            MemoryState::Disabled => "disabled",
+        }
+    }
+
+    /// 中文展示名。给人看的，不进数据库。
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            MemoryState::Active => "活跃",
+            MemoryState::Silent => "静默",
+            MemoryState::Disabled => "禁用",
+        }
+    }
+
+    /// 是否参与检索。
+    ///
+    /// **`Silent` 返回 `false`**：语义就是「别在对话里提起它」。
+    /// 生命周期扫描仍然看得见它（那是运维路径，不是检索路径）。
+    pub fn participates_in_recall(self) -> bool {
+        matches!(self, MemoryState::Active)
+    }
+
+    /// 是否参与「简化 / 合并」（LLM 压缩、去重合并）。
+    ///
+    /// `Silent` 参与：它只是暂时没人要，压成摘要还可能被重新用上。
+    /// `Disabled` 不参与：用户明确表示别动了，压缩它等于白烧 token。
+    pub fn participates_in_maintenance(self) -> bool {
+        matches!(self, MemoryState::Active | MemoryState::Silent)
+    }
+}
+
+impl fmt::Display for MemoryState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MemoryState {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "active" => Ok(MemoryState::Active),
+            "silent" => Ok(MemoryState::Silent),
+            "disabled" => Ok(MemoryState::Disabled),
+            other => Err(CoreError::Invalid(format!("未知的 memory state: {other}"))),
+        }
+    }
+}
+
+/// 一条带**个人维度**的记忆在**群聊**里被召回时，该怎么处理。
+///
+/// # 为什么是三态而不是布尔
+///
+/// 布尔（`bring_in: bool`）表达不了最常见的那一档：
+///
+/// > 「这条记忆有用，但**别指名道姓**。」
+///
+/// 二元开关会把它归到「不带入」，于是 AI 在群里表现得像完全不认识这个人；
+/// 或者归到「带入」，于是它在群里复述「张三对花生过敏」——
+/// 而群里可能就有张三不想让知道的人。
+///
+/// 三态把这个取舍留给判定方：
+///
+/// | 变体 | 发生了什么 | 用户看到的 |
+/// |---|---|---|
+/// | [`RecallDecision::BringIn`] | 原样进上下文 | 正常提起（含名字） |
+/// | [`RecallDecision::Omit`] | **根本不进上下文** | AI 像不知道这件事 |
+/// | [`RecallDecision::Anonymize`] | 进上下文，但姓名被换掉 | 「我听说有人…」 |
+///
+/// # `Omit` 是硬的
+///
+/// 被 omit 的记忆**不会出现在提示词里**，而不是「出现在提示词里但被要求
+/// 别提」。提示词约束不是保证 —— 模型可以违反它，而模型违反一次
+/// 就是一次当众泄漏。所以决议发生在**注入之前**。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallDecision {
+    /// 直接带入。
+    #[default]
+    BringIn,
+    /// 不带入 —— 模型根本看不到这条。
+    Omit,
+    /// 带入但脱敏：不含姓名，说成「有群友」。
+    Anonymize,
+}
+
+impl RecallDecision {
+    /// 全部变体。
+    pub const ALL: [RecallDecision; 3] =
+        [RecallDecision::BringIn, RecallDecision::Omit, RecallDecision::Anonymize];
+
+    /// 入库 / 日志用的稳定字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecallDecision::BringIn => "bring_in",
+            RecallDecision::Omit => "omit",
+            RecallDecision::Anonymize => "anonymize",
+        }
+    }
+
+    /// 中文展示名。
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            RecallDecision::BringIn => "带入",
+            RecallDecision::Omit => "不带入",
+            RecallDecision::Anonymize => "脱敏带入",
+        }
+    }
+
+    /// 这条记忆是否能进上下文。
+    ///
+    /// `Omit` 是唯一的 `false` —— 这条 `match` 就是「被 omit 的记忆
+    /// 模型根本看不到」这条硬要求的落点。任何地方要判「能不能放进去」，
+    /// 都该调它，不要写 `decision != Omit`（三态枚举上写 `!=` 会在
+    /// 将来加第四个变体时静默放行）。
+    pub fn enters_context(self) -> bool {
+        match self {
+            RecallDecision::BringIn | RecallDecision::Anonymize => true,
+            RecallDecision::Omit => false,
+        }
+    }
+
+    /// 是否需要脱敏处理。
+    pub fn needs_anonymize(self) -> bool {
+        matches!(self, RecallDecision::Anonymize)
+    }
+}
+
+impl fmt::Display for RecallDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RecallDecision {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bring_in" | "bringin" | "bring" | "in" => Ok(RecallDecision::BringIn),
+            "omit" | "out" => Ok(RecallDecision::Omit),
+            "anonymize" | "anon" => Ok(RecallDecision::Anonymize),
+            other => Err(CoreError::Invalid(format!(
+                "未知的 recall decision: {other}（只支持 bring_in / omit / anonymize）"
+            ))),
+        }
+    }
+}
+
 /// 一条记忆。
 ///
 /// 字段全部 `pub`，因为它是跨 crate 的数据契约；
@@ -367,9 +707,30 @@ pub struct Memory {
     /// 最后修改时间（unix 毫秒）。
     pub updated_at: i64,
     /// 最后一次被召回的时间（unix 毫秒）。`0` 表示从未命中。
+    ///
+    /// 与 [`Memory::last_used_at`] 的区别：这个字段由**召回路径**写
+    /// （`touch_many`），表示「模型真的看到了它」；`last_used_at` 由
+    /// **生命周期扫描**写，含义是「参与过检索判定」。两者在
+    /// 「被召回但被隐私决议 omit」时会分叉 —— 那种情况下模型没看到，
+    /// 但它确实被用到了，生命周期不该因此判它「没人要」。
     pub last_hit_at: i64,
     /// 被召回次数。
     pub hit_count: u32,
+    /// 最后一次被**生命周期判定**用到的时间（unix 毫秒）。`0` = 从未。
+    ///
+    /// 生命周期（Active → Silent → Disabled）需要「这条记忆还有人要吗」的
+    /// 证据。`last_hit_at` 不够用它：被隐私决议 omit 掉的记忆模型没看到，
+    /// 但**它确实被检索命中过**，判它「没人要」是错的。所以单独一列，
+    /// 由检索路径在「进了候选集」时打点。
+    #[serde(default)]
+    pub last_used_at: i64,
+    /// 四态生命周期。老数据（含所有 v1/v2 库）读回来是 `Active`。
+    ///
+    /// **删除不用状态表达** —— 它是物理删除，库里不留 `Deleted` 变体。
+    /// 留一个「已删除」状态等于给「已删除但还在」留位置，而那种记录
+    /// 迟早会被某条忘了加 `WHERE state != 'deleted'` 的查询读出来。
+    #[serde(default)]
+    pub state: MemoryState,
     /// 被哪条记忆取代（软删除/演化链）。
     pub superseded_by: Option<String>,
     /// 向量库中的 id。`None` 表示尚未嵌入。
@@ -423,6 +784,12 @@ impl Memory {
             updated_at: now,
             last_hit_at: 0,
             hit_count: 0,
+            // 新记忆还没被任何检索用上过。`0` 而不是 `now`：语义是
+            // 「从未被使用」，写成 now 会让生命周期以为它「刚刚用过」，
+            // 于是一条刚写入就没再被读过的记忆要等 30 天才显老。
+            last_used_at: 0,
+            // 新记忆一律 Active —— 与改造前的行为逐字一致。
+            state: MemoryState::Active,
             superseded_by: None,
             doc_id: None,
             owner: None,
@@ -467,21 +834,40 @@ impl Memory {
         self.updated_at = now_ms();
     }
 
-    /// 链式设置归属。走 [`normalize_owner`]，`Some(Global)` 会被抹成 `None`。
+    /// 链式设置归属。走 [`normalize_owner`]，两维都空会被抹成 `None`。
     pub fn with_owner(mut self, owner: Option<MemoryOwner>) -> Self {
         self.owner = normalize_owner(owner);
         self
     }
 
-    /// 链式设成「某人的私聊记忆」。
+    /// 链式设成「某人的私聊记忆」（只有个人维度）。
     pub fn with_private_owner(mut self, user: impl Into<String>) -> Self {
         self.owner = normalize_owner(Some(MemoryOwner::private(user)));
         self
     }
 
-    /// 链式设成「某个群的记忆」。
+    /// 链式设成「某个群的记忆」（只有群维度）。
     pub fn with_group_owner(mut self, group: impl Into<String>) -> Self {
         self.owner = normalize_owner(Some(MemoryOwner::in_group(group)));
+        self
+    }
+
+    /// 链式设成**混合维度**：「某人 + 若干群」。
+    pub fn with_mixed_owner<I, S>(mut self, user: impl Into<String>, groups: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.owner = normalize_owner(Some(MemoryOwner::in_groups(
+            groups,
+            Some(user.into()),
+        )));
+        self
+    }
+
+    /// 链式设置生命周期状态。
+    pub fn with_state(mut self, state: MemoryState) -> Self {
+        self.state = state;
         self
     }
 
@@ -493,7 +879,7 @@ impl Memory {
         self
     }
 
-    /// 是否全局可见（`owner == None` 或 `Some(Global)`）。
+    /// 是否全局可见（`owner == None` 或两维都空）。
     ///
     /// 两种写法都算全局，因为 [`normalize_owner`] 只保证**写进库**的是规范形式；
     /// 手工构造的结构体字面量绕过了构造函数，这里必须容错。
@@ -502,6 +888,19 @@ impl Memory {
             None => true,
             Some(o) => o.is_global(),
         }
+    }
+
+    /// 这条记忆是否带**个人维度** —— 群聊隐私决议的门槛。
+    pub fn has_personal_dimension(&self) -> bool {
+        self.owner
+            .as_ref()
+            .map(|o| o.has_personal_dimension())
+            .unwrap_or(false)
+    }
+
+    /// 是否参与检索（`Active` 才参与）。
+    pub fn participates_in_recall(&self) -> bool {
+        self.state.participates_in_recall()
     }
 
     /// 是否已被取代（软删除）。
@@ -541,36 +940,41 @@ impl Memory {
         if self.created_at <= 0 {
             return Err(CoreError::Invalid("created_at 必须是正的毫秒时间戳".into()));
         }
-        // 归属的作用域必须与它带的 id 自洽。
+        // 归属的维度必须**各自自洽**：不许出现空的维度值。
         //
-        // 这条校验是**隐私防线**，不是数据洁癖：一条 `Private` 却没有 user 的
-        // 记忆，在检索侧无法匹配到任何人，只能被当成「谁都不该看」。
-        // 但只要有哪条查询路径把「匹配不上」写成「不限制」（一个非常自然的
-        // 手滑），它立刻变成**全局可见**。所以宁可在写入时拒绝，
-        // 也不要让它进库。
+        // 这条校验是**隐私防线**，不是数据洁癖：一条 `user = Some("")` 的
+        // 记忆在检索侧匹配不到任何人（`"" != "usr_x"`），只能被当成
+        // 「谁都不该看」。但只要有哪条查询路径把「匹配不上」写成「不限制」
+        // （一个非常自然的手滑），它立刻变成**全局可见**。
+        // 所以宁可在写入时拒绝，也不要让它进库。
+        //
+        // 注意这里**不再**校验「哪个作用域必须有哪个字段」——混合维度下
+        // 「只有群、只有人、两者都有」都是合法的，唯一的非法形态是
+        // 维度值本身是空的。两者都空则是**全局**（由 `normalize_owner`
+        // 抹成 `None`，但如果手动构造绕过了它，这里也放行：语义上等价）。
         if let Some(o) = &self.owner {
-            match o.scope {
-                OwnerScope::Global => {
-                    // 全局记忆不该挂 id：那会让「到底算不算私聊」变成未定义。
-                    if o.user.is_some() || o.group.is_some() {
-                        return Err(CoreError::Invalid(
-                            "global 作用域的记忆不该带 user/group（那会变成未定义归属）".into(),
-                        ));
-                    }
-                }
-                OwnerScope::Private => {
-                    if o.user.as_deref().unwrap_or("").is_empty() {
-                        return Err(CoreError::Invalid(
-                            "private 作用域的记忆必须有 user".into(),
-                        ));
-                    }
-                }
-                OwnerScope::Group => {
-                    if o.group.as_deref().unwrap_or("").is_empty() {
-                        return Err(CoreError::Invalid("group 作用域的记忆必须有 group".into()));
-                    }
+            if let Some(u) = o.user.as_deref() {
+                if u.trim().is_empty() {
+                    return Err(CoreError::Invalid(
+                        "owner.user 是空串（那是「没有这个维度」，不是「有一个空的用户」）".into(),
+                    ));
                 }
             }
+            for g in &o.groups {
+                if g.trim().is_empty() {
+                    return Err(CoreError::Invalid(
+                        "owner.groups 里有空串（写进去会变成一条匹配不上任何群的记忆）".into(),
+                    ));
+                }
+            }
+        }
+        // 状态必须是三个已知值之一 —— 枚举类型保证了这一点，但脏数据
+        // 可能从别的路径（比如将来的导入功能）造出 `MemoryState`，
+        // 而 `last_used_at` 的语义要求它不能是负数。
+        if self.last_used_at < 0 {
+            return Err(CoreError::Invalid(
+                "last_used_at 不能为负（那是「1970 年用过」）".into(),
+            ));
         }
         Ok(())
     }

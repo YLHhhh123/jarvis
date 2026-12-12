@@ -671,7 +671,7 @@ impl SessionOwnership {
         origin: Option<crate::model::MemoryOrigin>,
     ) -> Self {
         use crate::model::MemoryOwner;
-        use crate::store::backend::{OwnerContext, OwnerFilter};
+        use crate::store::backend::OwnerFilter;
 
         let filter = match (&user, &group) {
             // 群聊：本群 + 全局（+ 自己的私聊，档位 2）
@@ -689,8 +689,17 @@ impl SessionOwnership {
         };
 
         let write_owner = match (&user, &group) {
-            // 群聊：记成「本群 + 发言人」。检索只按群匹配，
-            // `user` 留着供「谁在群里说的」追溯。
+            // 群聊：记成「本群 + 发言人」—— **两个维度都写**。
+            //
+            // 混合维度下这不是「记录谁说的」这么简单：`user` 一维
+            // 会让这条记忆在**群聊隐私决议**里被审（见
+            // `jarvis_brain::memory::privacy`）。也就是说
+            //
+            //     张三在 A 群说他下月换工作
+            //
+            // 这条记忆被带到 B 群时会被决议，而不是原样复述。
+            // v1 时代它是 `scope=Group`、`user` 只作追溯，于是
+            // 同一句话在 B 群会被当成「群共识」直接说出来。
             (Some(u), Some(g)) => Some(MemoryOwner::group_by(g.clone(), u.clone())),
             (None, Some(g)) => Some(MemoryOwner::in_group(g.clone())),
             // 私聊：记成该用户的私聊记忆

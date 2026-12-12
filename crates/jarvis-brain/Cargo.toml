@@ -18,7 +18,7 @@ jarvis-core = { path = "../jarvis-core", optional = true }
 # async fn 在 trait 里（`ChatBackend` / `TaskExecutor`）需要 dyn 兼容，
 # 即返回装箱 future。`async-trait` 是当前最轻的做法，比手写
 # `Pin<Box<dyn Future>>` 少一大堆生命周期噪音。
-async-trait = "0.1"
+async-trait.workspace = true
 
 # LLM 设置热换。
 #

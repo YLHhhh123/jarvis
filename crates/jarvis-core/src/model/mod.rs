@@ -9,8 +9,12 @@ pub mod memory;
 pub mod persona;
 
 pub use memory::{
-    normalize_owner, Memory, MemoryKind, MemoryOrigin, MemoryOwner, OwnerScope,
+    normalize_owner, Memory, MemoryKind, MemoryOrigin, MemoryOwner, MemoryState, RecallDecision,
 };
+// `OwnerScope` 已废弃，但继续导出：迁移路径里的 `to_owner`
+// 与回滚工具需要它。
+#[allow(deprecated)]
+pub use memory::OwnerScope;
 pub use persona::{
     CorePersona, EvolvedTrait, CORE_CONFIDENCE, CORE_PERSONA_ID, MAX_TOTAL_TRAIT_CONFIDENCE,
     MAX_TRAITS, MAX_TRAIT_CONFIDENCE, MIN_CONFIDENCE,

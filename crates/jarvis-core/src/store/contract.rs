@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use crate::model::{Memory, MemoryKind, MemoryOrigin, MemoryOwner, OwnerScope};
+use crate::model::{Memory, MemoryKind, MemoryOrigin, MemoryOwner};
 use crate::store::backend::{
     decayed_importance, BackendCapabilities, DecayPolicy, MemoryBackend, OwnerFilter, PersonaBackend,
     SearchQuery,
@@ -67,6 +67,13 @@ pub fn memory_contract(make: &dyn Fn() -> Arc<dyn MemoryBackend>, name: &str) {
     owner_tier_never_overrides_relevance(&make(), name);
     origin_roundtrips_and_is_absent_for_legacy(&make(), name);
     owner_dirty_records_are_rejected(&make(), name);
+    // 混合维度：两维并存时的可见性（任一一维命中即可见，取较高档位）
+    mixed_dimension_visibility(&make(), name);
+    // 四态生命周期：状态过滤、状态迁移、召回打点
+    lifecycle_state_filters_recall(&make(), name);
+    lifecycle_state_transitions(&make(), name);
+    lifecycle_recall_log_is_per_session(&make(), name);
+    lifecycle_mark_used_is_separate_from_hit(&make(), name);
 }
 
 fn empty_backend_is_well_behaved(b: &Arc<dyn MemoryBackend>, name: &str) {
@@ -355,23 +362,45 @@ fn owner_roundtrips_through_storage(b: &Arc<dyn MemoryBackend>, name: &str) {
     b.add(&grouped).unwrap();
     assert_eq!(b.get(&grouped.id).unwrap().unwrap().owner, grouped.owner, "[{name}] group 归属");
 
-    // 群 + 发言人：user 也带着，但 scope 是 group
+    // 群 + 发言人：**两个维度都有**。这是混合维度的核心用例。
     let attributed = Memory::new("A 在群里说的话", MemoryKind::Event)
         .with_owner(Some(MemoryOwner::group_by("grp_1", "usr_a")));
     b.add(&attributed).unwrap();
     let back = b.get(&attributed.id).unwrap().unwrap();
-    assert_eq!(back.owner.as_ref().unwrap().user.as_deref(), Some("usr_a"));
-    assert_eq!(back.owner.as_ref().unwrap().group.as_deref(), Some("grp_1"));
-    assert_eq!(back.owner.as_ref().unwrap().scope, OwnerScope::Group);
+    let o = back.owner.as_ref().expect("群+发言人必须有归属");
+    assert_eq!(o.user.as_deref(), Some("usr_a"), "[{name}] 个人维度丢了");
+    assert_eq!(o.groups, vec!["grp_1".to_string()], "[{name}] 群维度丢了");
+    assert!(
+        !o.is_global(),
+        "[{name}] 带维度的归属不该被判成全局"
+    );
 
-    // `Some(Global)` 必须归一成 `None`（唯一规范形式）
+    // 多群共知：一个 user + 多个 groups，读回来逐字一致（含排序）
+    let multi = Memory::new("A 在 A群和B群都说过", MemoryKind::Event)
+        .with_owner(Some(MemoryOwner::in_groups(
+            ["grp_b", "grp_a"],
+            Some("usr_a".into()),
+        )));
+    b.add(&multi).unwrap();
+    let back = b.get(&multi.id).unwrap().unwrap();
+    assert_eq!(
+        back.owner.as_ref().unwrap().groups,
+        vec!["grp_a".to_string(), "grp_b".to_string()],
+        "[{name}] 多群维度应去重排序后逐字读回"
+    );
+    assert_eq!(
+        back.owner, multi.owner,
+        "[{name}] 混合维度写入 → 读回必须逐字段一致"
+    );
+
+    // `Some(两维都空)` 必须归一成 `None`（唯一规范形式）
     let global = Memory::new("人设", MemoryKind::Fact)
         .with_owner(Some(MemoryOwner::global()));
-    assert!(global.owner.is_none(), "with_owner(Global) 应归一成 None");
+    assert!(global.owner.is_none(), "with_owner(global) 应归一成 None");
     b.add(&global).unwrap();
     assert!(
         b.get(&global.id).unwrap().unwrap().owner.is_none(),
-        "[{name}] 全局记忆读回必须是 None，不能是 Some(Global)"
+        "[{name}] 全局记忆读回必须是 None，不能是 Some(空)"
     );
 }
 
@@ -733,36 +762,406 @@ fn origin_roundtrips_and_is_absent_for_legacy(b: &Arc<dyn MemoryBackend>, name: 
     );
 }
 
-/// 归属自相矛盾的记录必须在写入时被拒（不是读出来再说）。
+/// 归属里**自相矛盾的维度值**必须在写入时被拒（不是读出来再说）。
+///
+/// # 语义变了（v1 → v2）
+///
+/// v1 的非法形态是「作用域与字段不匹配」（`Private` 但没有 user）。
+/// 混合维度下「只有人」「只有群」「两者都有」「两者都空（= 全局）」
+/// **全都合法** —— 唯一非法的是**维度值本身为空**：
+/// 一条 `user = Some("")` 的记忆匹配不到任何人，只要有哪条查询
+/// 把「匹配不上」写成「不限制」，它立刻变成全局可见。
 fn owner_dirty_records_are_rejected(b: &Arc<dyn MemoryBackend>, name: &str) {
-    // private 但没有 user
-    let mut no_user = Memory::new("x", MemoryKind::Fact);
-    no_user.owner = Some(MemoryOwner {
-        user: None,
-        group: None,
-        scope: OwnerScope::Private,
+    // user 是空串
+    let mut blank_user = Memory::new("x", MemoryKind::Fact);
+    blank_user.owner = Some(MemoryOwner {
+        user: Some("   ".into()),
+        groups: Vec::new(),
     });
-    assert!(b.add(&no_user).is_err(), "[{name}] private 缺 user 应被拒");
+    assert!(b.add(&blank_user).is_err(), "[{name}] owner.user 是空白串应被拒");
 
-    // group 但没有 group
-    let mut no_group = Memory::new("x", MemoryKind::Fact);
-    no_group.owner = Some(MemoryOwner {
+    // groups 里有空串（会变成一条匹配不上任何群的记忆）
+    let mut blank_group = Memory::new("x", MemoryKind::Fact);
+    blank_group.owner = Some(MemoryOwner {
         user: Some("usr_a".into()),
-        group: None,
-        scope: OwnerScope::Group,
-    });
-    assert!(b.add(&no_group).is_err(), "[{name}] group 缺 group 应被拒");
-
-    // global 但挂了 id（自相矛盾）
-    let mut global_with_id = Memory::new("x", MemoryKind::Fact);
-    global_with_id.owner = Some(MemoryOwner {
-        user: Some("usr_a".into()),
-        group: None,
-        scope: OwnerScope::Global,
+        groups: vec!["grp_1".into(), "  ".into()],
     });
     assert!(
-        b.add(&global_with_id).is_err(),
-        "[{name}] global 带 user 应被拒（那是未定义归属）"
+        b.add(&blank_group).is_err(),
+        "[{name}] owner.groups 里的空串应被拒"
+    );
+
+    // 反过来：两维都空**不是**脏数据（它等价于全局，虽然规范形式是 None）
+    let mut both_empty = Memory::new("x", MemoryKind::Fact);
+    both_empty.owner = Some(MemoryOwner::default());
+    assert!(
+        b.add(&both_empty).is_ok(),
+        "[{name}] 两维都空等价于全局，不该被当脏数据拒绝"
+    );
+    // 但读回来必须是规范形式 None —— 这是「读回跟写进一样」的落点。
+    assert!(
+        b.get(&both_empty.id).unwrap().unwrap().owner.is_none(),
+        "[{name}] 两维都空应归一成 None"
+    );
+
+    // 只有群、没有 user 完全合法（旧模型里就是 group 作用域）
+    let group_only = Memory::new("只属于群", MemoryKind::Event)
+        .with_owner(Some(MemoryOwner::in_group("grp_1")));
+    assert!(b.add(&group_only).is_ok(), "[{name}] 只有群维度是合法的");
+    // 只有 user、没有群也完全合法（旧模型里的 private）
+    let user_only = Memory::new("只属于人", MemoryKind::Pref)
+        .with_owner(Some(MemoryOwner::private("usr_a")));
+    assert!(b.add(&user_only).is_ok(), "[{name}] 只有个人维度是合法的");
+}
+
+// ---------------------------------------------------------------------------
+// 混合维度可见性契约
+// ---------------------------------------------------------------------------
+
+/// **混合维度**：一条记忆同时有 `user` 和 `groups` 时，
+/// 任一一维命中即可见，两维都命中时取**较高**档位。
+///
+/// 这是 v1 → v2 最核心的语义变化。v1 里「群 + 发言人」是 `scope=Group`，
+/// 检索**只按群匹配**，`user` 纯粹是记录；v2 里两维都参与判定。
+fn mixed_dimension_visibility(b: &Arc<dyn MemoryBackend>, name: &str) {
+    const ZHANG: &str = "usr_zhang";
+    const LI: &str = "usr_li";
+
+    // 张三在 A 群说过的事：两维都有
+    let mut in_a = Memory::new("张三在 A 群说他下月换工作 rust", MemoryKind::Event)
+        .with_owner(Some(MemoryOwner::group_by("grp_a", ZHANG)));
+    in_a.id = "mixed-a".into();
+    in_a.created_at = 1_000;
+    in_a.updated_at = 1_000;
+
+    // 张三在 A、B 两个群都说过的事
+    let mut in_ab = Memory::new("张三在 A/B 群都提过他对花生过敏 rust", MemoryKind::Fact)
+        .with_owner(Some(MemoryOwner::in_groups(
+            ["grp_a", "grp_b"],
+            Some(ZHANG.into()),
+        )));
+    in_ab.id = "mixed-ab".into();
+    in_ab.created_at = 2_000;
+    in_ab.updated_at = 2_000;
+
+    // 纯群维度（v1 里的 group 作用域）
+    let mut group_only = Memory::new("A 群的规矩：周五不加班 rust", MemoryKind::Fact)
+        .with_owner(Some(MemoryOwner::in_group("grp_a")));
+    group_only.id = "mixed-g".into();
+    group_only.created_at = 3_000;
+    group_only.updated_at = 3_000;
+
+    for m in [&in_a, &in_ab, &group_only] {
+        b.add(m).unwrap();
+    }
+
+    let ids = |f: OwnerFilter| -> Vec<String> {
+        b.search(&SearchQuery::new("rust").with_limit(20).with_owner(Some(f)))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect()
+    };
+
+    // ---- 群聊 A，说话人是张三：三条都该可见，且都是 Current（3）----
+    let out = b
+        .search(
+            &SearchQuery::new("rust")
+                .with_limit(20)
+                .with_owner(Some(OwnerFilter::in_group("grp_a").with_user(ZHANG))),
+        )
+        .unwrap();
+    let seen: Vec<&str> = out.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(seen.len(), 3, "[{name}] A 群里应看见三条: {seen:?}");
+    for m in &out {
+        assert_eq!(
+            OwnerFilter::in_group("grp_a").with_user(ZHANG).tier_of(m),
+            Some(crate::store::OwnerTier::Current),
+            "[{name}] A 群里三条都该是当前场景档: {}",
+            m.id
+        );
+    }
+
+    // ---- 群聊 A，说话人是李四：混合维度的两条仍然可见（群维度命中），
+    //      但**个人维度不贡献** —— 档位仍是 3（群维度给的），
+    //      而「张三的事」这个隐私语义由 brain 层的决议处理，不是可见性。
+    let as_li = ids(OwnerFilter::in_group("grp_a").with_user(LI));
+    assert_eq!(
+        as_li.len(),
+        3,
+        "[{name}] A 群里其他成员也该看见群维度命中的记忆: {as_li:?}"
+    );
+
+    // ---- 群聊 B，说话人是李四：只有 in_ab 的群维度命中 ----
+    let in_b = ids(OwnerFilter::in_group("grp_b").with_user(LI));
+    assert_eq!(
+        in_b,
+        vec!["mixed-ab".to_string()],
+        "[{name}] B 群只该看见多群共知的那一条: {in_b:?}"
+    );
+
+    // ---- 私聊张三，参与过 A：三条都该可见（个人维度给 Current，
+    //      群维度给 Secondary，取 max）----
+    let private_zhang = ids(OwnerFilter::private(ZHANG).with_groups(["grp_a"]));
+    assert_eq!(
+        private_zhang.len(),
+        3,
+        "[{name}] 私聊张三应看见自己的 + 参与过的群的: {private_zhang:?}"
+    );
+    // 带个人维度的两条是 Current（3），纯群那条是 Secondary（2）
+    let f = OwnerFilter::private(ZHANG).with_groups(["grp_a"]);
+    assert_eq!(
+        f.tier_of(b.get("mixed-a").unwrap().as_ref().unwrap()),
+        Some(crate::store::OwnerTier::Current),
+        "[{name}] 自己的个人维度在私聊里应是当前场景档"
+    );
+    assert_eq!(
+        f.tier_of(b.get("mixed-g").unwrap().as_ref().unwrap()),
+        Some(crate::store::OwnerTier::Secondary),
+        "[{name}] 参与过的群的记忆在私聊里是跨场景档"
+    );
+
+    // ---- 私聊李四，参与过 A：混合维度那两条**可见**（群维度命中：
+    //      群里共知的事，群成员当然知道）。但档位是 Secondary（2），
+    //      不是 Current —— 它不是「李四自己的事」。
+    //
+    //      这里刻意说清分层：**可见性**回答「这件事他本来知不知道」，
+    //      **群聊隐私决议**（brain 层）回答「模型能不能当众说出来」。
+    //      前者在这里，后者在 `memory::privacy`。把两者混在一处，
+    //      要么该知道的不知道（AI 在群里装傻），要么不该说出口的说了。
+    let private_li = ids(OwnerFilter::private(LI).with_groups(["grp_a"]));
+    assert!(
+        private_li.contains(&"mixed-g".to_string()),
+        "[{name}] 纯群记忆对参与过该群的人应可见: {private_li:?}"
+    );
+    let f_li = OwnerFilter::private(LI).with_groups(["grp_a"]);
+    assert_eq!(
+        f_li.tier_of(b.get("mixed-a").unwrap().as_ref().unwrap()),
+        Some(crate::store::OwnerTier::Secondary),
+        "[{name}] 张三在 A 群的个人记忆对群成员是跨场景档（不是当前场景）"
+    );
+
+    // ---- 李四在私聊里，`groups` 为空：一条都看不见 ----
+    let private_li_nogroup = ids(OwnerFilter::private(LI));
+    assert!(
+        private_li_nogroup.is_empty(),
+        "[{name}] 没参与过任何群时不该看见任何群记忆: {private_li_nogroup:?}"
+    );
+
+    // ---- 群聊 **B**，说话人李四：`mixed-a` 只有 grp_a，所以不可见 ----
+    //     这是「别的群的事不该在这个群冒出来」的硬边界。
+    assert!(
+        !ids(OwnerFilter::in_group("grp_b").with_user(LI)).contains(&"mixed-a".to_string()),
+        "[{name}] 隐私事故：B 群里看见了 A 群的记忆"
+    );
+
+    // ---- **个人维度不会因为「群维度命中」而被放宽到别人身上** ----
+    //     纯个人记忆（没有群维度）对任何群成员都不可见。
+    let mut pure_personal = Memory::new("张三的私事 rust", MemoryKind::Pref)
+        .with_owner(Some(MemoryOwner::private(ZHANG)));
+    pure_personal.id = "mixed-p".into();
+    pure_personal.created_at = 4_000;
+    pure_personal.updated_at = 4_000;
+    b.add(&pure_personal).unwrap();
+    let as_li_group = ids(OwnerFilter::in_group("grp_a").with_user(LI));
+    assert!(
+        !as_li_group.contains(&"mixed-p".to_string()),
+        "[{name}] 隐私事故：群聊里看见了别人的纯个人记忆: {as_li_group:?}"
+    );
+    assert!(
+        !ids(OwnerFilter::private(LI).with_groups(["grp_a"])).contains(&"mixed-p".to_string()),
+        "[{name}] 隐私事故：私聊里看见了别人的纯个人记忆"
+    );
+    assert!(
+        ids(OwnerFilter::private(ZHANG)).contains(&"mixed-p".to_string()),
+        "[{name}] 本人必须看得见自己的纯个人记忆"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 四态生命周期契约
+// ---------------------------------------------------------------------------
+
+/// 非 `Active` 的记忆默认不进检索结果。
+fn lifecycle_state_filters_recall(b: &Arc<dyn MemoryBackend>, name: &str) {
+    use crate::model::MemoryState;
+
+    let active = Memory::new("活跃 rust", MemoryKind::Fact);
+    let silent = Memory::new("静默 rust", MemoryKind::Fact).with_state(MemoryState::Silent);
+    let disabled = Memory::new("禁用 rust", MemoryKind::Fact).with_state(MemoryState::Disabled);
+    for m in [&active, &silent, &disabled] {
+        b.add(m).unwrap();
+    }
+
+    let default_view = b.search(&SearchQuery::new("rust").with_limit(10)).unwrap();
+    assert_eq!(
+        default_view.len(),
+        1,
+        "[{name}] 默认检索只该看见 Active: {default_view:?}"
+    );
+    assert_eq!(default_view[0].id, active.id);
+
+    // 运维路径：显式要求时三条全在
+    let with_inactive = b
+        .search(&SearchQuery::new("rust").with_limit(10).with_inactive(true))
+        .unwrap();
+    assert_eq!(
+        with_inactive.len(),
+        3,
+        "[{name}] with_inactive(true) 应看见全部: {with_inactive:?}"
+    );
+
+    // 状态读回来必须逐字一致
+    assert_eq!(
+        b.get(&silent.id).unwrap().unwrap().state,
+        MemoryState::Silent,
+        "[{name}] Silent 状态应落库"
+    );
+    assert_eq!(
+        b.get(&disabled.id).unwrap().unwrap().state,
+        MemoryState::Disabled,
+        "[{name}] Disabled 状态应落库"
+    );
+    // 未设状态的记忆读回来必须是 Active（老数据的行为）
+    assert_eq!(
+        b.get(&active.id).unwrap().unwrap().state,
+        MemoryState::Active,
+        "[{name}] 默认状态必须是 Active"
+    );
+}
+
+/// 状态迁移：`set_state` / `state_of` 的语义。
+fn lifecycle_state_transitions(b: &Arc<dyn MemoryBackend>, name: &str) {
+    use crate::model::MemoryState;
+
+    // 通过 trait 走：两个后端都必须支持
+    let m = Memory::new("会被静默的", MemoryKind::Fact);
+    b.add(&m).unwrap();
+
+    // Active → Silent
+    let mid = b.get(&m.id).unwrap().unwrap();
+    let mut to_silent = mid.clone();
+    to_silent.state = MemoryState::Silent;
+    b.add(&to_silent).unwrap();
+    assert_eq!(
+        b.get(&m.id).unwrap().unwrap().state,
+        MemoryState::Silent,
+        "[{name}] 状态应能通过 add 更新"
+    );
+
+    // Silent → Disabled
+    let mut to_disabled = to_silent.clone();
+    to_disabled.state = MemoryState::Disabled;
+    b.add(&to_disabled).unwrap();
+    assert_eq!(
+        b.get(&m.id).unwrap().unwrap().state,
+        MemoryState::Disabled,
+        "[{name}] 状态应能继续降级"
+    );
+
+    // 已是 Disabled 的记忆仍然读得出来（它没有消失）
+    assert!(
+        b.get(&m.id).unwrap().is_some(),
+        "[{name}] Disabled 不是删除，记录必须还在"
+    );
+    // 但默认检索看不见它
+    assert!(
+        b.search(&SearchQuery::new("静默").with_limit(10))
+            .unwrap()
+            .is_empty(),
+        "[{name}] Disabled 不该出现在默认检索里"
+    );
+}
+
+/// 召回打点按**会话**去重：同一会话召回一百次只算一次。
+fn lifecycle_recall_log_is_per_session(b: &Arc<dyn MemoryBackend>, name: &str) {
+    let _ = b; // 这条契约不用 trait（recall_log 不在 trait 上），见下。
+
+    // 两个后端各有同名方法（签名相同）。分别验一遍，并断言结论一致 ——
+    // 这是「换后端不改变结论」的落点。
+    let sq = crate::store::memory::SqliteMemoryBackend::open_in_memory().unwrap();
+    let mem = crate::store::InMemoryBackend::new();
+
+    let sqm = Memory::new("走 sqlite 的", MemoryKind::Fact);
+    sq.upsert(&sqm).unwrap();
+    sq.log_recall(&sqm.id, "s1", Some("usr_a"), 1_000).unwrap();
+    sq.log_recall(&sqm.id, "s1", Some("usr_a"), 2_000).unwrap(); // 同一会话
+    sq.log_recall(&sqm.id, "s2", Some("usr_a"), 3_000).unwrap();
+    assert_eq!(
+        sq.recall_session_count(&sqm.id).unwrap(),
+        2,
+        "[{name}] 同一会话重复召回只该算一次"
+    );
+    assert_eq!(
+        sq.total_recall_sessions(Some("usr_a")).unwrap(),
+        2,
+        "[{name}] 分母按会话去重"
+    );
+    assert_eq!(
+        sq.total_recall_sessions(Some("usr_b")).unwrap(),
+        0,
+        "[{name}] 别人的会话不该串进分母"
+    );
+
+    // 内存后端必须给出**同一个答案** ── 这是「换后端不改变结论」的落点
+    let mm = Memory::new("走 memory 的", MemoryKind::Fact);
+    mem.add(&mm).unwrap();
+    mem.log_recall(&mm.id, "s1", Some("usr_a"), 1_000).unwrap();
+    mem.log_recall(&mm.id, "s1", Some("usr_a"), 2_000).unwrap();
+    mem.log_recall(&mm.id, "s2", Some("usr_a"), 3_000).unwrap();
+    assert_eq!(
+        mem.recall_session_count(&mm.id).unwrap(),
+        2,
+        "[{name}] 内存后端必须与 SQLite 一致"
+    );
+    assert_eq!(
+        mem.total_recall_sessions(Some("usr_a")).unwrap(),
+        2,
+        "[{name}] 内存后端的分母必须与 SQLite 一致"
+    );
+
+    // prune：早于门槛的都被删
+    sq.prune_recall_log(2_500).unwrap();
+    assert_eq!(
+        sq.recall_session_count(&sqm.id).unwrap(),
+        1,
+        "[{name}] prune 应删掉早于门槛的打点"
+    );
+}
+
+/// `mark_used_many` 只写 `last_used_at`，不碰 `hit_count` / `last_hit_at`。
+///
+/// 这条区别是 lifecycle 正确性的前提：被隐私决议 omit 的记忆
+/// **被用到过**（该刷新 `last_used_at`）但**没被模型看到**（不该算命中）。
+fn lifecycle_mark_used_is_separate_from_hit(_b: &Arc<dyn MemoryBackend>, name: &str) {
+    let sq = crate::store::memory::SqliteMemoryBackend::open_in_memory().unwrap();
+    let mem = crate::store::InMemoryBackend::new();
+
+    let sm = Memory::new("sqlite 侧", MemoryKind::Fact);
+    sq.upsert(&sm).unwrap();
+    sq.mark_used_many(std::slice::from_ref(&sm.id), 5_000)
+        .unwrap();
+    let back = sq.get(&sm.id).unwrap().unwrap();
+    assert_eq!(back.last_used_at, 5_000, "[{name}] sqlite: last_used_at");
+    assert_eq!(back.hit_count, 0, "[{name}] sqlite: mark_used 不该算命中");
+    assert_eq!(back.last_hit_at, 0, "[{name}] sqlite: 不该动 last_hit_at");
+
+    let mm = Memory::new("memory 侧", MemoryKind::Fact);
+    mem.add(&mm).unwrap();
+    mem.mark_used_many(std::slice::from_ref(&mm.id), 5_000)
+        .unwrap();
+    let back = mem.get(&mm.id).unwrap().unwrap();
+    assert_eq!(back.last_used_at, 5_000, "[{name}] memory: last_used_at");
+    assert_eq!(back.hit_count, 0, "[{name}] memory: mark_used 不该算命中");
+    assert_eq!(back.last_hit_at, 0, "[{name}] memory: 不该动 last_hit_at");
+
+    // 反过来：touch_many 只动 hit，不动 last_used_at
+    sq.touch_many(std::slice::from_ref(&sm.id)).unwrap();
+    let back = sq.get(&sm.id).unwrap().unwrap();
+    assert_eq!(back.hit_count, 1, "[{name}] touch 应算命中");
+    assert_eq!(
+        back.last_used_at, 5_000,
+        "[{name}] touch 不该改 last_used_at"
     );
 }
 

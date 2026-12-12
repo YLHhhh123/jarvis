@@ -46,8 +46,10 @@ pub mod identity;
 pub mod in_memory;
 pub mod kb;
 pub mod kb_contract;
+pub mod life;
 pub mod memory;
 pub mod persona;
+pub mod settings;
 
 pub use backend::{
     decayed_importance, BackendCapabilities, DecayPolicy, MemoryBackend, MemoryFactory,
@@ -60,8 +62,12 @@ pub use identity::{
 };
 pub use in_memory::{InMemoryBackend, InMemoryPersonaBackend};
 pub use kb::{InMemoryKbBackend, KbBackend, KbChunk, KbDocument, KbHit, KbStats, SqliteKbBackend};
+pub use life::{
+    LifecycleConfig, LifecycleOutcome, LifecyclePlan, LifecycleSweep, Resolution, SystemClock,
+};
 pub use memory::{MemoryStore, SqliteMemoryBackend};
 pub use persona::{PersonaStore, SqlitePersonaBackend};
+pub use settings::{FailMode, SqliteUserSettingsBackend};
 
 // 契约测试用的纯函数在两处被调用（两个后端 + 契约模块），
 // 这里做 crate 内可见的再导出，省得每处都写完整路径。

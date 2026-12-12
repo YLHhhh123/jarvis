@@ -28,7 +28,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::error::{CoreError, Result};
 use crate::model::memory::clamp_importance;
-use crate::model::{CorePersona, EvolvedTrait, Memory, MemoryKind, OwnerScope};
+use crate::model::{CorePersona, EvolvedTrait, Memory, MemoryKind};
 
 // ---------------------------------------------------------------------------
 // 能力自报
@@ -203,15 +203,19 @@ impl OwnerFilter {
 /// 相关性永远优先；只有在相关性打平时，才看「这条记忆离当前场景有多近」。
 /// 整数没有比较边界问题，测试里也能直接断言 `tier == 3`。
 ///
-/// # 档位表
+/// # 档位表（混合维度：两维各算一档，取**较高**者）
 ///
-/// | 场景 | 层级 | 档位 |
+/// | 场景 | 命中的维度 | 档位 |
 /// |---|---|---|
-/// | 私聊 | 本人私聊记忆 | 3 |
-/// | 群聊 | 本群记忆 | 3 |
-/// | 群聊 | 本人私聊记忆 | 2 |
-/// | 私聊 | 参与过的其他群记忆 | 2 |
-/// | 任意 | 全局记忆 | 1 |
+/// | 私聊 | 个人维度（本人） | 3 |
+/// | 群聊 | 群维度命中**当前群** | 3 |
+/// | 群聊 | 个人维度（本人） | 2 |
+/// | 私聊 | 群维度命中**参与过的群** | 2 |
+/// | 任意 | 全局（两维都空） | 1 |
+/// | 任意 | 两维都没命中 | 不可见 |
+///
+/// 一条记忆可以同时命中两维（「张三在 A 群说的事」在 A 群被召回：
+/// 个人维度给 2、群维度给 3），此时取 3 —— 它确实就是当前这场的话。
 ///
 /// 两条设计取舍：
 ///
@@ -256,66 +260,102 @@ impl OwnerFilter {
     /// 这是**唯一**的可见性判定入口：两个后端都走它，
     /// 「换个后端就能看到别人的私聊」这种事故在结构上不可能发生。
     ///
-    /// 顺序上先判可见性再定档位：可见性只有「是/否」，
-    /// 档位只影响**排序**。把两者混在一个返回值里，
+    /// # 混合维度的规则：任一维度命中即可见，两维取**较高**档位
+    ///
+    /// 一条记忆可以同时有个人维度（`user`）和群维度（`groups`）。
+    /// 两维各自算一个「候选档位」，取最大值：
+    ///
+    /// ```text
+    /// 个人维度命中（owner.user == filter.user）
+    ///   私聊上下文 → 3（Current：这是本人的事，就在这场对话里）
+    ///   群聊上下文 → 2（Secondary：可参考，但不该抢当前这场的话头）
+    /// 群维度命中（owner.groups 与当前场景有交集）
+    ///   群聊上下文且命中当前群 → 3（Current）
+    ///   私聊上下文且命中参与过的群 → 2（Secondary）
+    ///   其他 → 不贡献
+    /// 两维都没命中 → 不可见
+    /// ```
+    ///
+    /// **取 max 而不是 min**：一条「张三在 A 群里说的事」在 A 群被召回时，
+    /// 群维度给 3、个人维度给 2 —— 若取 min，它会被降到「跨场景」，
+    /// 而它明明就是**当前这个群刚刚说过的话**。
+    ///
+    /// 反过来，「取 max 会不会让本该低的东西变高」？不会：
+    /// max 只在**两个维度各自都命中**时起作用，而「都命中」本身就说明
+    /// 这条记忆与当前场景有两条独立的相关性证据。
+    ///
+    /// # 顺序上先判可见性再定档位
+    ///
+    /// 可见性只有「是/否」，档位只影响**排序**。把两者混在一个返回值里，
     /// 一个 `Some(最低档)` 的手滑就会把不可见的记忆放进结果集。
+    ///
+    /// # 「不知道谁在说话」时的行为
+    ///
+    /// `filter.user == None` 时个人维度**一处都不放行**（`matches!` 里
+    /// 两个 `Some` 都要有）。这是纯粹的降低风险：群聊丢掉了 `sender_id`
+    /// 时，一条私聊记忆都不会被放出来。
     pub fn tier_of(&self, memory: &Memory) -> Option<OwnerTier> {
         let Some(owner) = &memory.owner else {
             // 没有归属 = 全局。改造前写入的每一条记忆都走这里。
             return Some(OwnerTier::Global);
         };
-        match owner.scope {
-            OwnerScope::Global => Some(OwnerTier::Global),
+        // 两维都空的手工构造（绕过 `normalize_owner`）也按全局处理。
+        if owner.is_global() {
+            return Some(OwnerTier::Global);
+        }
 
-            // ---- 私聊记忆：只有本人看得见 ----
-            OwnerScope::Private => {
-                let theirs = owner.user.as_deref();
-                // 本人判定不放宽：`user` 为 `None` 或与当前用户不等，一律不可见。
-                // 这条 `if` 就是整份隐私保证的落点 —— 没有「否则当作可见」的分支。
-                let mine = matches!(
-                    (self.user.as_deref(), theirs),
-                    (Some(me), Some(theirs)) if me == theirs
-                );
-                if !mine {
-                    return None;
+        let mut best: Option<OwnerTier> = None;
+        let mut bump = |t: OwnerTier| {
+            best = Some(match best {
+                Some(cur) if cur.rank() >= t.rank() => cur,
+                _ => t,
+            });
+        };
+
+        // ---- 个人维度：只有本人看得见 ----
+        //
+        // 这条 `matches!` 就是整份隐私保证的落点 —— 没有「否则当作可见」
+        // 的分支。`filter.user == None` 或与记忆的 user 不等，一律不贡献。
+        let personal = matches!(
+            (self.user.as_deref(), owner.user.as_deref()),
+            (Some(me), Some(theirs)) if me == theirs
+        );
+        if personal {
+            bump(match self.context {
+                // 私聊里，自己的私聊记忆是当前场景的直接相关记忆。
+                OwnerContext::Private => OwnerTier::Current,
+                // 群聊里，自己的私聊记忆降一档：可参考，但不该抢话头。
+                OwnerContext::Group => OwnerTier::Secondary,
+            });
+        }
+
+        // ---- 群维度：本群成员可见 ----
+        match self.context {
+            OwnerContext::Group => {
+                if let Some(cur) = self.group.as_deref() {
+                    if owner.visible_in_group(cur) {
+                        bump(OwnerTier::Current);
+                    }
                 }
-                match self.context {
-                    // 私聊里，自己的私聊记忆是当前场景的直接相关记忆。
-                    OwnerContext::Private => Some(OwnerTier::Current),
-                    // 群聊里，自己的私聊记忆降一档：可参考，但不该抢当前这场的话头。
-                    OwnerContext::Group => Some(OwnerTier::Secondary),
-                }
+                // 群聊场景**不看** `filter.groups`：群里只认当前群。
+                // 把「我参与过的别的群」放进群聊可见集合，等于让 A 群的
+                // 事在 B 群里被念出来。
             }
-
-            // ---- 群记忆：本群成员可见 ----
-            OwnerScope::Group => {
-                let Some(their_group) = owner.group.as_deref() else {
-                    // 不该发生（`validate` 拦住了），但真出现了就**不放行**：
-                    // 一条 group 作用域却没有群 id 的记忆无法被任何过滤条件
-                    // 证明「属于当前场景」，默认可见等于把它升级成全局。
-                    return None;
-                };
-                match self.context {
-                    OwnerContext::Group => {
-                        if self.group.as_deref() == Some(their_group) {
-                            Some(OwnerTier::Current)
-                        } else {
-                            None
-                        }
-                    }
-                    OwnerContext::Private => {
-                        // 私聊里能看到「自己参与过的群」的记忆 —— 这就是
-                        // 分层累加的那一层。`groups` 为空时什么也看不到，
-                        // 代价是「少看见」，不是「看见不该看的」。
-                        if self.groups.iter().any(|g| g == their_group) {
-                            Some(OwnerTier::Secondary)
-                        } else {
-                            None
-                        }
-                    }
+            OwnerContext::Private => {
+                // 私聊里能看到「自己参与过的群」的记忆 —— 这就是
+                // 分层累加的那一层。`groups` 为空时什么都不贡献，
+                // 代价是「少看见」，不是「看见不该看的」。
+                if owner
+                    .groups
+                    .iter()
+                    .any(|g| self.groups.iter().any(|mine| mine == g))
+                {
+                    bump(OwnerTier::Secondary);
                 }
             }
         }
+
+        best
     }
 }
 
@@ -346,6 +386,17 @@ pub struct SearchQuery {
     ///
     /// 默认 `false`：被取代的旧结论不该再被当成依据召回。
     pub include_superseded: bool,
+    /// 是否包含**静默 / 禁用**状态的记忆。
+    ///
+    /// 默认 `false`：生命周期把一条记忆压到 `Silent` 就是为了让检索
+    /// 别再提起它。`Disabled` 更彻底。运维面板要「看见全部」时显式置
+    /// `true` —— 那是运维路径，不是对话路径。
+    ///
+    /// # 为什么不是「只要 Active」的硬编码
+    ///
+    /// 因为它必须能被关掉。一个连运维都看不见的条目等于已经删了，
+    /// 而 `Silent` 的全部意义是「还在库里，只是别在对话里提」。
+    pub include_inactive: bool,
     /// 归属过滤。`None` = 不过滤（当前行为，向后兼容）。
     ///
     /// 这是**唯一**能改变「谁能看到哪些记忆」的字段。`None` 时
@@ -354,7 +405,8 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
-    /// 新建一次检索。默认 20 条、不含被取代条目、**不过滤归属**。
+    /// 新建一次检索。默认 20 条、不含被取代条目、**不包括非活跃记忆**、
+    /// **不过滤归属**。
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -362,6 +414,7 @@ impl SearchQuery {
             limit: 20,
             offset: 0,
             include_superseded: false,
+            include_inactive: false,
             owner: None,
         }
     }
@@ -387,6 +440,14 @@ impl SearchQuery {
     /// 是否把被取代的条目也纳入结果。
     pub fn with_superseded(mut self, include: bool) -> Self {
         self.include_superseded = include;
+        self
+    }
+
+    /// 是否把静默 / 禁用的条目也纳入结果。
+    ///
+    /// 只在运维路径上打开。对话路径打开它等于让生命周期白做。
+    pub fn with_inactive(mut self, include: bool) -> Self {
+        self.include_inactive = include;
         self
     }
 
@@ -540,6 +601,12 @@ pub(crate) fn rank_memories(items: Vec<Memory>, query: &SearchQuery) -> Vec<Memo
     let mut scored: Vec<(usize, u8, Memory)> = Vec::with_capacity(items.len());
     for m in items {
         if !query.include_superseded && m.is_superseded() {
+            continue;
+        }
+        // 生命周期：非活跃（Silent / Disabled）默认不进结果。
+        // 老数据 `state == Active`，所以这一条在当前库里**恒不触发** ——
+        // 加了它，改造前后的检索结果逐条相同。
+        if !query.include_inactive && !m.participates_in_recall() {
             continue;
         }
         if let Some(k) = query.kind {
