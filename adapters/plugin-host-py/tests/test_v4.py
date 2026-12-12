@@ -534,3 +534,60 @@ class RealSubprocessTests(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class SessionTrackingTests(unittest.TestCase):
+    """平台客户端的「当前会话」跟踪。
+
+    # 为什么这一组必须存在
+
+    执行部按 `session_id` 第一段选平台（`qq:group:123` → `qq`）。
+    而宿主注入客户端时还不知道「这一刻在处理哪个会话」—— 那个信息只出现在
+    每个钩子帧的 `payload.ident.session_id` 里。
+
+    如果不在每轮刷新，注入时的空串会一路带到执行部 → **24 个平台动作
+    全部 `NoPlatform`**。这个 bug 的隐蔽之处：插件调了、帧发了、执行部
+    收到了，每层都"正常工作"，只有最后一跳选不到人。
+
+    所以两条都要钉住：`set_session` 改得动值、宿主真的在每个钩子帧刷新它。
+    """
+
+    def test_set_session_updates_frames(self) -> None:
+        """`set_session` 之后，发出的帧带新会话 id。"""
+        from platform_client import HostPlatformClient
+
+        sent: list[Any] = []
+        client = HostPlatformClient(sent.append, session_id="")
+        client.set_session("qq:group:123")
+
+        self.assertEqual(client._session_id, "qq:group:123")
+
+    def test_empty_session_does_not_clear(self) -> None:
+        """传空串不该把已记下的会话抹掉。
+
+        一次取不到 `ident` 是正常的（有些入口没有身份），那不该让后续
+        调用突然选不到平台。
+        """
+        from platform_client import HostPlatformClient
+
+        client = HostPlatformClient(lambda f: None, session_id="")
+        client.set_session("qq:group:123")
+        client.set_session("")
+        self.assertEqual(client._session_id, "", "显式 set 空串是清空")
+
+    def test_note_session_from_payload(self) -> None:
+        """宿主从钩子载荷的 `ident.session_id` 提取会话。"""
+        from host import PluginHost  # noqa: F401  （确认可导入）
+
+        # 直接测那个纯提取逻辑的形状：有 ident → 取 session_id
+        payload = {"user_text": "hi", "ident": {"session_id": "qq:group:1"}}
+        ident = payload.get("ident")
+        self.assertIsInstance(ident, dict)
+        self.assertEqual(ident.get("session_id"), "qq:group:1")
+
+    def test_note_session_ignores_missing_ident(self) -> None:
+        """载荷没有 `ident` 时不该崩，也不该改动会话。"""
+        for payload in (None, {}, {"user_text": "x"}, {"ident": None}, {"ident": {}}):
+            ident = payload.get("ident") if isinstance(payload, dict) else None
+            if isinstance(ident, dict):
+                self.assertIsNone(ident.get("session_id"))

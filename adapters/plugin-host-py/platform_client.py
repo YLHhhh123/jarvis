@@ -117,6 +117,18 @@ class HostPlatformClient:
         self._send = send
         self._timeout = timeout
         self._session_id = session_id
+        #: 当前会话的 id。宿主的钩子调用会随帧更新它。
+        #:
+        #: # 为什么必须是可变的
+        #:
+        #: 一个宿主进程会连着处理很多会话。注入时还不知道「这一刻在处理哪个」
+        #: —— 那个信息只出现在每个钩子帧的 `payload.ident.session_id` 里。
+        #: 所以注入时给空串，之后由 :meth:`set_session` 在每轮开头刷新。
+        #:
+        #: 空串的后果不是「发错人」，而是**发不出去**：执行部按 session_id
+        #: 第一段选平台，空串取不到平台 → 24 个动作全部 `NoPlatform`。
+        #: 这个 bug 的隐蔽之处在于每一层都「正常工作」—— 插件调了、帧发了、
+        #: 执行部收到了、只是选不到人。
         self._actions = actions
         #: request_id → 在途调用。由读循环在收到 PlatformResult 时兑现。
         #:
@@ -138,6 +150,21 @@ class HostPlatformClient:
             "failed": 0,
             "timeouts": 0,
         }
+
+    def set_session(self, session_id: str) -> None:
+        """更新「当前会话」。宿主在每轮钩子调用时刷新它。
+
+        # 为什么必须是可变字段
+
+        一个宿主进程连着处理很多会话。注入时还不知道「这一刻在处理哪个」
+        —— 那个信息只出现在每个钩子帧的 `payload.ident.session_id` 里。
+        所以注入给空串，之后由宿主在每轮开头刷新。
+
+        空串的后果不是「发错人」，而是**发不出去**：执行部按 session_id
+        第一段选平台，空串取不到平台 → 24 个动作全部 `NoPlatform`。
+        每一层都「正常工作」，只有最后一跳选不到人。
+        """
+        self._session_id = str(session_id or "")
 
     # -- 协议要求的两个方法 ------------------------------------------------ #
 

@@ -662,6 +662,16 @@ class PluginHost:
     def on_hook_call(self, frame: "v3.HookCall") -> None:
         """同步处理：钩子是"过路检查"，必须快速返回，不能拖住后续帧。"""
         self.note_good_frame()
+        # # 先把「这一轮是哪个会话」记到平台客户端上
+        #
+        # 插件在钩子里调 `message.send_text` 时不会、也不该自己传 session_id
+        # —— 它拿到的 `ctx` 是钩子载荷，不是会话对象。
+        #
+        # 而执行部按 session_id 第一段选平台（`qq:group:123` → `qq`）。
+        # 注入时给的是空串（那时还不知道在处理谁），如果不在这里刷新，
+        # 24 个平台动作会全部 `NoPlatform` —— 每一层都「正常工作」，
+        # 只有最后一跳选不到人。这个 bug 在单测里看不出来。
+        self._note_session_from(frame.payload)
         records = self.registry.hooks_for(frame.hook)
         if not records:
             # 没挂这个钩子 = 放行。这是最常见的情况，不该记成失败。
@@ -684,6 +694,29 @@ class PluginHost:
             outcome = v3.Continue()
         self.safe_write(v3.HookResult(request_id=frame.request_id, outcome=outcome))
         log(f"[hook:{frame.hook}] -> {outcome.DECISION}")
+
+    def _note_session_from(self, payload: Any) -> None:
+        """从钩子载荷的 `ident` 里取会话 id，刷新到平台客户端。
+
+        载荷形状（见 `docs/PLUGIN-HOOKS.md`）：
+
+        ```json
+        {"user_text": "...", "ident": {"session_id": "qq:group:123", ...}}
+        ```
+
+        取不到就**保持原值** —— 一次取不到不该把之前记下的会话清成空串
+        （那会让后续调用突然选不到平台）。
+        """
+        if self.platform is None:
+            return
+        if not isinstance(payload, dict):
+            return
+        ident = payload.get("ident")
+        if not isinstance(ident, dict):
+            return
+        sid = ident.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            self.platform.set_session(sid)
 
     async def _run_hooks(
         self, records: Sequence[Any], hook_name: str, payload: Any
