@@ -10,6 +10,7 @@ pub mod persona;
 
 pub use memory::{
     normalize_owner, Memory, MemoryKind, MemoryOrigin, MemoryOwner, MemoryState, RecallDecision,
+    Resolution,
 };
 // `OwnerScope` 已废弃，但继续导出：迁移路径里的 `to_owner`
 // 与回滚工具需要它。

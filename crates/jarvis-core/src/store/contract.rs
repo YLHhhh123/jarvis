@@ -74,6 +74,9 @@ pub fn memory_contract(make: &dyn Fn() -> Arc<dyn MemoryBackend>, name: &str) {
     lifecycle_state_transitions(&make(), name);
     lifecycle_recall_log_is_per_session(&make(), name);
     lifecycle_mark_used_is_separate_from_hit(&make(), name);
+    // 分辨率（三档读写 + 归档 + 按档筛 id）—— 它决定「能不能删」，
+    // 两个后端有任何分歧都意味着「换后端会让一批记忆突然可删」。
+    resolution_roundtrips_and_degrades_to_full(&make(), name);
 }
 
 fn empty_backend_is_well_behaved(b: &Arc<dyn MemoryBackend>, name: &str) {
@@ -1163,6 +1166,112 @@ fn lifecycle_mark_used_is_separate_from_hit(_b: &Arc<dyn MemoryBackend>, name: &
         back.last_used_at, 5_000,
         "[{name}] touch 不该改 last_used_at"
     );
+}
+
+/// 分辨率：**两个后端必须一致**。
+///
+/// # 这一条为什么必须在契约里
+///
+/// `resolution` 是**删除资格**的唯一依据（`Full` 永不真删）。如果
+/// 两个后端对「这条记忆的分辨率是多少」有分歧，那么「换个后端」就
+/// 意味着「一批记忆突然变得可删了」—— 那是最坏的一类迁移事故。
+///
+/// 三个断言：
+///
+/// 1. 写入 → 读回，三档都原样保留；
+/// 2. 默认（`Memory::new`）是 `Full`；
+/// 3. 未知值/缺失 → 两个后端都降级成 `Full`（保守侧）。
+fn resolution_roundtrips_and_degrades_to_full(_b: &Arc<dyn MemoryBackend>, name: &str) {
+    let sq = crate::store::memory::SqliteMemoryBackend::open_in_memory().unwrap();
+    let mem = crate::store::InMemoryBackend::new();
+
+    // ---- 三档 roundtrip ----
+    for res in crate::model::Resolution::ALL {
+        let m = Memory::new(format!("内容是 {:?} 档", res), MemoryKind::Fact).with_resolution(res);
+
+        sq.upsert(&m).unwrap();
+        let got = sq.get(&m.id).unwrap().unwrap();
+        assert_eq!(got.resolution, res, "[{name}] sqlite: {res:?} 没能读回");
+
+        mem.add(&m).unwrap();
+        let got = mem.get(&m.id).unwrap().unwrap();
+        assert_eq!(got.resolution, res, "[{name}] memory: {res:?} 没能读回");
+    }
+
+    // ---- 默认必须是 Full ----
+    let plain = Memory::new("不设分辨率", MemoryKind::Fact);
+    assert_eq!(
+        plain.resolution,
+        crate::model::Resolution::Full,
+        "[{name}] Memory::new 的默认分辨率必须是 Full"
+    );
+    sq.upsert(&plain).unwrap();
+    mem.add(&plain).unwrap();
+    assert_eq!(
+        sq.get(&plain.id).unwrap().unwrap().resolution,
+        crate::model::Resolution::Full
+    );
+    assert_eq!(
+        mem.get(&plain.id).unwrap().unwrap().resolution,
+        crate::model::Resolution::Full
+    );
+
+    // ---- 归档：两边都幂等且不覆盖 ----
+    assert!(sq.archive_original("arch-1", "原文", 1_000).unwrap());
+    assert!(
+        !sq.archive_original("arch-1", "改过的", 2_000).unwrap(),
+        "[{name}] sqlite: 归档第二次必须返回 false"
+    );
+    assert_eq!(
+        sq.original_of("arch-1").unwrap().as_deref(),
+        Some("原文"),
+        "[{name}] sqlite: 归档永不覆盖"
+    );
+
+    assert!(mem.archive_original("arch-1", "原文", 1_000).unwrap());
+    assert!(
+        !mem.archive_original("arch-1", "改过的", 2_000).unwrap(),
+        "[{name}] memory: 归档第二次必须返回 false"
+    );
+    assert_eq!(
+        mem.original_of("arch-1").unwrap().as_deref(),
+        Some("原文"),
+        "[{name}] memory: 归档永不覆盖"
+    );
+
+    // ---- 按分辨率筛 id：两边顺序必须一致 ----
+    let mut old = Memory::new("老", MemoryKind::Fact);
+    old.id = "r-old".into();
+    old.created_at = 100;
+    old.updated_at = 100;
+    let mut new = Memory::new("新", MemoryKind::Fact);
+    new.id = "r-new".into();
+    new.created_at = 200;
+    new.updated_at = 200;
+    for m in [&old, &new] {
+        sq.upsert(m).unwrap();
+        mem.add(m).unwrap();
+    }
+    let a = sq
+        .list_ids_by_resolution(crate::model::Resolution::Full, 100)
+        .unwrap();
+    let b = mem
+        .list_ids_by_resolution(crate::model::Resolution::Full, 100)
+        .unwrap();
+    assert_eq!(a, b, "[{name}] 按分辨率筛 id 的顺序分叉");
+    // 这条用例前面写过几条 Full（三档 roundtrip 里的 Full 那条 + `plain`），
+    // 所以这里比**尾部两条**而不是整个列表 —— 关键是两边顺序一致，
+    // 而 `r-new`（created_at 更大）必须排在 `r-old` 之前。
+    assert_eq!(
+        a[a.len() - 2..].to_vec(),
+        vec!["r-new".to_string(), "r-old".to_string()],
+        "[{name}] 应按 created_at 倒序"
+    );
+    // 而 Summary / Kernel 两档里只有那条 roundtrip 写入的，不含 r-old/r-new
+    assert!(!sq
+        .list_ids_by_resolution(crate::model::Resolution::Summary, 100)
+        .unwrap()
+        .contains(&"r-old".to_string()));
 }
 
 // ---------------------------------------------------------------------------

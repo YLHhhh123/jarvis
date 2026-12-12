@@ -78,7 +78,8 @@ CREATE TABLE IF NOT EXISTS memories (
     origin_platform TEXT,
     origin_group_name TEXT,
     state TEXT NOT NULL DEFAULT 'active',
-    last_used_at INTEGER NOT NULL DEFAULT 0
+    last_used_at INTEGER NOT NULL DEFAULT 0,
+    resolution TEXT NOT NULL DEFAULT 'full'
 );
 CREATE INDEX IF NOT EXISTS idx_mem_kind ON memories(kind);
 CREATE INDEX IF NOT EXISTS idx_mem_created ON memories(created_at);
@@ -103,6 +104,41 @@ CREATE TABLE IF NOT EXISTS recall_log (
 );
 CREATE INDEX IF NOT EXISTS idx_recall_log_owner ON recall_log(owner_user, at_ms);
 CREATE INDEX IF NOT EXISTS idx_recall_log_memory ON recall_log(memory_id);
+
+-- 压缩短化链的原文本体。
+--
+-- # 为什么需要它（而不是「原文留在 memories 里 state=Disabled」）
+--
+-- 简化（`Full → Summary → Kernel`）与合并（多条 Kernel → 一条）都会
+-- 产出一条**新**记录，旧记录被 `superseded_by` 指向并转成 Disabled。
+-- 那样「原文还在」是成立的，但它有两个代价：
+--
+-- 1. 原文记录仍然占着 `memories` 表的一个主键、若干索引项、
+--    以及一次全表扫描的成本（`search` 是 O(n)）；
+-- 2. 「一条原文 + 它的一串摘要」在表里长得像一堆独立记忆，
+--    运维看面板时分不清哪条是活的、哪条只是历史。
+--
+-- 所以这里把**原文正文**单独收进一张表：`memories` 里那条原文记录
+-- 被物理删除（`resolution != Full` 的前提是它已经压过），而正文
+-- 逐字保存在这张表里。`memory_id` 是**当初那条记忆的 id**，
+-- 主键保证同一个 id 的原文只存一份（重复写入用 UPSERT 覆盖，
+-- 内容相同则无变化）。
+--
+-- # 与「Full 永不真删」的关系
+--
+-- 这条规则说的是「**原文**永不真删」。原文搬进 `memory_originals`
+-- 之后，它的字节一个都没少 —— 只是从「可检索的记忆表」挪到了
+-- 「只供回溯的档案表」。检索路径永远不读这张表（它没有 content
+-- 相关的索引），所以它对召回零影响。
+--
+-- 反过来：`resolution = Full` 的记录**永远**不会被搬进这里。
+-- 那条路径只在压缩成功之后才走。
+CREATE TABLE IF NOT EXISTS memory_originals (
+    memory_id  TEXT PRIMARY KEY,
+    content    TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    archived_at INTEGER NOT NULL
+);
 "#;
 
 /// 当前 schema 版本。每次加迁移步骤就 +1。
@@ -110,7 +146,7 @@ CREATE INDEX IF NOT EXISTS idx_recall_log_memory ON recall_log(memory_id);
 /// 为什么不用「有没有这一列」当版本：那种自省式迁移在多步演进时会退化 ——
 /// 第 3 步依赖第 2 步建的索引时，「列在不在」无法表达「第 2 步跑过了没有」。
 /// 一个显式的整数版本让每一步都有名字。
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// 一条迁移动作。参数是已打开的连接。
 ///
@@ -125,7 +161,11 @@ type Migration = fn(&Connection) -> Result<()>;
 ///
 /// 加一步的做法：写一个新函数，push 到末尾。**不要修改已有步骤** ——
 /// 老库已经跑过它了，改它等于让「同一版本号」在两种库里代表两种结构。
-const MIGRATIONS: &[Migration] = &[migrate_v1_add_ownership, migrate_v2_mixed_ownership];
+const MIGRATIONS: &[Migration] = &[
+    migrate_v1_add_ownership,
+    migrate_v2_mixed_ownership,
+    migrate_v3_add_resolution,
+];
 
 /// 判断某一列是否存在。
 ///
@@ -307,6 +347,55 @@ fn migrate_v2_mixed_ownership(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v2 → v3：加 `resolution` 列 + 归档表。
+///
+/// # 三件事
+///
+/// 1. `memories.resolution TEXT NOT NULL DEFAULT 'full'` ——
+///    **老数据全部落到 `'full'`**，于是「原文永不真删」这条规则
+///    对所有历史记录继续成立，行为逐字不变；
+/// 2. `CREATE TABLE memory_originals` —— 简化链用来存原文正文；
+/// 3. 索引 `idx_mem_resolution` —— 压缩扫描要按分辨率过滤
+///    （「哪些还是 Full、哪些已经压过」），没有它会全表扫。
+///
+/// # 幂等
+///
+/// `ALTER TABLE ADD COLUMN` 没有 `IF NOT EXISTS`，所以走 `has_column`。
+/// 建表与建索引都是 `IF NOT EXISTS`，重复执行安全。
+///
+/// 这三件事都**不需要回填 UPDATE**：`DEFAULT 'full'` 让 SQLite 在读取时
+/// 对老行返回 `'full'`（SQLite 的 `ADD COLUMN` 带默认值时不重写页面，
+/// 而是按 schema 里的默认值回答）。所以哪怕这一步跑到一半被杀，
+/// 下一次重跑也只是「列已存在，跳过」。
+///
+/// # 为什么默认值必须是 `'full'` 而不是 `NULL`
+///
+/// 一条 `NULL` 的分辨率在 `row_to_memory` 里要额外兜底，而兜底的方向
+/// 必须选「保守的那一侧」（= `Full` = 不可删）。既然唯一正确的兜底值
+/// 就是 `'full'`，让它成为列默认值更省事，也更难被绕过 ——
+/// 一个直接 `INSERT ... (id, content, kind)` 的外部脚本也会得到 `'full'`。
+fn migrate_v3_add_resolution(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "memories", "resolution")? {
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN resolution TEXT NOT NULL DEFAULT 'full'",
+            [],
+        )?;
+    }
+    // `INSERT OR IGNORE` 式的建表：`IF NOT EXISTS` 已经在 SCHEMA 里写过一遍
+    // （新库），这里对老库补一次。两处 DDL **必须逐字一致** —— 不一致会让
+    // 「新库」与「老库升上来」在这张表的列序上分叉。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS memory_originals (
+             memory_id  TEXT PRIMARY KEY,
+             content    TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             archived_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_mem_resolution ON memories(resolution);",
+    )?;
+    Ok(())
+}
+
 /// 由**混合维度**推导 v1 的 `owner_scope` 列值 —— 只为回滚兼容。
 ///
 /// 这条函数的存在本身就说明 v1 的 `owner_scope` 已经是冗余信息：
@@ -480,8 +569,8 @@ impl SqliteMemoryBackend {
                 (id, content, kind, title, tags, source, importance,
                  created_at, updated_at, last_hit_at, hit_count, superseded_by, doc_id,
                  owner_user, owner_group, owner_scope, owner_groups, origin_platform, origin_group_name,
-                 state, last_used_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                 state, last_used_at, resolution)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
             ON CONFLICT(id) DO UPDATE SET
                 content       = excluded.content,
                 kind          = excluded.kind,
@@ -501,7 +590,8 @@ impl SqliteMemoryBackend {
                 origin_platform   = excluded.origin_platform,
                 origin_group_name = excluded.origin_group_name,
                 state         = excluded.state,
-                last_used_at  = excluded.last_used_at
+                last_used_at  = excluded.last_used_at,
+                resolution    = excluded.resolution
             "#,
             params![
                 m.id,
@@ -530,6 +620,7 @@ impl SqliteMemoryBackend {
                 m.origin.as_ref().and_then(|o| o.group_name.as_deref()),
                 m.state.as_str(),
                 m.last_used_at,
+                m.resolution.as_str(),
             ],
         )?;
 
@@ -885,6 +976,120 @@ impl SqliteMemoryBackend {
         let n = guard.execute("DELETE FROM recall_log WHERE at_ms < ?1", params![before_ms])?;
         Ok(n)
     }
+
+    // -----------------------------------------------------------------------
+    // 简化链：原文归档
+    // -----------------------------------------------------------------------
+
+    /// 把一条记忆的**原文正文**归档进 `memory_originals`。
+    ///
+    /// # 何时调用
+    ///
+    /// 只在一次**成功的**压缩之后。压缩失败/没压缩时不要调它 ——
+    /// 一张没有对应压缩记录的档案行是纯垃圾，而且会让「这条记忆压过没有」
+    /// 这件事变得不可判定。
+    ///
+    /// # 幂等
+    ///
+    /// `memory_id` 是主键，`ON CONFLICT DO NOTHING` 让重复归档什么都不做。
+    /// 这一点是必需的：同一条原文可能被压两次（第一次压成 Summary，
+    /// 后来再压成 Kernel），而**原文只有一份** —— 第二次归档时
+    /// 表里已经存着它了，覆盖成一样的内容毫无意义，覆盖成别的内容
+    /// 反而会毁掉最初的原文。
+    ///
+    /// # 为什么独立成一个方法而不是塞进 `delete_and_archive`
+    ///
+    /// 「先归档、再删」是两步，中间可能被打断。分开之后，被打断的结果是
+    /// **原文还在库里、档案里也有一份** —— 那是最安全的中间态。
+    /// 合成一个事务反而会在「档案写成功、删失败」时回滚掉档案，
+    /// 而那时原文还在，什么损失都没有，只是白做一次。
+    pub fn archive_original(&self, id: &str, content: &str, created_at: i64) -> Result<bool> {
+        let now = crate::model::now_ms();
+        let guard = self.lock()?;
+        let n = guard.execute(
+            "INSERT INTO memory_originals (memory_id, content, created_at, archived_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(memory_id) DO NOTHING",
+            params![id, content, created_at, now],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 读一条已归档的原文。没有归档过返回 `Ok(None)`。
+    pub fn original_of(&self, id: &str) -> Result<Option<String>> {
+        let guard = self.lock()?;
+        let out = guard
+            .query_row(
+                "SELECT content FROM memory_originals WHERE memory_id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(out)
+    }
+
+    /// 已归档原文的条数。运维/诊断用。
+    pub fn archived_count(&self) -> Result<usize> {
+        let guard = self.lock()?;
+        let n: i64 = guard.query_row("SELECT COUNT(*) FROM memory_originals", [], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// 按分辨率列出一批记忆（压缩扫描用）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 压缩任务要问的是「哪些记录在 `Full` 且状态允许维护」。
+    /// 走 `list_all` + Rust 侧过滤会把整库正文读进内存（一条几 KB，
+    /// 万级库就是几十 MB），而这个查询只需要 id 与三列。
+    ///
+    /// `limit == 0` 返回空表 —— 与 [`Self::list`] 同一口径（0 不表示「全部」）。
+    pub fn list_ids_by_resolution(
+        &self,
+        resolution: crate::model::Resolution,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = self.lock()?;
+        let mut stmt = guard.prepare(
+            "SELECT id FROM memories WHERE resolution = ?1 \
+             ORDER BY created_at DESC, id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![resolution.as_str(), limit as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 只改一条记忆的分辨率。返回是否真的改了（`false` = 不存在或本来就是它）。
+    ///
+    /// # 为什么不复用 `upsert`
+    ///
+    /// `upsert` 会重写整条记录（含 `updated_at`），而「压缩」不是内容修改 ——
+    /// 它不该刷新「最近编辑」这个语义。与 `mark_used_many` 不动
+    /// `updated_at` 是同一条道理。
+    ///
+    /// 但**内容确实变了**（压成了摘要），所以 `updated_at` 在压缩路径上
+    /// 由 [`crate::store::life::CompressionOutcome`] 单独决定是否刷新。
+    /// 这个方法只负责那一列。
+    pub fn set_resolution(
+        &self,
+        id: &str,
+        resolution: crate::model::Resolution,
+    ) -> Result<bool> {
+        let guard = self.lock()?;
+        let n = guard.execute(
+            "UPDATE memories SET resolution = ?1 WHERE id = ?2 AND resolution <> ?1",
+            params![resolution.as_str(), id],
+        )?;
+        Ok(n > 0)
+    }
 }
 
 /// 向后兼容别名。新代码用 `SqliteMemoryBackend` 或 `Arc<dyn MemoryBackend>`。
@@ -991,7 +1196,7 @@ impl MemoryBackend for SqliteMemoryBackend {
 const COLUMNS: &str = "id, content, kind, title, tags, source, importance, \
                        created_at, updated_at, last_hit_at, hit_count, superseded_by, doc_id, \
                        owner_user, owner_group, owner_scope, origin_platform, origin_group_name, \
-                       owner_groups, state, last_used_at";
+                       owner_groups, state, last_used_at, resolution";
 
 /// 行 → 模型。
 ///
@@ -1101,6 +1306,34 @@ fn row_to_memory(r: &Row<'_>) -> rusqlite::Result<Result<Memory>> {
         }
     };
 
+    // 分辨率（索引 21）→ `Resolution`。
+    //
+    // 两处兜底都指向**保守的那一侧**（`Full` = 永不真删）：
+    //
+    // - **未知值**：库被手改过（`'summaryy'` 之类）。降到 `Full` 意味着
+    //   这条记忆不会被物理删除 —— 宁可留一条垃圾，也不要删掉一条原文。
+    // - **NULL**：理论上不可能（列是 `NOT NULL DEFAULT 'full'`），
+    //   但一个外部脚本用 `INSERT OR REPLACE` 绕过来时仍可能造出 NULL。
+    //   同样落到 `Full`。
+    let resolution_s: Option<String> = r.get(21)?;
+    let resolution = match resolution_s.as_deref() {
+        Some(s) => match s.parse::<crate::model::Resolution>() {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::warn!(
+                    id = %id,
+                    resolution = %s,
+                    "未知的记忆分辨率，降级成 full（保守：不会因此被物理删除）"
+                );
+                crate::model::Resolution::Full
+            }
+        },
+        None => {
+            tracing::warn!(id = %id, "记忆的 resolution 是 NULL，按 full 处理");
+            crate::model::Resolution::Full
+        }
+    };
+
     let m = Memory {
         id,
         content: r.get(1)?,
@@ -1119,6 +1352,7 @@ fn row_to_memory(r: &Row<'_>) -> rusqlite::Result<Result<Memory>> {
         doc_id: r.get(12)?,
         owner,
         origin,
+        resolution,
     };
 
     // 读路径也校验：老库/手改数据里的 importance=3.7 必须被发现，
@@ -1691,7 +1925,11 @@ mod tests {
         let (priv_id, grp_id, glob_id) = make_v1_db(&path);
 
         let s = MemoryStore::open(&path).expect("v1 库必须能被 v2 代码打开");
-        assert_eq!(s.schema_version().unwrap(), 2, "版本号应升到 v2");
+        assert_eq!(
+            s.schema_version().unwrap(),
+            SCHEMA_VERSION,
+            "版本号应升到最新（v1 库一路跑到 v3）"
+        );
         assert_eq!(s.count().unwrap(), 4, "老数据必须全在");
 
         // ---- private + usr_x → user=usr_x, groups=[] ----
@@ -1839,7 +2077,7 @@ mod tests {
             let s = MemoryStore::open(&path)
                 .unwrap_or_else(|e| panic!("第 {i} 次打开失败: {e}"));
             assert_eq!(s.count().unwrap(), 4, "第 {i} 次重开后条数变了");
-            assert_eq!(s.schema_version().unwrap(), 2);
+            assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
             // 关键：翻译结果不能被重复执行改坏
             let g = s.get(&grp_id).unwrap().unwrap();
             assert_eq!(
@@ -1906,12 +2144,18 @@ mod tests {
             .unwrap();
         }
 
-        let s = MemoryStore::open(&path).expect("v0 库必须能一路升到 v2");
-        assert_eq!(s.schema_version().unwrap(), 2);
+        let s = MemoryStore::open(&path).expect("v0 库必须能一路升到最新版");
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
         let m = s.get("v0-1").unwrap().expect("老数据应还在");
         assert!(m.owner.is_none(), "v0 数据应落成全局");
         assert_eq!(m.state, crate::model::MemoryState::Active);
         assert_eq!(m.last_used_at, 0);
+        // v0 库跑完 v3 之后，分辨率也必须是 Full（那条列的默认值）。
+        assert_eq!(
+            m.resolution,
+            crate::model::Resolution::Full,
+            "老数据的分辨率必须是 full（否则「原文永不真删」对历史记录失效）"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2015,5 +2259,397 @@ mod tests {
         let m = Memory::new("x", MemoryKind::Fact);
         s.upsert(&m).unwrap();
         assert_eq!(s.get(&m.id).unwrap().unwrap().last_used_at, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // v2 → v3：分辨率列
+    // -----------------------------------------------------------------------
+
+    /// 造一个纯 v2 库（有归属与状态列，**没有** resolution）。
+    ///
+    /// 与 `make_v1_db` 分开写而不是「v1 库里加两列」：v2 的形状必须
+    /// 独立可复现，否则「v2 → v3 迁移」测的其实是「v1 → v3」。
+    fn make_v2_db(path: &std::path::Path) -> (String, String) {
+        let conn = Connection::open(path).unwrap();
+        init_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memories (
+                 id TEXT PRIMARY KEY, content TEXT NOT NULL, kind TEXT NOT NULL,
+                 title TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
+                 source TEXT NOT NULL DEFAULT '', importance REAL NOT NULL DEFAULT 0.5,
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                 last_hit_at INTEGER NOT NULL DEFAULT 0, hit_count INTEGER NOT NULL DEFAULT 0,
+                 superseded_by TEXT, doc_id TEXT,
+                 owner_user TEXT, owner_group TEXT, owner_scope TEXT NOT NULL DEFAULT 'global',
+                 owner_groups TEXT NOT NULL DEFAULT '[]',
+                 origin_platform TEXT, origin_group_name TEXT,
+                 state TEXT NOT NULL DEFAULT 'active', last_used_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE recall_log (
+                 memory_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                 owner_user TEXT, at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (memory_id, session_id)
+             );",
+        )
+        .unwrap();
+        // 三条不同形态的 v2 数据：一个人维度、一个群维度、一个全局。
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, created_at, updated_at, \
+             owner_user, owner_groups, owner_scope, state) \
+             VALUES ('v2-priv', '张三的私事', 'pref', 1000, 1000, 'usr_zhang', '[]', 'private', 'active')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, created_at, updated_at, \
+             owner_groups, owner_scope, state) \
+             VALUES ('v2-grp', 'A 群的事', 'event', 2000, 2000, '[\"grp_a\"]', 'group', 'silent')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, created_at, updated_at, \
+             owner_groups, owner_scope, state) \
+             VALUES ('v2-glob', '通用事实', 'fact', 3000, 3000, '[]', 'global', 'disabled')",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 2i64).unwrap();
+        assert!(
+            !has_column(&conn, "memories", "resolution").unwrap(),
+            "v2 库不该有 resolution 列"
+        );
+        drop(conn);
+        ("v2-priv".into(), "v2-grp".into())
+    }
+
+    /// **规格测试 1（迁移）**：v2 库升级后老数据全 `Full`、行为不变。
+    #[test]
+    fn migrates_v2_to_v3_landing_every_legacy_row_on_full() {
+        let dir = std::env::temp_dir().join(format!("jarvis-v3mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v2.db");
+        let (_priv_id, _grp_id) = make_v2_db(&path);
+
+        let s = MemoryStore::open(&path).expect("v2 库必须能被 v3 代码打开");
+        assert_eq!(s.schema_version().unwrap(), 3, "版本号应升到 v3");
+        assert_eq!(s.count().unwrap(), 3, "老数据必须全在");
+
+        // 全部三条：resolution 必须是 Full
+        for id in ["v2-priv", "v2-grp", "v2-glob"] {
+            let m = s.get(id).unwrap().unwrap_or_else(|| panic!("{id} 应还在"));
+            assert_eq!(
+                m.resolution,
+                crate::model::Resolution::Full,
+                "{id} 的分辨率必须是 full"
+            );
+            // 其他字段一个字都不能变
+            match id {
+                "v2-priv" => {
+                    assert_eq!(m.owner.as_ref().unwrap().user.as_deref(), Some("usr_zhang"));
+                    assert_eq!(m.state, crate::model::MemoryState::Active);
+                }
+                "v2-grp" => {
+                    assert_eq!(
+                        m.owner.as_ref().unwrap().groups,
+                        vec!["grp_a".to_string()]
+                    );
+                    assert_eq!(
+                        m.state,
+                        crate::model::MemoryState::Silent,
+                        "state 不能被迁移改坏"
+                    );
+                }
+                "v2-glob" => {
+                    assert!(m.owner.is_none());
+                    assert_eq!(m.state, crate::model::MemoryState::Disabled);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // 归档表存在且是空的（没有压缩发生过）
+        assert_eq!(s.archived_count().unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **规格测试 7（向后兼容）**：v2 迁上来的数据与「直接用新 API 写的
+    /// 等价数据」（不设 resolution）在**检索结果**上逐条相同。
+    ///
+    /// 这是「不设 `resolution` 时行为与现在逐字一致」的机器可验证形式 ——
+    /// 与 `v1_migration_preserves_visibility_behavior` 同一个套路，
+    /// 但那一条比的是归属，这一条比的是分辨率加入之后的行为。
+    #[test]
+    fn v3_migration_preserves_recall_behavior() {
+        let dir = std::env::temp_dir().join(format!("jarvis-v3eq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_path = dir.join("v2.db");
+        make_v2_db(&legacy_path);
+        let legacy = MemoryStore::open(&legacy_path).unwrap();
+
+        let fresh = MemoryStore::open_in_memory().unwrap();
+        // created_at 必须与 v2 库里的逐条对齐（空关键词检索退化成按时间倒序）
+        for (id, content, kind, owner, created_at, state) in [
+            (
+                "v2-priv",
+                "张三的私事",
+                MemoryKind::Pref,
+                Some(crate::model::MemoryOwner::private("usr_zhang")),
+                1_000i64,
+                crate::model::MemoryState::Active,
+            ),
+            (
+                "v2-grp",
+                "A 群的事",
+                MemoryKind::Event,
+                Some(crate::model::MemoryOwner::in_group("grp_a")),
+                2_000,
+                crate::model::MemoryState::Silent,
+            ),
+            (
+                "v2-glob",
+                "通用事实",
+                MemoryKind::Fact,
+                None,
+                3_000,
+                crate::model::MemoryState::Disabled,
+            ),
+        ] {
+            // 注意：**不调 `with_resolution`** —— 这正是「不设 resolution」的路径。
+            let mut m = Memory::new(content, kind).with_owner(owner).with_state(state);
+            m.id = id.into();
+            m.created_at = created_at;
+            m.updated_at = created_at;
+            fresh.upsert(&m).unwrap();
+        }
+
+        // 七种查询形态（含 owner 过滤各分支、含非活跃）
+        let cases: Vec<(&str, SearchQuery)> = vec![
+            ("空关键词列举", SearchQuery::new("").with_limit(50)),
+            ("关键词命中", SearchQuery::new("的事").with_limit(50)),
+            (
+                "私聊张三",
+                SearchQuery::new("")
+                    .with_limit(50)
+                    .with_owner(Some(crate::store::OwnerFilter::private("usr_zhang"))),
+            ),
+            (
+                "群聊 grp_a",
+                SearchQuery::new("")
+                    .with_limit(50)
+                    .with_owner(Some(crate::store::OwnerFilter::in_group("grp_a"))),
+            ),
+            (
+                "含非活跃",
+                SearchQuery::new("").with_limit(50).with_inactive(true),
+            ),
+            (
+                "含非活跃 + 含被取代",
+                SearchQuery::new("")
+                    .with_limit(50)
+                    .with_inactive(true)
+                    .with_superseded(true),
+            ),
+            ("类型过滤", SearchQuery::new("").with_limit(50).with_kind(MemoryKind::Fact)),
+        ];
+
+        for (label, q) in cases {
+            let a: Vec<String> = legacy.search(&q).unwrap().into_iter().map(|m| m.id).collect();
+            let b: Vec<String> = fresh.search(&q).unwrap().into_iter().map(|m| m.id).collect();
+            assert_eq!(
+                a, b,
+                "[{label}] v2 迁上来的数据与不设 resolution 的新数据，检索结果必须逐条相同"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v3 迁移**幂等**：重复打开五次（DDL 跑过五遍）不改坏任何东西。
+    #[test]
+    fn v3_migration_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("jarvis-v3idem-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v2.db");
+        make_v2_db(&path);
+
+        for i in 0..5 {
+            let s = MemoryStore::open(&path).unwrap_or_else(|e| panic!("第 {i} 次打开失败: {e}"));
+            assert_eq!(s.count().unwrap(), 3, "第 {i} 次重开后条数变了");
+            assert_eq!(s.schema_version().unwrap(), 3);
+            for id in ["v2-priv", "v2-grp", "v2-glob"] {
+                assert_eq!(
+                    s.get(id).unwrap().unwrap().resolution,
+                    crate::model::Resolution::Full,
+                    "第 {i} 次重开后 {id} 的分辨率被改坏了"
+                );
+            }
+            // 归档表不能被重复建出第二份（`IF NOT EXISTS` 的落点）
+            assert_eq!(s.archived_count().unwrap(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v3 迁移步骤**单独重跑**（模拟「DDL 跑完但版本号没写」）。
+    #[test]
+    fn v3_migration_step_is_rerunnable_in_isolation() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, \
+             kind TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, created_at, updated_at) \
+             VALUES ('x','c','fact',1,1)",
+            [],
+        )
+        .unwrap();
+
+        // 第一次：加列 + 建表 + 建索引
+        migrate_v3_add_resolution(&conn).unwrap();
+        assert!(has_column(&conn, "memories", "resolution").unwrap());
+        // 再跑三次：必须全部幂等
+        for _ in 0..3 {
+            migrate_v3_add_resolution(&conn).expect("重复执行 v3 迁移必须幂等");
+        }
+        // 老行仍读成 'full'
+        let r: String = conn
+            .query_row("SELECT resolution FROM memories WHERE id='x'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(r, "full", "老行必须被读成 full");
+        // 归档表在
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memory_originals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// `resolution` 列**能写能读**，且 `upsert` 不改 `created_at`。
+    #[test]
+    fn resolution_roundtrips_through_upsert() {
+        let s = store();
+        for res in crate::model::Resolution::ALL {
+            let m = Memory::new("同一条内容", MemoryKind::Fact).with_resolution(res);
+            let created = m.created_at;
+            s.upsert(&m).unwrap();
+            let back = s.get(&m.id).unwrap().unwrap();
+            assert_eq!(back.resolution, res, "分辨率没能原样读回");
+            assert_eq!(back.created_at, created, "写分辨率不该动 created_at");
+        }
+    }
+
+    /// `set_resolution` 只改那一列，**不碰 `updated_at`**。
+    #[test]
+    fn set_resolution_does_not_touch_updated_at() {
+        let s = store();
+        let m = Memory::new("x", MemoryKind::Fact);
+        s.upsert(&m).unwrap();
+        assert!(s
+            .set_resolution(&m.id, crate::model::Resolution::Summary)
+            .unwrap());
+        let back = s.get(&m.id).unwrap().unwrap();
+        assert_eq!(back.resolution, crate::model::Resolution::Summary);
+        assert_eq!(
+            back.updated_at, m.updated_at,
+            "改分辨率不是内容编辑，不该刷新 updated_at"
+        );
+        // 改成同一个值 → false（幂等）
+        assert!(!s
+            .set_resolution(&m.id, crate::model::Resolution::Summary)
+            .unwrap());
+        // 不存在的 id → false
+        assert!(!s
+            .set_resolution("不存在", crate::model::Resolution::Kernel)
+            .unwrap());
+    }
+
+    /// **未知分辨率降级成 `Full`**（保守的那一侧 = 不会被删）。
+    #[test]
+    fn unknown_resolution_degrades_to_full() {
+        let s = store();
+        let m = Memory::new("x", MemoryKind::Fact);
+        s.upsert(&m).unwrap();
+        // 手改库，模拟外部脚本写了个拼错的值
+        {
+            let guard = s.lock().unwrap();
+            guard
+                .execute(
+                    "UPDATE memories SET resolution = 'summry' WHERE id = ?1",
+                    params![m.id],
+                )
+                .unwrap();
+        }
+        let back = s.get(&m.id).unwrap().unwrap();
+        assert_eq!(
+            back.resolution,
+            crate::model::Resolution::Full,
+            "未知分辨率必须降级成 full（保守侧：不可删）"
+        );
+    }
+
+    /// 归档：写入幂等、不覆盖、可读回。
+    #[test]
+    fn archive_original_is_idempotent_and_never_overwrites() {
+        let s = store();
+        assert_eq!(s.archived_count().unwrap(), 0);
+
+        assert!(s.archive_original("m1", "原文正文", 1_000).unwrap());
+        assert_eq!(s.original_of("m1").unwrap().as_deref(), Some("原文正文"));
+        assert_eq!(s.archived_count().unwrap(), 1);
+
+        // 重复归档同一 id：不覆盖、返回 false
+        assert!(
+            !s.archive_original("m1", "另一份内容", 2_000).unwrap(),
+            "第二次归档应返回 false"
+        );
+        assert_eq!(
+            s.original_of("m1").unwrap().as_deref(),
+            Some("原文正文"),
+            "归档**永不覆盖**（原文只有一份）"
+        );
+        assert_eq!(s.archived_count().unwrap(), 1, "不该多出一条");
+
+        // 不存在的 id → None
+        assert!(s.original_of("nope").unwrap().is_none());
+    }
+
+    /// `list_ids_by_resolution` 按分辨率过滤、按时间倒序。
+    #[test]
+    fn list_ids_by_resolution_filters_and_orders() {
+        let s = store();
+        let mut a = Memory::new("a", MemoryKind::Fact);
+        a.created_at = 1_000;
+        a.resolution = crate::model::Resolution::Full;
+        let mut b = Memory::new("b", MemoryKind::Fact);
+        b.created_at = 2_000;
+        b.resolution = crate::model::Resolution::Summary;
+        let mut c = Memory::new("c", MemoryKind::Fact);
+        c.created_at = 3_000;
+        c.resolution = crate::model::Resolution::Full;
+        for m in [&a, &b, &c] {
+            s.upsert(m).unwrap();
+        }
+
+        let full = s
+            .list_ids_by_resolution(crate::model::Resolution::Full, 10)
+            .unwrap();
+        assert_eq!(full, vec![c.id.clone(), a.id.clone()], "Full 应按时间倒序");
+        let summary = s
+            .list_ids_by_resolution(crate::model::Resolution::Summary, 10)
+            .unwrap();
+        assert_eq!(summary, vec![b.id.clone()]);
+        assert!(s
+            .list_ids_by_resolution(crate::model::Resolution::Kernel, 10)
+            .unwrap()
+            .is_empty());
+        // limit=0 → 空表（不表示「全部」）
+        assert!(s
+            .list_ids_by_resolution(crate::model::Resolution::Full, 0)
+            .unwrap()
+            .is_empty());
     }
 }

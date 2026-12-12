@@ -16,10 +16,25 @@
 //! 该模块同样只依赖 `jarvis-core` 的**模型类型**（`Memory` /
 //! `RecallDecision`），不依赖存储。所以它和 `recall` 一样
 //! 在默认构建下就能编译。
+//!
+//! # 记忆压缩（[`compress`]）
+//!
+//! `Full → Summary → Kernel` 的 LLM 实现。契约
+//! （[`jarvis_core::store::life::MemorySimplifier`]）在 core，
+//! 实现在这里 —— 与 [`privacy`] 同一个模式：core 声明一个极小的 trait，
+//! brain 用 `LlmClient` 实现它，测试用替身覆盖失败路径。
+//!
+//! 与 `privacy` 的差别在于**它不在请求热路径上**：压缩跑在空闲窗口里，
+//! 一次几百毫秒的延迟可以接受（那是「维护」，不是「对话」）。
 
+pub mod compress;
 pub mod privacy;
 pub mod recall;
 
+pub use compress::{
+    LlmMemorySimplifier, LlmSimplifyChat, SimplifyChat, KERNEL_SYSTEM_PROMPT,
+    MERGE_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT,
+};
 pub use privacy::{
     anonymize_content, filter_candidates, filter_candidates_arc, parse_decision, DecideContext,
     DecisionChat, LlmDecisionChat, LlmPrivacyDecider, PrivacyDecider, PrivacyOutcome, PrivacyRules,

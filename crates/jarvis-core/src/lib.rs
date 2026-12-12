@@ -105,6 +105,7 @@ pub use error::{CoreError, Result};
 pub use kb::{IngestOutcome, IngestRequest, KbService, SearchRequest};
 pub use model::{
     normalize_owner, Memory, MemoryKind, MemoryOrigin, MemoryOwner, MemoryState, RecallDecision,
+    Resolution,
 };
 // `OwnerScope` 已废弃，但**必须继续导出**：它是迁移路径要用到的类型
 // （`OwnerScope::to_owner` 把 v1 的 owner_scope 列翻成混合维度），
@@ -115,10 +116,13 @@ pub use store::{
     BackendCapabilities, FailMode, Identity, IdentityAlias, IdentityKind, InMemoryBackend,
     InMemoryKbBackend, InMemoryPersonaBackend, KbBackend, KbChunk, KbDocument, KbHit, KbStats,
     LifecycleConfig, LifecycleOutcome, LifecyclePlan, LifecycleSweep, MemoryBackend, MemoryStore,
-    OwnerContext, OwnerFilter, OwnerTier, PersonaBackend, PersonaStore, Resolution, SearchQuery,
+    OwnerContext, OwnerFilter, OwnerTier, PersonaBackend, PersonaStore, SearchQuery,
     SessionOwnership, SqliteIdentityBackend, SqliteKbBackend, SqliteMemoryBackend,
     SqlitePersonaBackend, SqliteUserSettingsBackend, StoreConfig, StoreRegistry,
 };
+// `Resolution` 只从 `model` 导出一次（它是模型层的类型）。
+// `store::life` 里那条 `pub use` 是**路径别名**，指向同一个类型 ——
+// 两个模块都能写 `store::life::Resolution`，但 crate 根只有一个名字。
 pub use vector::{EmbedConfig, Embedder, MemoryIndex, VectorIndex};
 
 /// crate 版本，供启动日志与握手自报使用。

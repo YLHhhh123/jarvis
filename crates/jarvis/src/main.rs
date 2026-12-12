@@ -29,6 +29,9 @@ mod brain_plugins;
 mod brain_stdin;
 mod config_api;
 mod config_file;
+// 记忆压缩的后台定时器。独立模块而不是塞进 `cron`：见
+// `compress_cron` 的模块文档（调度单位是「空闲」而不是「日历」）。
+mod compress_cron;
 mod cron;
 mod ingress;
 mod kb_api;
@@ -1449,6 +1452,11 @@ async fn run_chat(cfg: &AppConfig, cwd: PathBuf, config_path: Option<&std::path:
         // REPL 是单轮调试入口，不挂知识库工具（见 `assemble_with_kb` 的
         // 文档：`assemble` 走的路径不带 `data_dir`，KB 恒为 Disabled）。
         kb: _kb,
+        // REPL 是单轮调试入口，不跑后台压缩定时器。
+        // 压缩器本身是 `Arc`，丢在这里不影响别的入口 —— 而 REPL 退出时
+        // 整个进程就没了，没有「后台维护」的意义。
+        compressor: _compressor,
+        compressor_state: _compressor_state,
     } = asm;
 
     println!("jarvis 交互模式");

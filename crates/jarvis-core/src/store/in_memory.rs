@@ -48,6 +48,13 @@ pub struct InMemoryBackend {
     /// `(memory_id, session_id) → (owner_user, at_ms)`。
     /// 主键语义与 SQLite 的 `recall_log` 一致：同一对只留一行。
     recall_log: RwLock<HashMap<(String, String), (Option<String>, i64)>>,
+    /// 简化链的原文归档。键 = 当初那条记忆的 id。
+    ///
+    /// 与 SQLite 的 `memory_originals` 表同名同义：压缩成功后原文正文
+    /// 搬到这里，`memories` 里那条记录才允许被删。**值不含 `archived_at`** ——
+    /// 内存后端不需要它（SQLite 那边存它是为了审计「什么时候归档的」），
+    /// 而契约测试只比 `content`。
+    originals: RwLock<HashMap<String, String>>,
 }
 
 impl Default for InMemoryBackend {
@@ -62,6 +69,7 @@ impl InMemoryBackend {
         Self {
             items: RwLock::new(HashMap::new()),
             recall_log: RwLock::new(HashMap::new()),
+            originals: RwLock::new(HashMap::new()),
         }
     }
 
@@ -493,6 +501,72 @@ impl InMemoryBackend {
     /// 当前状态。
     pub fn state_of(&self, id: &str) -> Result<Option<crate::model::MemoryState>> {
         Ok(self.read()?.get(id).map(|m| m.state))
+    }
+
+    /// 只改分辨率。返回是否真的改了。
+    ///
+    /// 与 SQLite 版同语义：不碰 `updated_at`（分辨率变更不是内容编辑，
+    /// 刷新它会污染「最近编辑」的排序）。
+    pub fn set_resolution(
+        &self,
+        id: &str,
+        resolution: crate::model::Resolution,
+    ) -> Result<bool> {
+        let mut guard = self.write()?;
+        match guard.get_mut(id) {
+            Some(m) if m.resolution != resolution => {
+                m.resolution = resolution;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// 归档一条原文正文。已存在则**不覆盖**（原文只有一份）。
+    pub fn archive_original(&self, id: &str, content: &str, _created_at: i64) -> Result<bool> {
+        let mut guard = self
+            .originals
+            .write()
+            .map_err(|_| CoreError::Invalid("内存原文归档写锁已中毒".into()))?;
+        if guard.contains_key(id) {
+            return Ok(false);
+        }
+        guard.insert(id.to_string(), content.to_string());
+        Ok(true)
+    }
+
+    /// 读一条已归档的原文。
+    pub fn original_of(&self, id: &str) -> Result<Option<String>> {
+        let guard = self
+            .originals
+            .read()
+            .map_err(|_| CoreError::Invalid("内存原文归档读锁已中毒".into()))?;
+        Ok(guard.get(id).cloned())
+    }
+
+    /// 已归档原文的条数。
+    pub fn archived_count(&self) -> Result<usize> {
+        let guard = self
+            .originals
+            .read()
+            .map_err(|_| CoreError::Invalid("内存原文归档读锁已中毒".into()))?;
+        Ok(guard.len())
+    }
+
+    /// 按分辨率列出 id（压缩扫描用）。顺序与 SQLite 版一致：
+    /// `created_at DESC, id ASC`。
+    pub fn list_ids_by_resolution(
+        &self,
+        resolution: crate::model::Resolution,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = self.read()?;
+        let mut hits: Vec<&Memory> = guard.values().filter(|m| m.resolution == resolution).collect();
+        hits.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+        Ok(hits.into_iter().take(limit).map(|m| m.id.clone()).collect())
     }
 
     /// 给一批记忆打「被检索用到过」的标记。

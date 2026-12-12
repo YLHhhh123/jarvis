@@ -63,7 +63,12 @@ pub use identity::{
 pub use in_memory::{InMemoryBackend, InMemoryPersonaBackend};
 pub use kb::{InMemoryKbBackend, KbBackend, KbChunk, KbDocument, KbHit, KbStats, SqliteKbBackend};
 pub use life::{
-    LifecycleConfig, LifecycleOutcome, LifecyclePlan, LifecycleSweep, Resolution, SystemClock,
+    apply_compression, apply_merge, compress_one, compression_gate, compression_is_sane,
+    compression_plan_for, group_by_owner, key_tokens, merge_kernels, run_compression_pass,
+    should_merge, CompressionConfig, CompressionGuard, CompressionOutcome, CompressionPlan,
+    CompressionReport, CompressionTicket, IdleGate, KeyTokens, LifecycleConfig, LifecycleOutcome,
+    LifecyclePlan, LifecycleSweep, MemoryArchiver, MemorySimplifier, MissingTokens, NoopSimplifier,
+    Resolution, SystemClock, MIN_COMPRESS_CHARS, MIN_KERNEL_CHARS,
 };
 pub use memory::{MemoryStore, SqliteMemoryBackend};
 pub use persona::{PersonaStore, SqlitePersonaBackend};

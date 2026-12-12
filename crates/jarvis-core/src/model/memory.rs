@@ -582,6 +582,124 @@ impl FromStr for MemoryState {
     }
 }
 
+/// 一条记忆的**文本分辨率**：`Full → Summary → Kernel`。
+///
+/// # 三档各自的语义
+///
+/// | 档位 | 是什么 | 什么时候转过去 | 能不能真删 |
+/// |---|---|---|---|
+/// | [`Resolution::Full`] | 原文，逐字保留 | 刚写下、还在用 | **永不** |
+/// | [`Resolution::Summary`] | LLM 压出来的摘要，保留「谁、什么、关键约束」 | 长时间没被用到、但仍有价值 | 可以（`Disabled` 满 120 天） |
+/// | [`Resolution::Kernel`] | 一句话甚至几个关键词，只剩核心事实 | 摘要本身也久未使用 | 可以 |
+///
+/// # 为什么需要它：库只增不减
+///
+/// 四态生命周期能把一条记忆降到 `Disabled`，但**物理删除**一直没发生 ——
+/// 因为 `resolution_of` 恒返回 `Full`，而「原文永不真删」这条规则
+/// 于是把所有记录都拦住了。那是一个刻意的保守占位：在没有真实
+/// 分辨率字段之前，宁可一条都不删。
+///
+/// 有了这个字段之后，「删」才有了合法的对象：**只有被压缩过的记录**
+/// 可以被删。原文永远在。
+///
+/// # 为什么不是 `MemoryKind` 的一个变体
+///
+/// `kind` 回答「这是什么」（事实 / 偏好 / 事件 / 任务），决定衰减速度；
+/// `resolution` 回答「这份文本有多详细」，决定能否删除。一条
+/// `Pref` 可以先是原文、后来变摘要 —— kind 不变，resolution 变。
+/// 混进同一个枚举会让「偏好」与「摘要」互斥，而那显然不成立。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    /// 原文。刚写下、还在用的记忆。**永不真删。**
+    #[default]
+    Full,
+    /// 简化后的摘要。低频但仍有价值。
+    Summary,
+    /// 极致压缩（一句话甚至几个关键词）。很少用但绝不能丢的。
+    Kernel,
+}
+
+impl Resolution {
+    /// 全部变体，从详细到精炼。
+    pub const ALL: [Resolution; 3] = [Resolution::Full, Resolution::Summary, Resolution::Kernel];
+
+    /// 入库用的稳定字符串。**不要**改成随 serde 配置变化的形式 ——
+    /// 老库里的值读不出来就等于「一条原文被当成未知档位」。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Resolution::Full => "full",
+            Resolution::Summary => "summary",
+            Resolution::Kernel => "kernel",
+        }
+    }
+
+    /// 中文展示名。给人看的，不进数据库。
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Resolution::Full => "原文",
+            Resolution::Summary => "摘要",
+            Resolution::Kernel => "内核",
+        }
+    }
+
+    /// 是否是原文。
+    ///
+    /// **这是「`Full` 永不真删」这条规则在类型上的落点**：
+    /// 删除判定只问这一个方法，不问别的。改动它之前请读
+    /// `store::life::LifecycleConfig::allows_physical_delete` 的文档。
+    pub fn is_original(self) -> bool {
+        matches!(self, Resolution::Full)
+    }
+
+    /// 下一档（更精炼）。`Kernel` 已经到底，返回 `None`。
+    ///
+    /// 简化链**只能往这个方向走**：压缩是不可逆的（原文留在
+    /// `superseded_by` 链里，但不会自动展开），所以「把 Kernel 变回 Full」
+    /// 这条路径刻意不存在 —— 那会需要重新生成原文，而生成出来的
+    /// 不是原文。
+    pub fn compressed(self) -> Option<Resolution> {
+        match self {
+            Resolution::Full => Some(Resolution::Summary),
+            Resolution::Summary => Some(Resolution::Kernel),
+            Resolution::Kernel => None,
+        }
+    }
+
+    /// 相对「精炼程度」的序数（Full=0, Summary=1, Kernel=2）。
+    ///
+    /// 给「压缩是否真的发生」这类断言用：`new.compressed_index() >
+    /// old.compressed_index()` 比三个 `match` 好写，也不容易写反。
+    pub fn compressed_index(self) -> u8 {
+        match self {
+            Resolution::Full => 0,
+            Resolution::Summary => 1,
+            Resolution::Kernel => 2,
+        }
+    }
+}
+
+impl fmt::Display for Resolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Resolution {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "full" => Ok(Resolution::Full),
+            "summary" => Ok(Resolution::Summary),
+            "kernel" => Ok(Resolution::Kernel),
+            other => Err(CoreError::Invalid(format!(
+                "未知的 memory resolution: {other}"
+            ))),
+        }
+    }
+}
+
 /// 一条带**个人维度**的记忆在**群聊**里被召回时，该怎么处理。
 ///
 /// # 为什么是三态而不是布尔
@@ -733,6 +851,19 @@ pub struct Memory {
     pub state: MemoryState,
     /// 被哪条记忆取代（软删除/演化链）。
     pub superseded_by: Option<String>,
+    /// 文本分辨率（原文 / 摘要 / 内核）。老数据（含所有 v1/v2 库）读回来是 `Full`。
+    ///
+    /// # 它决定「能不能被物理删除」
+    ///
+    /// `Full` 永不真删；`Summary` / `Kernel` 在 `Disabled` 满 120 天后可删。
+    /// 见 [`Resolution`] 与 `store::life::LifecycleConfig::allows_physical_delete`。
+    ///
+    /// # 为什么 `serde(default)`
+    ///
+    /// 与 `state` 同一个理由：把「老数据的 JSON 里没有这个键」读成
+    /// `Full` —— 那正是老数据的语义（它确实全是原文）。
+    #[serde(default)]
+    pub resolution: Resolution,
     /// 向量库中的 id。`None` 表示尚未嵌入。
     pub doc_id: Option<String>,
     /// 归属者。`None` = 全局共享（人设、通用知识）。
@@ -791,6 +922,8 @@ impl Memory {
             // 新记忆一律 Active —— 与改造前的行为逐字一致。
             state: MemoryState::Active,
             superseded_by: None,
+            // 新记忆一律是原文，与改造前行为逐字一致。
+            resolution: Resolution::Full,
             doc_id: None,
             owner: None,
             origin: None,
@@ -869,6 +1002,22 @@ impl Memory {
     pub fn with_state(mut self, state: MemoryState) -> Self {
         self.state = state;
         self
+    }
+
+    /// 链式设置分辨率。
+    ///
+    /// 注意：**它不是「压缩」**。它只是把一条记录的档位写进字段，
+    /// 用来构造测试数据或迁移老数据。真正做压缩的是
+    /// `store::life` 的 `MemorySimplifier` 路径 —— 那条路径会同时
+    /// 生成新记录并把原文挂进 `superseded_by` 链。
+    pub fn with_resolution(mut self, resolution: Resolution) -> Self {
+        self.resolution = resolution;
+        self
+    }
+
+    /// 最简化的辅助：这条记录是否原文（不可物理删除）。
+    pub fn is_original(&self) -> bool {
+        self.resolution.is_original()
     }
 
     /// 链式设置来源场景。空对象（两个字段都空）会被抹成 `None` ——
