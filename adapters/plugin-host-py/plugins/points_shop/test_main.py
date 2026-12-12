@@ -59,12 +59,13 @@ class Base(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def make(self, **overrides: Any) -> Any:
+    def make(self, *, rng: Any = None, **overrides: Any) -> Any:
         return shop.PointsShopPlugin(
             config=overrides,
             now=self.clock,
             affection=self.affection,
             store_dir=self.dir,
+            rng=rng,
         )
 
     def reload(self) -> Any:
@@ -716,9 +717,26 @@ class BehaviorTests(Base):
         self.assertTrue(result["awarded"])
 
     def test_mention_and_image(self) -> None:
-        plugin = self.make(behavior_cooldown=10)
+        """@机器人 + 发图 的加成。
+
+        # 为什么必须注入 rng
+
+        这条原本靠真随机：基础分 1~3，`mentioned` 后 `int(x*1.5)`，
+        `has_image` 再 +1。基础分取 1 时 `int(1*1.5)+1 = 2`，
+        断言 `>= 3` **数学上不可能成立** —— 实测 20 次跑挂 7 次。
+
+        那不是计分逻辑错，是测试在赌随机数。加固成确定性之后，
+        两种边界（最低 1、最高 3）都能精确断言。
+        """
+        # 基础分取最高 3：int(3*1.5)=4，+1 = 5
+        plugin = self.make(behavior_cooldown=10, rng=lambda low, high: high)
         result = plugin.award_behavior("u1", mentioned=True, has_image=True)
-        self.assertGreaterEqual(result["points"], 3)
+        self.assertEqual(result["points"], 5)
+
+        # 基础分取最低 1：int(1*1.5)=1，+1 = 2 —— 这里就是原断言会挂的情形
+        plugin2 = self.make(behavior_cooldown=10, rng=lambda low, high: low)
+        result2 = plugin2.award_behavior("u2", mentioned=True, has_image=True)
+        self.assertEqual(result2["points"], 2, "最低基础分下的加成后总数")
 
     def test_empty_uid(self) -> None:
         result = self.plugin_instance.award_behavior("")

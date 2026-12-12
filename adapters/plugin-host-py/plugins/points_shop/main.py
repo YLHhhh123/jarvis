@@ -835,7 +835,18 @@ class PointsShopPlugin:
         now: Callable[[], float] | None = None,
         affection: AffectionBackend | None = None,
         store_dir: Path | str | None = None,
+        rng: Callable[[int, int], int] | None = None,
     ) -> None:
+        # `rng` 只给测试注入用。生产路径不传，走 `random.randint`。
+        #
+        # # 为什么要有这条通道
+        #
+        # 行为积分的基础分是 1~3 的随机值。若测试靠真随机撞概率，任何
+        # 「加成后应 ≥ N」的断言都会有不低的概率假失败 —— 实测基础分取 1 时
+        # `int(1*1.5)+1 = 2`，断言 `>= 3` 数学上不可能成立（20 次里挂 7 次）。
+        #
+        # 那种 flake 会让人误以为计分逻辑错了，查很久才发现是测试的问题。
+        # 注入确定性 rng 之后，基础分 1 / 3 两种边界都能精确构造。
         merged = dict(DEFAULTS)
         merged.update(_load_config())
         if config:
@@ -849,7 +860,11 @@ class PointsShopPlugin:
         self.behavior_cooldown = max(
             10, _as_int(merged.get("behavior_cooldown"), DEFAULT_COOLDOWN)
         )
-        self.rules = BehaviorRules(cooldown=self.behavior_cooldown, daily_cap=self.daily_cap)
+        self.rules = BehaviorRules(
+            cooldown=self.behavior_cooldown,
+            daily_cap=self.daily_cap,
+            **({"rng": rng} if rng is not None else {}),
+        )
 
         self._now = now or time.time
         self.affection_backend: AffectionBackend = affection or MemoryAffection()
