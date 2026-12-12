@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _PLUGIN_DIR = Path(__file__).resolve().parent
 # 宿主根目录：`plugin_test_support` 就在这里，要先能 import 到它。
@@ -359,7 +361,13 @@ class PluginToolTests(TempDirCase):
         self.addCleanup(self.server.__exit__, None, None, None)
 
     def make_plugin(self, **overrides) -> "plugin_main.DshMemorySync":
-        plugin = plugin_main.DshMemorySync()
+        # 构造时就会 ``mkdir`` 出 ``<插件目录>/var``（``manifest.json`` 落盘处）。
+        # 用环境变量在构造前把 ``state_dir`` 指到临时目录，避免污染仓库。
+        with mock.patch.dict(
+            os.environ,
+            {"JARVIS_PLUGIN_DSH_MEMORY_SYNC_STATE_DIR": str(self.root)},
+        ):
+            plugin = plugin_main.DshMemorySync()
         plugin.cfg.update(
             {
                 "enable_sync": True,

@@ -2,7 +2,13 @@
 
 用验证码把 Telegram 号与 QQ 号认成同一人，**并把管理员权限同步过去**。
 
-**状态：`partial`** —— 但这是本批唯一「核心业务完全实现」的插件：
+**状态：`partial`** —— 平台部分**已实现**，但**真实部署里拿不到 `session_id`**。
+
+`session.context` 这个动作框架已实现（把 `qq:group:123` 解成
+`platform/scope/chat_id`），但宿主注入的 `session_id` 是空串、执行部又会把它从
+params 里剥掉，所以适配器拿到的仍是空。详见 `docs/PLUGIN-STATUS.md` 的 P0-1。
+
+这是本批唯一「核心业务完全实现」的插件：
 验证码、绑定表、权限同步、JSON 落盘全部 `complete` 且测试覆盖；
 只有「我是谁」这一步需要平台动作 `session.context`。
 

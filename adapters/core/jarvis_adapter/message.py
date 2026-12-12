@@ -440,6 +440,97 @@ class IncomingMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class OutgoingMedia:
+    """一条**出站**媒体。与入站的 :class:`MediaAttachment` 刻意分成两个类。
+
+    # 为什么不复用 ``MediaAttachment``
+
+    两者的字段集合几乎一样，但**语义方向相反**：
+
+    - ``MediaAttachment.data`` 是「插件已经拿到的字节，框架**不要**再下载」；
+    - ``OutgoingMedia.data`` 是「框架要发出去的字节」。
+
+    复用同一个类会让 ``is_fetchable`` 这种**入站专用**的便捷视图出现在
+    出站对象上，而它的判断（有 data 或有 url）在出站语境里没有任何意义。
+    更糟的是 ``duration_ms`` / ``key`` 这类字段在出站侧永远是 0/空 ——
+    一个恒为默认值的字段是「这里有个东西但其实没有」的经典陷阱。
+
+    分成两个类之后，出站侧只需要回答一个问题：**这段媒体的字节从哪来**。
+
+    # 三个载体的优先级
+
+    ``data`` > ``path`` > ``url``。理由与入站侧一致（``data`` 优先避免
+    一次多余往返），但多了一个 ``path``：动作通道的调用方手里常有本地文件
+    （`media.download` 下来的头像），把它重新读成 bytes 再塞进 JSON 帧
+    是纯浪费 —— 适配器进程与宿主同机时直接给路径最省。
+
+    ``kind`` 只允许 :data:`MEDIA_KINDS` 里的四类，与入站同一份集合：
+    平台的发送能力也只按这四类分。
+    """
+
+    kind: str
+    """``"image"`` | ``"audio"`` | ``"video"`` | ``"file"``。见 :data:`MEDIA_KINDS`。"""
+
+    url: str = ""
+    """远端地址（http(s)）。平台自己去取。"""
+
+    path: str = ""
+    """本地文件路径。与宿主同机时用它省一次读+编码。"""
+
+    data: bytes = b""
+    """已经拿到的字节。非空时优先级最高。"""
+
+    filename: str = ""
+    """文件名。平台用它决定上传时的名字与（有时）MIME。"""
+
+    content_type: str = ""
+    """MIME。空表示未知，由平台自己嗅探。"""
+
+    caption: str = ""
+    """随媒体一起发的说明文字。空表示只有媒体。"""
+
+    def __post_init__(self) -> None:
+        cls = type(self).__name__
+        if not isinstance(self.kind, str):
+            raise InvalidMessageError(
+                f"{cls}.kind 必须是字符串，收到 {type(self.kind).__name__}"
+            )
+        if self.kind not in MEDIA_KINDS:
+            raise InvalidMessageError(
+                f"{cls}.kind = {self.kind!r} 非法，可选 {sorted(MEDIA_KINDS)}"
+            )
+        for name in ("url", "path", "filename", "content_type", "caption"):
+            value = getattr(self, name)
+            if not isinstance(value, str):
+                raise InvalidMessageError(
+                    f"{cls}.{name} 必须是字符串，收到 {type(value).__name__}"
+                )
+        if not isinstance(self.data, (bytes, bytearray)):
+            raise InvalidMessageError(
+                f"{cls}.data 必须是 bytes，收到 {type(self.data).__name__}"
+            )
+        if isinstance(self.data, bytearray):
+            object.__setattr__(self, "data", bytes(self.data))
+        # 三个载体全空是**非法**的（与入站相反）：入站的「知道有媒体但拿不到」
+        # 是真实降级状态，出站的「要发一个既没字节、没路径、也没 URL 的东西」
+        # 只可能是调用方写错了 —— 让它在这里就炸，比在平台 SDK 里炸清楚得多。
+        if not (self.data or self.path or self.url):
+            raise InvalidMessageError(
+                f"{cls} 必须给出 data / path / url 之一（kind={self.kind!r}）："
+                f"三者全空的媒体发不出去"
+            )
+
+    @property
+    def has_bytes(self) -> bool:
+        return bool(self.data)
+
+    def describe(self) -> str:
+        """一行摘要，进日志用。**不含完整 URL**（可能带签名参数）。"""
+        where = "bytes" if self.data else ("path" if self.path else "url")
+        return f"{self.kind}({self.content_type or '?'} via={where})"
+
+
+@dataclass(frozen=True, slots=True)
 class OutgoingMessage:
     """一条出站消息。框架分段后产出，插件负责真正发出去。
 
@@ -473,6 +564,28 @@ class OutgoingMessage:
     覆盖 ``send_voice()``，框架会优先走那条路。
     """
 
+    media: tuple[OutgoingMedia, ...] = ()
+    """要随这条消息一起发出去的媒体（图 / 音频 / 视频 / 文件）。
+
+    # 为什么是「追加在最后」而不是加在 ``text`` 后面
+
+    本类是**按位置参数**构造的（``OutgoingMessage("c", "hi")``，
+    测试与插件都这么写）。把新字段插在中间会让
+    ``OutgoingMessage("c", "hi", True)`` 的含义整体错位一格 —— 那种
+    bug 不报错，只是静默地把 ``is_group`` 读成别的东西。
+
+    # 为什么是 tuple
+
+    与 ``IncomingMessage.attachments`` 同一条理由：出站消息一旦构造就是
+    「要发出去的事实」，允许 ``append`` 会让「日志里记的」和「真正发的」
+    分叉。
+
+    # 空 tuple 的含义
+
+    「这条消息没有媒体」—— 也就是 ``message.send_text`` 的全部历史行为。
+    老插件不填它，行为一字不变（这是它能安全加进来的前提）。
+    """
+
     def __post_init__(self) -> None:
         cls = type(self).__name__
         _require_non_empty(self.channel_id, "channel_id", cls)
@@ -480,6 +593,30 @@ class OutgoingMessage:
             raise InvalidMessageError(
                 f"{cls}.text 必须是字符串，收到 {type(self.text).__name__}"
             )
+        if isinstance(self.media, (list, tuple)):
+            for item in self.media:
+                if not isinstance(item, OutgoingMedia):
+                    raise InvalidMessageError(
+                        f"{cls}.media 里只能是 OutgoingMedia，"
+                        f"收到 {type(item).__name__}"
+                    )
+            if not isinstance(self.media, tuple):
+                object.__setattr__(self, "media", tuple(self.media))
+        else:
+            raise InvalidMessageError(
+                f"{cls}.media 必须是列表或元组，收到 {type(self.media).__name__}"
+            )
+
+    # -- 便捷视图 ---------------------------------------------------------- #
+
+    @property
+    def has_media(self) -> bool:
+        """这条消息是不是带媒体。平台实现的 ``send`` 用它选分支。"""
+        return bool(self.media)
+
+    def media_of(self, kind: str) -> tuple[OutgoingMedia, ...]:
+        """取某一类媒体（按顺序）。"""
+        return tuple(m for m in self.media if m.kind == kind)
 
 
 __all__ = [
@@ -487,5 +624,6 @@ __all__ = [
     "IncomingMessage",
     "MediaAttachment",
     "MemberRole",
+    "OutgoingMedia",
     "OutgoingMessage",
 ]

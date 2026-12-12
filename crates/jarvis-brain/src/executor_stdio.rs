@@ -303,9 +303,53 @@ impl StdioExecutor {
             }
         }
     }
-}
+    /// 发一次媒体下载并等结果。
+    ///
+    /// # 为什么它和 `call_platform` 共用 `platform_pending`
+    ///
+    /// 两条链的**应答是同一个帧类型**（`PlatformResultFrame`），按
+    /// `request_id` 配对。多一张表就多一处漏清理的状态 —— 而这张表在
+    /// 连接断开时是靠 `clear()` 一次性收尾的（见 `read_loop_full` 末尾）。
+    /// 两张表意味着以后有人加第三条链时会漏掉其中一张。
+    ///
+    /// `request_id` 由调用方填（`med-` 前缀，与 `pc-` 区分开便于日志排查）。
+    pub async fn download_media(
+        &self,
+        request: jarvis_proto::MediaDownloadRequest,
+        timeout: std::time::Duration,
+    ) -> Result<jarvis_proto::PlatformResultFrame> {
+        let request_id = request.request_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut g = self.platform_pending.lock().await;
+            g.insert(request_id.clone(), tx);
+        }
 
-/// 传输层错误 → 决策部错误。
+        let send_result = self
+            .transport
+            .send(&Frame::MediaDownload(request))
+            .await;
+        if let Err(e) = send_result {
+            self.platform_pending.lock().await.remove(&request_id);
+            return Err(map_transport_err(e));
+        }
+        self.frames_out.fetch_add(1, Ordering::Relaxed);
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(frame)) => Ok(frame),
+            Ok(Err(_)) => Err(BrainError::Executor(
+                "媒体下载的连接在执行部回应前关闭".into(),
+            )),
+            Err(_) => {
+                self.platform_pending.lock().await.remove(&request_id);
+                Err(BrainError::Executor(format!(
+                    "媒体下载超时（{:.0}s）：执行部没有在时限内回应",
+                    timeout.as_secs_f64()
+                )))
+            }
+        }
+    }
+}
 ///
 /// 为什么统一映射到 `Executor`：上层对「执行部这个整体」只做一件事 ——
 /// 重连或报错给用户。把 `TransportError` 的细分暴露出去，调用方也没法做出

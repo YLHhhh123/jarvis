@@ -479,6 +479,70 @@ class TelegramAPI:
         )
         return bool(result)
 
+    async def call(
+        self, method: str, payload: Mapping[str, Any] | None = None
+    ) -> Any:
+        """**通用** Bot API 调用：``POST /bot<token>/<method>``，返回 ``result``。
+
+        # 为什么需要它
+
+        框架层（``actions.TELEGRAM_ACTIONS``）已经把平台动作翻译成
+        「Bot API 方法名 + 参数对象」。Telegram 的每个方法都是同一台
+        endpoint、同一套重试/限流/错误翻译 —— 所以适配器不需要为
+        ``sendPoll`` / ``setMessageReaction`` 各写一个方法，
+        一个通用入口就够了。这与 OneBot 的 ``call_action`` 是同一种形状。
+
+        # 为什么不直接用 ``_post``
+
+        ``_post`` 是内部实现（下划线开头）。动作通道是**外部契约**，
+        依赖私有名会在某次重构里静默断掉；这个方法是公开的薄包装，
+        语义明确（「发一个具名 Bot API 方法」）。
+
+        空 ``method`` 会立刻报错：那多半是框架映射表写错了，早炸比
+        发一个 ``/bot<token>/`` 请求（Telegram 会回 404）清楚。
+        """
+        name = (method or "").strip()
+        if not name:
+            raise ValueError("Telegram Bot API 方法名不能为空")
+        return await self._post(name, payload)
+
+    async def send_media_message(
+        self,
+        chat_id: str | int,
+        *,
+        kind: str,
+        source: str,
+        caption: str = "",
+        thread_id: int | str | None = None,
+    ) -> dict[str, Any]:
+        """``sendPhoto`` / ``sendDocument`` / ``sendVideo`` / ``sendAudio``。
+
+        ``source`` 是 **URL 或平台侧 file_id**（Telegram 两种都接受）。
+        本方法**不做 multipart 上传** —— 见 ``ILinkAdapter``/``TelegramAdapter``
+        的 ``send_media``：本地文件与字节会得到一条明确的「缺什么」错误，
+        而不是一个静默失败的上传。
+        """
+        method = {
+            "image": "sendPhoto",
+            "file": "sendDocument",
+            "video": "sendVideo",
+            "audio": "sendAudio",
+        }.get(kind)
+        if method is None:
+            raise ValueError(f"不支持的媒体类型 {kind!r}")
+        payload: dict[str, Any] = {
+            "chat_id": str(chat_id).strip(),
+            "photo" if kind == "image" else
+            ("document" if kind == "file" else
+             ("video" if kind == "video" else "audio")): source,
+        }
+        if caption:
+            payload["caption"] = caption
+        if thread_id not in (None, "", 0, "0"):
+            payload["message_thread_id"] = _int_or_zero(thread_id)
+        result = await self._post(method, payload)
+        return dict(result) if isinstance(result, Mapping) else {}
+
     async def close(self) -> None:
         """关掉自建的 session。注入的 session 不关（谁建谁关）。"""
         self._closed = True

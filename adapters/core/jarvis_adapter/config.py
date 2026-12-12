@@ -279,6 +279,54 @@ class AudioConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ActionsConfig:
+    """平台动作端点的配置（``[core.actions]``）。
+
+    # 为什么这一段必须存在
+
+    ``actions.PlatformActionHandler`` 与 ``action_server.ActionServer`` 早就写好了，
+    但**没有任何生产代码实例化它们** —— 于是适配器注册时 ``actions`` 恒为空数组，
+    执行部按「老适配器」处理、永不选中它，插件侧的 ``message.send_text`` 全部
+    落到「没有在线适配器支持该动作」。
+
+    症状极其隐蔽：注册显示在线、心跳正常、插件调用只会等到超时。
+
+    # 为什么 ``port`` 缺省是 0（不启用）
+
+    开监听端口是**运维决策**。升级框架不该悄悄多出一个对外服务。想用平台动作的
+    部署在配置里写一行：
+
+    ```toml
+    [core.actions]
+    port = 8788
+    ```
+
+    ``base_url`` 必须指向这个端口（执行部按它拼 URL）。两者对不上时最典型的
+    现象是「注册显示在线、但动作超时」，所以 ``ActionServer.describe()`` 会把
+    实际监听地址打出来。
+    """
+
+    port: int = 0
+    """监听端口。``0`` = 不启用动作端点（缺省）。"""
+
+    host: str = "127.0.0.1"
+    """监听地址。缺省只听回环 —— 执行部与适配器通常同机。"""
+
+    def __post_init__(self) -> None:
+        if self.port < 0 or self.port > 65535:
+            raise ValueError(f"core.actions.port 必须在 0..65535，收到 {self.port}")
+
+    @property
+    def enabled(self) -> bool:
+        return self.port > 0
+
+    def describe(self) -> str:
+        if not self.enabled:
+            return "动作端点未启用（core.actions.port = 0）"
+        return f"动作端点 http://{self.host}:{self.port}"
+
+
+@dataclass(frozen=True, slots=True)
 class CoreConfig:
     """框架自身的全部配置。"""
 
@@ -286,6 +334,7 @@ class CoreConfig:
     jarvis: JarvisConfig = field(default_factory=JarvisConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
+    actions: ActionsConfig = field(default_factory=ActionsConfig)
     plugin_dirs: tuple[str, ...] = ()
     """目录插件的扫描路径。相对路径按**配置文件所在目录**解析（见 load_config），
     这样把整个项目挪个位置不用改配置。"""
@@ -766,11 +815,20 @@ def load_config(
             raise ValueError(f"配置节 [adapters.{name}] 必须是表(table)")
         adapters[str(name).lower()] = dict(section)
 
+    actions_raw = core_raw.get("actions", {})
+    if not isinstance(actions_raw, Mapping):
+        raise ValueError("core.actions 必须是表(table)")
+    actions = ActionsConfig(
+        port=_as_int(actions_raw.get("port"), 0),
+        host=_as_str(actions_raw.get("host"), "127.0.0.1"),
+    )
+
     core = CoreConfig(
         behavior=behavior,
         jarvis=Jarvis,
         logging=logging_cfg,
         audio=audio,
+        actions=actions,
         plugin_dirs=plugin_dirs,
     )
     return AppConfig(core=core, adapters=adapters, source_path=config_path)
@@ -803,6 +861,7 @@ __all__ = [
     "ENV_PREFIX",
     "ENV_SEP",
     "KNOWN_TRANSPORTS",
+    "ActionsConfig",
     "AppConfig",
     "AudioConfig",
     "BrainConnection",

@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _PLUGIN_DIR = Path(__file__).resolve().parent
 # 宿主根目录：`plugin_test_support` 就在这里，要先能 import 到它。
@@ -260,7 +262,14 @@ class PluginTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def make_plugin(self, **overrides) -> "plugin_main.MonitorPlugin":
-        plugin = plugin_main.MonitorPlugin()
+        # ``MonitorPlugin.__init__`` 会 ``mkdir`` 出 ``<插件目录>/var``，
+        # 构造完再改 ``var_dir`` 已经晚了一步 —— 仓库里已经多出一个空目录。
+        # 所以构造前把 ``state_dir`` 通过环境变量指到临时目录
+        # （``plugin_config.load_config`` 的 env 覆盖优先级最高）。
+        with mock.patch.dict(
+            os.environ, {"JARVIS_PLUGIN_MONITOR_STATE_DIR": str(self.root)}
+        ):
+            plugin = plugin_main.MonitorPlugin()
         plugin.var_dir = self.root
         plugin.store = plugin_main.MonitorStore(self.root / "monitors.json")
         plugin.cfg.update(overrides)

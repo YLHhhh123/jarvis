@@ -2293,6 +2293,9 @@ mod tests {
             active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
             orch: Arc::new(orch),
             exec: None,
+            // 测试夹具不挂钩子宿主 —— 宿主能力在真实装配里由 `assemble` 造，
+            // 这里给一个空实现（它的三个动作在测试里不被调用）。
+            host_abilities: std::sync::Arc::new(crate::host_abilities::KernelHostAbilities::empty()),
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
             evolve_cfg: jarvis_brain::EvolveConfig {
                 enabled: false,

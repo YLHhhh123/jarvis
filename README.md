@@ -77,6 +77,18 @@ cargo build --release -p jarvis
 #    cmd /c "vcvars64.bat && cargo build --release --target x86_64-pc-windows-msvc"
 ```
 
+> **Windows 上请用带外 target 目录。** 本仓库的 Windows 开发与全部脚本统一把
+> `CARGO_TARGET_DIR` 指到 `target-msvc`，产物是
+> `target-msvc\debug\jarvis.exe`。`target\` 里可能残留旧平台的二进制
+> （曾经留下过一个 Linux ELF，导致 `test_brain_stdin_e2e` 的 9 条用例报
+> `WinError 193`）。跑测试前先对齐环境：
+>
+> ```powershell
+> $env:CARGO_TARGET_DIR = "A:\DSH\nexus\target-msvc"
+> # 需要 MSVC 时（否则 ring / libsqlite3-sys 的 C 依赖找不到 cl.exe）：
+> cmd /c '"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" && cargo test --workspace'
+> ```
+
 ```bash
 # 2. 写一个最小配置。只要两个必填项就能起来。
 #    复制示例配置，改成自己的路径与模型。
@@ -356,7 +368,7 @@ class MyAdapter(AdapterPlugin):
 # 全量构建
 cargo build --workspace
 
-# 全量测试：1,221 个 Rust 测试
+# 全量测试：2,206 个 Rust 测试（Windows 上先设 CARGO_TARGET_DIR 与 MSVC 环境）
 cargo test --workspace
 
 # 只测决策部的纯逻辑（不拉 rusqlite，不起子进程）
@@ -365,16 +377,22 @@ cargo test -p jarvis-brain
 # 向量内核的 C 后端一致性（需要 cc 工具链；会跑 9 组逐位对照）
 cargo test -p jarvis-cvec --features c-native
 
-# 适配器：1,239 个测试
-cd adapters/core && .venv/bin/pytest -q
+# 适配器：1,612 个测试（pytest）
+cd adapters/core && python -m pytest -q
+
+# 插件宿主：两套 unittest
+python -m unittest discover -s adapters/plugin-host-py/tests
+python -m unittest discover -s adapters/plugin-host-py/plugins -p "test_*.py"
 ```
 
 **当前状态（实测）**：
 
 | 层 | 测试数 | 结果 |
 |---|---:|---|
-| Rust（6 crate） | 1,221 | 全部通过 |
-| 适配器（Python） | 1,239 | 全部通过 |
+| Rust（6 crate） | 2,206 | 全部通过 |
+| adapters/core（pytest） | 1,612 | 全部通过 |
+| plugin-host-py 宿主 | 188 | 全部通过 |
+| plugin-host-py 插件 | 5,015 | 全部通过 |
 
 Linux / WSL 上跑测试前必须清代理，否则会出现「每次失败用例都不一样」的假故障：
 
@@ -393,6 +411,28 @@ Linux 上还有两个脚本：
 ./scripts/verify-linux.sh          # 构建 → 测试 → C 一致性 → FMA 反向对照 → 冒烟
 ./scripts/bench-linux.sh           # 启动 / doctor / 向量 / 吞吐
 ```
+
+**Windows 原生（不用 WSL）用 `scripts/verify.ps1`** —— 它把带外 target 目录和
+MSVC 环境都钉死，一条命令跑完三套测试并给汇总表：
+
+```powershell
+pwsh -File scripts/verify.ps1
+
+# 只跑 Python（不碰 Rust）
+pwsh -File scripts/verify.ps1 -SkipRust
+```
+
+三个套件是分开的，不能混在一个 `discover` 里：
+
+| 套件 | 命令 | 基线 |
+|---|---|---:|
+| Rust（6 crate） | `cargo test --workspace` | 2,206 |
+| plugin-host-py 宿主 | `python -m unittest discover -s adapters/plugin-host-py/tests` | 188 |
+| plugin-host-py 插件 | `python -m unittest discover -s adapters/plugin-host-py/plugins -p "test_*.py"` | 5,015 |
+| adapters/core | `python -m pytest adapters/core/tests` | 1,612 |
+
+后两个是不同框架（unittest vs pytest），`adapters/core` 还有自己的
+`asyncio_mode = auto` 配置，所以必须分别跑。
 
 `verify-linux.sh` 里那步「FMA 反向对照」不是多余的：用 `-march=x86-64-v3` 放开 FMA
 后，如果测试**仍然全绿**，说明「逐位一致」这个断言根本没生效。必须看到它变红，

@@ -48,6 +48,8 @@ from .message import IncomingMessage
 from .pipeline import PipelineBinder
 from .plugin import AdapterPlugin
 from .registrar import AdapterRegistrar
+from .action_server import ActionServer
+from .actions import PlatformActionHandler
 
 logger = logging.getLogger("jarvis_adapter")
 
@@ -228,6 +230,22 @@ async def _run(
         logger.error("所有插件都启动失败，退出")
         return
 
+    # ---- 平台动作端点：插件能不能「真的发消息」全看这一步 ----
+    #
+    # 顺序在这里是语义：动作端点必须在 registrar.start() **之前**起来。
+    # 注册请求里带着「本适配器支持哪些动作」，而那份清单来自 handler ——
+    # 端点没起就没有 handler，注册就会报空数组，执行部于是永不选中本进程。
+    #
+    # 反过来的症状是本项目里最贵的一个坑：注册显示在线、心跳健康、插件调用
+    # `message.send_text` 一直等到 30 秒超时，报「没有在线适配器支持该动作」。
+    actions_cfg = cfg.core.actions
+    action_registry = ActionRegistry(port=actions_cfg.port, host=actions_cfg.host)
+    started = [p for name, p in manager.loaded().items() if name in manager.started_names]
+    for plugin in started:
+        action_registry.register(plugin)
+    await action_registry.start()
+    logger.info("平台动作: %s", action_registry.describe())
+
     # 向 Nexus 报到 + 维持心跳。**放在 start_all 之后**：
     #
     # 1. 只有真的起来了的插件才该报「在线」—— 早于 start_all 注册，
@@ -237,12 +255,15 @@ async def _run(
     #
     # 用 `manager.loaded()` 的实例而不是 `loaded` 里的元组：前者只含
     # 真正 start 成功的那些（框架内部按 started 记账）。
+    #
+    # `actions=` 必须传：执行部按它决定「这个适配器能不能做某个动作」。
+    # 不传 = 空数组 = 老适配器语义 = 永不选中。
     registrar = AdapterRegistrar(
         brain,
         active_sessions=_total_active_sessions(binder),
+        actions=action_registry.actions_for if action_registry.enabled else None,
     )
-    started_plugins = [p for name, p in manager.loaded().items() if name in manager.started_names]
-    await registrar.start(started_plugins)
+    await registrar.start(started)
 
     logger.info("已就绪，等待 SIGTERM/SIGINT（已启动: %s）", manager.started_names)
     await stop_event.wait()
@@ -251,6 +272,7 @@ async def _run(
     # 先下线再停插件：反过来的话，插件已经不再处理消息、注册表却还显示
     # 在线一小会儿 —— 那一小会儿正是「发消息没人回」的窗口。
     await registrar.stop()
+    await action_registry.stop()
     await manager.stop_all()
 
 
@@ -290,6 +312,93 @@ def _rebind_emit(plugin: AdapterPlugin, manager: PluginManager, pipeline: Any) -
 
     _emit.__name__ = f"emit_{plugin.name}_pipeline"
     ctx.emit = _emit
+
+
+# --------------------------------------------------------------------------- #
+# 平台动作端点
+# --------------------------------------------------------------------------- #
+
+
+class ActionRegistry:
+    """``插件名 -> PlatformActionHandler``，并负责「本进程对外声称支持哪些动作」。
+
+    # 为什么需要一个注册表而不是「一个 handler 对全部插件」
+
+    ``PlatformActionHandler`` 绑定**一个** ``AdapterPlugin``（它要调该平台的
+    ``send``）。一个进程可能同时挂 QQ 与 Telegram，动作必须落到正确的那个。
+    ``action_server.ACTION_PATH`` 已经把 ``{adapter_id}`` 放在路径里，所以
+    「一个进程一个端口、按路径分发」是天然的形状 —— 本类就是那张表。
+
+    # ``actions`` 回调为什么按插件名查
+
+    ``AdapterRegistrar`` 的 ``actions`` 参数签名是 ``(plugin_name) -> list[str]``。
+    它只该拿到「这个插件真的能执行的动作」，不该复制 ``actions.py`` 的推导逻辑
+    （哪些是框架派生、哪些是平台额外提供，只有 ``PlatformActionHandler`` 知道）。
+    """
+
+    def __init__(self, *, port: int = 0, host: str = "127.0.0.1") -> None:
+        self._handlers: dict[str, PlatformActionHandler] = {}
+        self._host = host
+        self._port = port
+        self._server: ActionServer | None = None
+
+    def register(self, plugin: AdapterPlugin) -> PlatformActionHandler:
+        """给一个插件建 handler 并记账。重复注册覆盖（热重载）。"""
+        handler = PlatformActionHandler(plugin)
+        self._handlers[plugin.name] = handler
+        return handler
+
+    def actions_for(self, plugin_name: str) -> list[str]:
+        """某个插件支持的动作名。没有该插件 = 空（执行部永不选中）。"""
+        handler = self._handlers.get(plugin_name)
+        return handler.supported_actions() if handler is not None else []
+
+    def handler_for(self, plugin_name: str) -> PlatformActionHandler | None:
+        return self._handlers.get(plugin_name)
+
+    @property
+    def enabled(self) -> bool:
+        return self._port > 0
+
+    async def start(self) -> int:
+        """起动作端点。``port=0`` 时什么都不做并返回 0。"""
+        if not self.enabled:
+            logger.info("动作端点未启用（core.actions.port = 0），插件将无法调用平台动作")
+            return 0
+        if not self._handlers:
+            logger.warning("动作端点已配置但没有任何插件，跳过启动")
+            return 0
+        self._server = ActionServer(
+            self, adapter_id="", host=self._host, port=self._port
+        )
+        port = await self._server.start()
+        if port:
+            logger.info(
+                "动作端点已启动 %s，%d 个插件可被调用",
+                self._server.base_url,
+                len(self._handlers),
+            )
+        return port
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            server, self._server = self._server, None
+            await server.stop()
+
+    @property
+    def base_url(self) -> str:
+        return self._server.base_url if self._server is not None else ""
+
+    def describe(self) -> str:
+        if not self.enabled:
+            return "动作端点未启用（core.actions.port = 0）"
+        if self._server is None:
+            return "动作端点已配置但未启动"
+        return (
+            f"动作端点 {self._server.base_url}，"
+            f"{len(self._handlers)} 个插件 / "
+            f"{sum(len(h.supported_actions()) for h in self._handlers.values())} 项动作"
+        )
 
 
 async def async_main(args: argparse.Namespace) -> int:

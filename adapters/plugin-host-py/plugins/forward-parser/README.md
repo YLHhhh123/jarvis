@@ -1,7 +1,7 @@
 # forward-parser —— 转发聊天记录解析
 
 > 由 `astrbot_plugin_forward_parser` v2.1.0（653 行）移植。
-> 状态：**partial**。
+> 状态：**partial** —— **仍缺** `message.get_forward`（目录里没有这个动作）。
 
 ## 原插件做什么
 

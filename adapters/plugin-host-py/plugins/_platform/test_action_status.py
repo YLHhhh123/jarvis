@@ -251,10 +251,24 @@ class TestActionCatalogConsistency(unittest.TestCase):
             "框架可执行动作集与声明不一致",
         )
 
-    def test_host_actions_have_no_executor_landing(self):
-        """宿主能力**不进适配器** —— 这条钉住执行部不认它们的现状。
+    def test_host_actions_land_only_where_designed(self):
+        """宿主能力在**内核**侧回答；执行部只该落 `media.download`。
 
-        哪天执行部补上了本地处理器，这条会红，提醒把 `host_api` 的实现接上。
+        # 这条的前身与它为什么变了
+
+        协议 v4 时代这条断言的是「执行部一个宿主能力都不认」—— 那时缺口
+        就是「宿主能力没有落点」。v5 把四个动作接上了，落点是：
+
+        | 动作 | 落点 | 为什么 |
+        |---|---|---|
+        | `host.list_commands` | 内核（工具注册表） | 适配器不知道内核注册了什么 |
+        | `host.list_personas` | 内核（人格库） | 同上 |
+        | `auth.resolve_tier` | 内核（配置 / 如实报错） | 同上 |
+        | `media.download` | **执行部**（`builtin/media.rs`） | 只有它有网络 + 受约束的文件系统 |
+
+        所以判据收紧成「执行部只认 media.download」，而不是放开成「什么都行」。
+        哪天有人在执行部里塞了 `host.list_commands` 的实现，这条会红 ——
+        那意味着「谁答宿主能力」变成了两个地方，而它们会漂移。
         """
         exec_src = (HOST_DIR.parent.parent / "crates" / "jarvis-exec" / "src")
         if not exec_src.exists():  # pragma: no cover - 单独分发适配器时
@@ -265,9 +279,52 @@ class TestActionCatalogConsistency(unittest.TestCase):
         landed = {a for a in set(host_api.CATALOG) if a in blob}
         self.assertEqual(
             landed,
-            set(),
-            f"执行部出现了这些宿主能力的落点，缺口已变：{sorted(landed)}",
+            {"media.download"},
+            f"执行部只该落 media.download，实际落了：{sorted(landed)}",
         )
+
+    def test_kernel_implements_the_other_three(self):
+        """其余三个动作必须在**内核**里有实现（否则它们只是「登记过」）。
+
+        # 为什么这条要读源码
+
+        `host_api.CATALOG` 说「有这个动作」不代表有人答它。v4 时代四个动作
+        全都只有目录条目、没有实现 —— 而那正是当时 `UnsupportedHostClient`
+        必须存在的原因。现在有了实现，这条把「实现了」也钉进契约。
+        """
+        kernel_src = (
+            HOST_DIR.parent.parent / "crates" / "jarvis" / "src" / "host_abilities.rs"
+        )
+        if not kernel_src.exists():  # pragma: no cover - 单独分发适配器时
+            self.skipTest("没有 jarvis 源码")
+        blob = kernel_src.read_bytes().decode("utf-8", "replace")
+        for action in (
+            "host.list_commands",
+            "host.list_personas",
+            "auth.resolve_tier",
+        ):
+            self.assertIn(action, blob, f"内核没有实现 {action}")
+
+    def test_host_call_frame_exists_on_both_sides(self):
+        """协议 v5 的 `host_call` / `host_result` 必须两侧都有。
+
+        # 为什么这条在**插件契约**里
+
+        两侧只有一边有帧时，症状是「插件调用挂 30 秒」—— 一个看上去
+        像网络问题的现象。这条让它在测试阶段就红。
+        """
+        import frames
+        import frames_v5  # noqa: F401  - 副作用即注册
+
+        self.assertIn("host_call", frames.FRAME_TYPES)
+        self.assertIn("host_result", frames.FRAME_TYPES)
+
+        proto = HOST_DIR.parent.parent / "crates" / "jarvis-proto" / "src" / "plugin.rs"
+        if not proto.exists():  # pragma: no cover
+            self.skipTest("没有 jarvis-proto 源码")
+        blob = proto.read_bytes().decode("utf-8", "replace")
+        self.assertIn("HostCall(HostCallRequest)", blob)
+        self.assertIn("HostResult(HostResultFrame)", blob)
 
 
 class TestStatusDocSync(unittest.TestCase):

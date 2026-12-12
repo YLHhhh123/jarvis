@@ -110,6 +110,26 @@ pub struct Deps {
     pub active_turns: Arc<jarvis_brain::plugin::active_turns::ActiveTurns>,
     pub exec: Option<Arc<jarvis_brain::StdioExecutor>>,
     pub persona: jarvis_brain::persona::Persona,
+    /// 宿主能力的内核侧实现。
+    ///
+    /// # 为什么要从 `Assembled` 一路带到这里
+    ///
+    /// 它必须和**钩子宿主**住在同一个进程里：宿主发来的 `HostCall` 由
+    /// `RemoteHookHost` 的读循环处理，那个读循环需要一个
+    /// `Arc<dyn HostAbilities>`。而装配（`assemble`）是唯一一处同时看得见
+    /// 工具表、人格库路径与配置的地方 —— 所以在那里造好、跟着 `Deps` 走。
+    ///
+    /// 用法（未来/测试里起钩子宿主时）：
+    /// `crate::host_abilities::attach(&host, deps.host_abilities.clone())`。
+    ///
+    /// # 为什么现在它还没人读
+    ///
+    /// 钩子宿主在装配层还没起（`RemoteHookHost` 目前只有测试在构造）。
+    /// 这条在接通的那一刻就是它的取用处；现在它由 `assemble` 填、
+    /// 由测试的假宿主间接验证（见 `jarvis-brain/tests/py_host_abilities_e2e.rs`）。
+    #[allow(dead_code)] // 钩子宿主接通装配时的取用处
+    pub host_abilities:
+        Arc<dyn jarvis_brain::plugin::host_abilities::HostAbilities>,
     pub evolve_cfg: jarvis_brain::EvolveConfig,
     pub guard: jarvis_brain::Guard,
     pub reflector: Option<Arc<jarvis_brain::Reflector>>,
@@ -205,6 +225,7 @@ impl Deps {
             orch: a.orch,
             exec: Some(a.exec),
             persona: a.persona,
+            host_abilities: a.host_abilities,
             evolve_cfg: a.evolve_cfg,
             guard: a.guard,
             reflector: a.reflector,
@@ -2184,6 +2205,9 @@ pub(crate) mod tests {
             active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
             orch: Arc::new(orch),
             exec: None,
+            // 测试夹具不挂钩子宿主 —— 宿主能力在真实装配里由 `assemble` 造，
+            // 这里给一个空实现（它的三个动作在测试里不被调用）。
+            host_abilities: std::sync::Arc::new(crate::host_abilities::KernelHostAbilities::empty()),
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
             evolve_cfg: jarvis_brain::EvolveConfig {
                 enabled: false,
@@ -2809,6 +2833,9 @@ pub(crate) mod tests {
             active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
             orch: Arc::new(orch),
             exec: None,
+            // 测试夹具不挂钩子宿主 —— 宿主能力在真实装配里由 `assemble` 造，
+            // 这里给一个空实现（它的三个动作在测试里不被调用）。
+            host_abilities: std::sync::Arc::new(crate::host_abilities::KernelHostAbilities::empty()),
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
             evolve_cfg: jarvis_brain::EvolveConfig {
                 enabled: false,
@@ -3012,6 +3039,9 @@ pub(crate) mod tests {
             switches: base.switches.clone(),
             active_turns: base.active_turns.clone(),
             exec: base.exec.clone(),
+            // 测试夹具不挂钩子宿主 —— 宿主能力在真实装配里由 `assemble` 造，
+            // 这里给一个空实现（它的三个动作在测试里不被调用）。
+            host_abilities: std::sync::Arc::new(crate::host_abilities::KernelHostAbilities::empty()),
             persona: base.persona.clone(),
             evolve_cfg: base.evolve_cfg.clone(),
             guard: base.guard.clone(),
@@ -3133,6 +3163,9 @@ pub(crate) mod tests {
                 OrchestratorConfig::default(),
             )),
             exec: None,
+            // 测试夹具不挂钩子宿主 —— 宿主能力在真实装配里由 `assemble` 造，
+            // 这里给一个空实现（它的三个动作在测试里不被调用）。
+            host_abilities: std::sync::Arc::new(crate::host_abilities::KernelHostAbilities::empty()),
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
             evolve_cfg: jarvis_brain::EvolveConfig {
                 enabled: false,
@@ -4276,6 +4309,9 @@ pub(crate) mod tests {
             active_turns: Arc::new(jarvis_brain::plugin::active_turns::ActiveTurns::new()),
             orch: Arc::new(orch),
             exec: None,
+            // 测试夹具不挂钩子宿主 —— 宿主能力在真实装配里由 `assemble` 造，
+            // 这里给一个空实现（它的三个动作在测试里不被调用）。
+            host_abilities: std::sync::Arc::new(crate::host_abilities::KernelHostAbilities::empty()),
             persona: jarvis_brain::persona::Persona::new("我是测试人格。"),
             evolve_cfg: jarvis_brain::EvolveConfig {
                 enabled: false,

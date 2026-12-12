@@ -36,6 +36,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+// `HookResultFrame` / `ToolListResponse` 只在 `cfg(test)` 的假宿主里构造。
+// 它们留在顶层 import 是为了让 `mod tests` 的 `use super::*` 直接可见 ——
+// 测试模块里再 separate import 一遍会让「哪些是生产依赖」更难看清。
+#[allow(unused_imports)]
 use jarvis_proto::plugin::{
     HookCallRequest, HookListRequest, HookListResponse, HookOutcome, HookResultFrame, HookSpec,
     PluginFrame, PluginHello, PluginReady, ToolCallRequest, ToolListRequest, ToolListResponse,
@@ -71,6 +75,21 @@ const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// 留出 15 秒是给「执行部再回一层」的余量。
 const PLATFORM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// 等一次媒体下载的超时。
+///
+/// 比平台动作长：下载是**真的搬字节**（头像可能几百 KB，冷缓存的首字节
+/// 也可能慢）。执行部那一侧还有自己的上限（`media::DEFAULT_TIMEOUT` 30 秒
+/// 与 `MAX_MEDIA_BYTES`），这里的 20 秒是**内核愿意等多久** —— 两者分开是
+/// 有意的：执行部可能正在重试，而内核不该陪着无限等。
+const MEDIA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 宿主能力里唯一需要执行部的那个动作名。
+///
+/// 写成常量而不是在 `handle_host_call` 里写字面量：它同时出现在
+/// 分流判断与文档里，两处漂移会让「下载静默地走去问实现方」变成
+/// 一个只在运行期可见的问题。
+const MEDIA_DOWNLOAD: &str = "media.download";
+
 /// 一个远程钩子 / 工具宿主。
 pub struct RemoteHookHost {
     /// 传输层。`Arc` 是因为读循环也要用。
@@ -104,6 +123,27 @@ pub struct RemoteHookHost {
     /// 用 `Arc<Mutex<..>>` 而不是裸 `Mutex`：读循环是 `tokio::spawn` 出去的
     /// 独立 task，它需要**共享**同一份句柄。裸 `Mutex` 没法跨 task 借用。
     exec: Arc<tokio::sync::Mutex<Option<Arc<crate::executor_stdio::StdioExecutor>>>>,
+    /// 宿主能力的实现（可选）。
+    ///
+    /// # 为什么和 `exec` 一样是 `Option`
+    ///
+    /// 绝大多数测试与「只挂钩子」的部署不需要它。`None` 时宿主发来的
+    /// `HostCall` 会拿到一条明确的 `ok=false`（「内核没有接宿主能力」），
+    /// 而不是静默 —— 静默会让插件等到超时，报出与真实原因无关的错。
+    ///
+    /// # 为什么不用 `Arc<Mutex<..>>`
+    ///
+    /// 与 `exec` 不同：宿主能力是**装配期定死**的（`ToolRegistry` /
+    /// 人格库 / 配置在 `attach_*` 之后不会再换实现）。用一个只写一次的
+    /// `OnceLock` 更准确地表达这一点，也让读循环省掉一次每帧的
+    /// `lock().await`。
+    ///
+    /// 外面的 `Arc` 只是为了让它能进 `tokio::spawn`（读循环是独立 task，
+    /// 需要一个活到任务结束的句柄）。`OnceLock` 内部写入同步，所以
+    /// 多个 `attach_host_abilities` 并发调用仍然是安全的。
+    host_abilities: Arc<
+        std::sync::OnceLock<Arc<dyn crate::plugin::host_abilities::HostAbilities>>,
+    >,
 }
 
 impl std::fmt::Debug for RemoteHookHost {
@@ -218,6 +258,7 @@ impl RemoteHookHost {
             tools: Vec::new(),
             host_id: ready.host_id,
             exec: Arc::new(tokio::sync::Mutex::new(None)),
+            host_abilities: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -234,6 +275,176 @@ impl RemoteHookHost {
     /// 有没有接执行部（诊断用）。
     pub async fn has_executor(&self) -> bool {
         self.exec.lock().await.is_some()
+    }
+
+    /// 接上宿主能力的实现：宿主发来的 `HostCall` 会**在本进程内**处理。
+    ///
+    /// # 为什么这里不做「先到先得」之外的任何检查
+    ///
+    /// 重复设置是装配逻辑的 bug（两个地方各初始化了一份），但**报错会让
+    /// 服务起不来**，而后果只是「用第一份」。所以第二次设置被忽略并记一条
+    /// warn —— 与 `register` 里「id 重复替换」那条取舍一致：
+    /// 让进程跑起来、把异常状态留下痕迹，而不是把它变成一个启动失败。
+    ///
+    /// # 为什么必须能在这之前就返回
+    ///
+    /// 三个数据源（工具表 / 人格库 / 配置）在 `jarvis serve` 的装配阶段
+    /// 都已经就绪，调用方拿到 `RemoteHookHost` 之后立刻调它即可。
+    /// 读循环里那一帧只会在插件真的调宿主能力时出现，而那时装配早已完成。
+    pub fn attach_host_abilities(
+        &self,
+        abilities: Arc<dyn crate::plugin::host_abilities::HostAbilities>,
+    ) {
+        if self.host_abilities.set(abilities).is_err() {
+            tracing::warn!(
+                host = %self.host_id,
+                "宿主能力实现被重复设置，保留第一份（第二次的会被忽略）"
+            );
+        }
+    }
+
+    /// 有没有接宿主能力（诊断用）。
+    pub fn has_host_abilities(&self) -> bool {
+        self.host_abilities.get().is_some()
+    }
+
+    /// 直接跑一次宿主能力调用（**测试用**）。
+    ///
+    /// # 为什么不走帧
+    ///
+    /// 这一条要验的是「实现方接到了什么」，而走帧会多出一层
+    /// 「帧有没有被读循环取走」的时序。测试要么轮询、要么等超时，
+    /// 两种都在掩盖被测对象之外的东西。
+    ///
+    /// 生产代码不该用它 —— 正常路径是宿主发 `HostCall`，读循环调
+    /// [`Self::handle_host_call`]。
+    #[cfg(test)]
+    pub(crate) async fn call_for_test(
+        &self,
+        action: &str,
+        params: serde_json::Value,
+    ) -> jarvis_proto::HostResultFrame {
+        Self::handle_host_call(
+            &self.host_abilities,
+            Arc::clone(&self.exec),
+            jarvis_proto::HostCallRequest {
+                request_id: "test".into(),
+                action: action.to_string(),
+                params,
+            },
+        )
+        .await
+    }
+
+    /// 处理一次宿主能力调用，**永远返回一个可回给宿主的帧**。
+    ///
+    /// # 三条失败路径都必须回帧
+    ///
+    /// 宿主的等待表按 `request_id` 收 `HostResult`。这里返回错误而不回帧，
+    /// 宿主会等到超时并报「等了 N 秒」—— 一个与真实原因无关的错。
+    /// 所以「没接实现」「实现报错」「动作不认识」全部组装成 `ok=false`。
+    ///
+    /// # `media.download` 为什么在这里被转给执行部
+    ///
+    /// 四个宿主能力里只有它要网络与文件系统。`HostAbilities` 的实现方
+    /// （`jarvis` 的装配层）已经持有执行部句柄了，但让**每一帧**都多走一次
+    /// 「问实现方要执行部」是没必要的间接 —— 读循环手上本来就有 `exec`。
+    /// 所以这个动作在读到时就分流，实现方永远看不到它。
+    async fn handle_host_call(
+        abilities: &std::sync::OnceLock<
+            Arc<dyn crate::plugin::host_abilities::HostAbilities>,
+        >,
+        exec: Arc<tokio::sync::Mutex<Option<Arc<crate::executor_stdio::StdioExecutor>>>>,
+        call: jarvis_proto::HostCallRequest,
+    ) -> jarvis_proto::HostResultFrame {
+        let action = call.action.trim();
+
+        // ---- `media.download`：转给执行部 ----
+        if action == MEDIA_DOWNLOAD {
+            return Self::forward_media_download(exec, call).await;
+        }
+
+        // ---- 其余三个：问本进程的实现 ----
+        let Some(abilities) = abilities.get() else {
+            return jarvis_proto::HostResultFrame::failed(
+                call.request_id,
+                format!(
+                    "决策部没有接宿主能力实现（`attach_host_abilities` 未调用），\
+                     动作 {action} 无处可问。这是装配问题，不是插件问题。"
+                ),
+            );
+        };
+
+        let outcome = abilities.call(action, &call.params).await;
+        jarvis_proto::HostResultFrame {
+            request_id: call.request_id,
+            ok: outcome.ok,
+            result: outcome.result,
+            error: outcome.error,
+        }
+    }
+
+    /// `media.download`：宿主能力里唯一需要执行部的一个。
+    ///
+    /// # 为什么失败一律收敛成 `ok=false`
+    ///
+    /// 与 [`Self::forward_platform_call`] 同因：宿主的等待表按 `request_id`
+    /// 收结果。不回帧 = 让插件白等 30 秒。
+    async fn forward_media_download(
+        exec: Arc<tokio::sync::Mutex<Option<Arc<crate::executor_stdio::StdioExecutor>>>>,
+        call: jarvis_proto::HostCallRequest,
+    ) -> jarvis_proto::HostResultFrame {
+        let url = call
+            .params
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let target_path = call
+            .params
+            .get("target_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if url.is_empty() || target_path.is_empty() {
+            return jarvis_proto::HostResultFrame::failed(
+                call.request_id,
+                "media.download 需要 url 与 target_path 两个非空参数".to_string(),
+            );
+        }
+
+        let executor = {
+            let guard = exec.lock().await;
+            guard.as_ref().cloned()
+        };
+        let Some(executor) = executor else {
+            return jarvis_proto::HostResultFrame::failed(
+                call.request_id,
+                "决策部没有接执行部，media.download 无处可去（宿主需要在 `attach_executor` 之后才可用）"
+                    .to_string(),
+            );
+        };
+
+        let request = jarvis_proto::MediaDownloadRequest {
+            request_id: call.request_id.clone(),
+            url,
+            target_path,
+        };
+        match executor.download_media(request, MEDIA_TIMEOUT).await {
+            Ok(frame) => jarvis_proto::HostResultFrame {
+                request_id: frame.request_id,
+                ok: frame.ok,
+                result: frame.result,
+                error: frame.error,
+            },
+            Err(e) => jarvis_proto::HostResultFrame::failed(
+                call.request_id,
+                format!("转给执行部失败：{e}"),
+            ),
+        }
     }
 
     /// 把一次平台动作转给执行部，永远返回一个可回给宿主的帧。
@@ -283,6 +494,9 @@ impl RemoteHookHost {
         let death_reason = Arc::clone(&self.death_reason);
         let exec = Arc::clone(&self.exec);
         let send_back = Arc::clone(&self.transport);
+        // 宿主能力的实现是只写一次的 `OnceLock`，读循环需要一个能活到
+        // 任务结束的句柄 —— 所以槽本身在 `Arc` 里（见字段文档）。
+        let abilities = Arc::clone(&self.host_abilities);
 
         tokio::spawn(async move {
             loop {
@@ -302,6 +516,34 @@ impl RemoteHookHost {
                             tokio::spawn(async move {
                                 let result = Self::forward_platform_call(exec_slot, call).await;
                                 let _ = back.send(&PluginFrame::PlatformResult(result)).await;
+                            });
+                            continue;
+                        }
+                        // ---- 宿主能力：宿主 → **我们**（这一层就是终点）----
+                        //
+                        // # 为什么不转给执行部
+                        //
+                        // `host.list_commands` 问的是「内核注册了哪些工具」，
+                        // 适配器与执行部都不知道这个答案。转手只会得到一条
+                        // 与真实原因无关的错。唯一的例外是 `media.download`
+                        // （要网络与文件系统），它由 `handle_host_call` 内部
+                        // 自己转 —— 分叉在那一处，读循环只看得到「处理完了」。
+                        //
+                        // # 为什么也 spawn
+                        //
+                        // 与平台动作同因：`media.download` 可能真要下载几秒，
+                        // 在读循环里 await 会把整条钩子/工具通路堵住。
+                        // 另外三个动作是内存查询（微秒级），但**不做区分**是
+                        // 有意的：区分意味着以后有人加一个慢动作时会漏掉这一层。
+                        if let PluginFrame::HostCall(call) = &frame {
+                            let abilities = Arc::clone(&abilities);
+                            let exec_slot = Arc::clone(&exec);
+                            let back = Arc::clone(&send_back);
+                            let call = call.clone();
+                            tokio::spawn(async move {
+                                let result =
+                                    Self::handle_host_call(&abilities, exec_slot, call).await;
+                                let _ = back.send(&PluginFrame::HostResult(result)).await;
                             });
                             continue;
                         }
@@ -967,6 +1209,39 @@ pub mod test_support {
                 .iter()
                 .filter(|f| matches!(f, PluginFrame::HookCall(c) if c.hook == hook))
                 .count()
+        }
+
+        /// 往「宿主 → 决策部」这条流里塞一帧。
+        ///
+        /// # 为什么需要它
+        ///
+        /// v5 的宿主能力是**宿主主动发起**的，测试必须能模拟「宿主忽然发了
+        /// 一个 HostCall」。`handshake` 队列在握手期就被取空了，之后
+        /// `replies` 是唯一入口 —— 而它原本只由 `send` 填。
+        pub fn push_to_recv(&self, frame: PluginFrame) {
+            self.inner.lock().unwrap().replies.push(frame);
+        }
+
+        /// 等一个满足条件的出站帧（最多等 `limit` 轮，每轮 10ms）。
+        ///
+        /// # 为什么是 **async** 且用 `tokio::time::sleep`
+        ///
+        /// `#[tokio::test]` 默认是**单线程**运行时。用 `std::thread::sleep`
+        /// 等结果会把那唯一的线程睡死，于是读循环那个 `tokio::spawn` 出去的
+        /// task 永远不会被轮询 —— 测试必然超时，而超时的原因与被测代码无关。
+        /// 这是踩过的坑，写在这里免得下一个人重犯。
+        pub async fn wait_for(
+            &self,
+            limit: usize,
+            mut pick: impl FnMut(&PluginFrame) -> bool,
+        ) -> Option<PluginFrame> {
+            for _ in 0..limit {
+                if let Some(f) = self.sent().into_iter().find(|f| pick(f)) {
+                    return Some(f);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            None
         }
     }
 
@@ -1998,5 +2273,285 @@ mod tests {
         };
         assert!(host_dbg.contains("RemoteHookHost"), "{host_dbg}");
         assert!(host_dbg.contains("hooks: 1"), "{host_dbg}");
+    }
+
+    // ===== 宿主能力（v5）=====
+
+    /// 一个最小的 `HostAbilities` 假件：认识两个动作，其余报错。
+    ///
+    /// # 为什么不用真的 `KernelHostAbilities`
+    ///
+    /// 那个住在 `jarvis` crate 里（装配层），`jarvis-brain` 依赖不到它。
+    /// 而且这一组测试要验的是**读循环的分发**（`HostCall` 有没有本地处理、
+    /// 结果有没有按 `request_id` 回去），与「谁答的」无关。
+    struct StubAbilities {
+        /// 记录收到的 (action, params)，断言「参数原样到了实现方」。
+        seen: StdMutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    impl StubAbilities {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                seen: StdMutex::new(Vec::new()),
+            })
+        }
+        fn seen(&self) -> Vec<(String, serde_json::Value)> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::plugin::host_abilities::HostAbilities for StubAbilities {
+        async fn call(
+            &self,
+            action: &str,
+            params: &serde_json::Value,
+        ) -> crate::plugin::host_abilities::HostAbilityOutcome {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((action.to_string(), params.clone()));
+            use crate::plugin::host_abilities::HostAbilityOutcome;
+            match action {
+                "host.list_commands" => HostAbilityOutcome::ok(serde_json::json!({
+                    "commands": [{"name": "run_command"}],
+                    "count": 1,
+                })),
+                "host.list_personas" => HostAbilityOutcome::ok(serde_json::json!({
+                    "personas": [],
+                    "count": 0,
+                })),
+                "auth.resolve_tier" => {
+                    HostAbilityOutcome::failed("Jarvis 没有权限分级系统")
+                }
+                other => HostAbilityOutcome::failed(format!("不认识 {other}")),
+            }
+        }
+
+        fn known_actions(&self) -> &'static [&'static str] {
+            &["host.list_commands", "host.list_personas", "auth.resolve_tier"]
+        }
+    }
+
+    /// 造一个接了宿主能力的剧本宿主。
+    async fn host_with_abilities(
+        abilities: Arc<dyn crate::plugin::host_abilities::HostAbilities>,
+    ) -> (
+        Arc<crate::plugin::remote_hooks::test_support::ScriptedHost>,
+        Arc<RemoteHookHost>,
+    ) {
+        use crate::plugin::remote_hooks::test_support::{scripted_host, Script};
+        let (t, host) = scripted_host(&[], Script::Always(HookOutcome::Continue)).await;
+        host.attach_host_abilities(abilities);
+        (t, host)
+    }
+
+    /// **`HostCall` 在内核本地处理，结果按 `request_id` 回给宿主。**
+    ///
+    /// 这是 v5 的主链：宿主发 `HostCall` → 读循环 → 实现方 → `HostResult`。
+    #[tokio::test]
+    async fn host_call_is_handled_locally_and_answered() {
+        let stub = StubAbilities::new();
+        let (t, host) = host_with_abilities(stub.clone()).await;
+
+        // 宿主侧：发一帧
+        t.push_to_recv(PluginFrame::HostCall(jarvis_proto::HostCallRequest {
+            request_id: "hc-1".into(),
+            action: "host.list_commands".into(),
+            params: serde_json::json!({}),
+        }));
+
+        // 决策部侧：应当回一帧 HostResult
+        let frame = t
+            .wait_for(100, |f| matches!(f, PluginFrame::HostResult(_)))
+            .await
+            .expect("应当收到 HostResult");
+
+        match frame {
+            PluginFrame::HostResult(r) => {
+                assert_eq!(r.request_id, "hc-1", "request_id 必须原样带回");
+                assert!(r.ok, "{}", r.error);
+                assert_eq!(r.result["count"], 1);
+                assert_eq!(r.result["commands"][0]["name"], "run_command");
+            }
+            other => panic!("期望 HostResult，实际 {other:?}"),
+        }
+
+        // 实现方真的被调到了，且动作名正确
+        assert_eq!(stub.seen().len(), 1);
+        assert_eq!(stub.seen()[0].0, "host.list_commands");
+        // 宿主活着（一帧失败不该把它搞死）
+        assert!(!host.is_dead());
+    }
+
+    /// 参数原样传到实现方（`auth.resolve_tier` 要读 `user_id`）。
+    #[tokio::test]
+    async fn host_call_passes_params_through() {
+        let stub = StubAbilities::new();
+        let (t, _host) = host_with_abilities(stub.clone()).await;
+
+        t.push_to_recv(PluginFrame::HostCall(jarvis_proto::HostCallRequest {
+            request_id: "hc-p".into(),
+            action: "auth.resolve_tier".into(),
+            params: serde_json::json!({"user_id": "10086"}),
+        }));
+
+        let _ = t
+            .wait_for(100, |f| matches!(f, PluginFrame::HostResult(_)))
+            .await
+            .expect("应当收到 HostResult");
+
+        let seen = stub.seen();
+        assert_eq!(seen[0].0, "auth.resolve_tier");
+        assert_eq!(seen[0].1["user_id"], "10086", "参数要原样到实现方");
+    }
+
+    /// **实现方报错 → `ok=false` 且原因原样过去**（不能被吞成超时）。
+    #[tokio::test]
+    async fn host_call_failure_carries_reason() {
+        let (t, _host) = host_with_abilities(StubAbilities::new()).await;
+
+        t.push_to_recv(PluginFrame::HostCall(jarvis_proto::HostCallRequest {
+            request_id: "hc-f".into(),
+            action: "auth.resolve_tier".into(),
+            params: serde_json::json!({"user_id": "u"}),
+        }));
+
+        let frame = t
+            .wait_for(100, |f| matches!(f, PluginFrame::HostResult(_)))
+            .await
+            .expect("失败也要回帧 —— 不回帧会让宿主等到超时");
+
+        match frame {
+            PluginFrame::HostResult(r) => {
+                assert!(!r.ok);
+                assert!(
+                    r.error.contains("没有权限分级系统"),
+                    "原因要原样过去: {}",
+                    r.error
+                );
+                assert!(r.result.is_null(), "失败不该带结果");
+            }
+            other => panic!("期望 HostResult，实际 {other:?}"),
+        }
+    }
+
+    /// **没有接实现时给明确原因，而不是静默。**
+    ///
+    /// 「只挂钩子、没接宿主能力」是一个必然发生的部署组合。
+    #[tokio::test]
+    async fn host_call_without_abilities_reports_clear_error() {
+        use crate::plugin::remote_hooks::test_support::{scripted_host, Script};
+        let (t, host) = scripted_host(&[], Script::Always(HookOutcome::Continue)).await;
+        assert!(!host.has_host_abilities(), "默认不该有实现");
+
+        t.push_to_recv(PluginFrame::HostCall(jarvis_proto::HostCallRequest {
+            request_id: "hc-none".into(),
+            action: "host.list_commands".into(),
+            params: serde_json::Value::Null,
+        }));
+
+        let frame = t
+            .wait_for(100, |f| matches!(f, PluginFrame::HostResult(_)))
+            .await
+            .expect("应当收到 HostResult");
+
+        match frame {
+            PluginFrame::HostResult(r) => {
+                assert!(!r.ok);
+                assert_eq!(r.request_id, "hc-none");
+                assert!(
+                    r.error.contains("attach_host_abilities"),
+                    "要指出是装配问题: {}",
+                    r.error
+                );
+            }
+            other => panic!("期望 HostResult，实际 {other:?}"),
+        }
+    }
+
+    /// `attach_host_abilities` 只认第一次（第二次被忽略，不报错、不 panic）。
+    #[tokio::test]
+    async fn duplicate_attach_keeps_first() {
+        let first = StubAbilities::new();
+        let (_t, host) = host_with_abilities(first.clone()).await;
+        assert!(host.has_host_abilities());
+
+        // 第二次设置不该 panic，也不该换掉已经生效的那份。
+        let second = StubAbilities::new();
+        host.attach_host_abilities(second.clone());
+        assert!(second.seen().is_empty());
+
+        let out = host
+            .call_for_test("host.list_commands", serde_json::json!({}))
+            .await;
+        assert!(out.ok);
+        assert_eq!(first.seen().len(), 1, "第一份仍然是生效的实现");
+        assert!(second.seen().is_empty());
+    }
+
+    /// **`media.download` 在读循环里被分流给执行部**，实现方看不到它。
+    ///
+    /// 这条守的是「四个动作里只有一个需要执行部」这个分叉：
+    /// 如果分流漏了，`media.download` 会走到 `HostAbilities::call` 并得到
+    /// 一条「内核不认识这个动作」—— 而它的真实原因是「执行部没接」。
+    #[tokio::test]
+    async fn media_download_is_routed_to_executor_not_abilities() {
+        let stub = StubAbilities::new();
+        let (t, _host) = host_with_abilities(stub.clone()).await;
+
+        t.push_to_recv(PluginFrame::HostCall(jarvis_proto::HostCallRequest {
+            request_id: "hc-media".into(),
+            action: "media.download".into(),
+            params: serde_json::json!({"url": "http://x/a.png", "target_path": "a.png"}),
+        }));
+
+        let frame = t
+            .wait_for(100, |f| matches!(f, PluginFrame::HostResult(_)))
+            .await
+            .expect("应当收到 HostResult");
+
+        match frame {
+            PluginFrame::HostResult(r) => {
+                assert!(!r.ok);
+                // 没有执行部 —— 那条错误只可能来自 `forward_media_download`
+                assert!(
+                    r.error.contains("执行部"),
+                    "应当报「没有执行部」，而不是「不认识这个动作」: {}",
+                    r.error
+                );
+            }
+            other => panic!("期望 HostResult，实际 {other:?}"),
+        }
+        assert!(
+            stub.seen().is_empty(),
+            "media.download 不该到达实现方: {:?}",
+            stub.seen()
+        );
+    }
+
+    /// `media.download` 缺参数 → 明确报错，且**不去问执行部**。
+    #[tokio::test]
+    async fn media_download_validates_params_before_executor() {
+        let (t, _host) = host_with_abilities(StubAbilities::new()).await;
+
+        t.push_to_recv(PluginFrame::HostCall(jarvis_proto::HostCallRequest {
+            request_id: "hc-media2".into(),
+            action: "media.download".into(),
+            params: serde_json::json!({"url": "http://x/a.png"}),
+        }));
+
+        let frame = t
+            .wait_for(100, |f| matches!(f, PluginFrame::HostResult(_)))
+            .await
+            .expect("应当收到 HostResult");
+
+        match frame {
+            PluginFrame::HostResult(r) => {
+                assert!(!r.ok);
+                assert!(r.error.contains("target_path"), "{}", r.error);
+            }
+            other => panic!("期望 HostResult，实际 {other:?}"),
+        }
     }
 }

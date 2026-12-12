@@ -2,8 +2,17 @@
 
 `/艾特全体 [消息]` —— 管理员可用，30 秒群级冷却。
 
-**状态：`partial`** —— 权限判定、平台差异表、冷却、消息构造全部实现并测试；
-「真 @ 段」与「纯文本降级」两个出口都依赖平台动作。
+**状态：`partial`** —— 平台部分**已实现**，问题出在接线。
+
+**原缺什么**：`qq.send_group_at_all` 与 `message.send_text` 都无处可调。
+**现在**：两个动作都已实现。`qq.send_group_at_all` 被翻译成 OneBot 的
+`send_group_msg` + `{"type":"at","data":{"qq":"all"}}`；实测 `at_all_members`
+真的走到它并返回 `at_mention=true`。
+
+**仍缺**：宿主 `session_id` 为空 → 真实部署选路失败（P0-1）。
+
+平台差异仍是数据表（`PLATFORMS_WITH_AT_SEGMENT`）：不支持 at 段的平台走
+`message.send_text` 纯文本降级并明确告知用户收不到提醒。
 
 ## 原插件做什么
 

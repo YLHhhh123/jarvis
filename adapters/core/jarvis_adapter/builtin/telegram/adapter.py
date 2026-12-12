@@ -49,7 +49,7 @@ import hmac
 import logging
 from typing import Any, Mapping
 
-from jarvis_adapter.message import OutgoingMessage
+from jarvis_adapter.message import OutgoingMedia, OutgoingMessage
 from jarvis_adapter.plugin import AdapterPlugin
 
 from .api import (
@@ -75,6 +75,48 @@ STOP_GRACE_SECONDS = 3.0
 MODE_POLLING = "polling"
 MODE_WEBHOOK = "webhook"
 VALID_MODES = frozenset({MODE_POLLING, MODE_WEBHOOK})
+
+
+def _telegram_media_source(item: OutgoingMedia) -> str:
+    """把一条出站媒体转成 Telegram 能接受的「来源」。
+
+    Telegram 的 ``sendPhoto`` / ``sendDocument`` 接受两种**字符串**来源：
+    一个 http(s) URL，或一个 ``file_id``（之前上传过的文件的句柄）。
+
+    三种载体在这里的处理：
+
+    - ``url`` → 原样交出去（最常见）。
+    - ``path`` / ``data`` → **明确报错**，而不是当成 file_id 或路径发出去。
+
+    # 为什么本地路径与字节要报错
+
+    Telegram 不接受「服务器本地路径」——它取不到我们磁盘上的文件。
+    要发本地文件必须 multipart 上传，而本适配器的请求层只发 JSON
+    （见 ``supports_media`` 的注释）。把本地路径当 file_id 发出去，
+    Telegram 会回 ``wrong file identifier/HTTP URL specified`` ——
+    那条错误完全指不到「你以为它会上传」这个真实原因。
+
+    所以这里直接说清楚：缺 multipart 上传，插件该先把文件放到一个
+    URL 上，或者降级成发链接。
+    """
+    if item.data or item.path:
+        from jarvis_adapter.actions import PlatformCapabilityMissing
+
+        where = "原始字节" if item.data else f"本地路径 {item.path!r}"
+        raise PlatformCapabilityMissing(
+            "message.send_image" if item.kind == "image" else "message.send_file",
+            platform="telegram",
+            missing=(
+                f"Telegram 适配器不支持发送{where}：Bot API 需要 multipart 上传，"
+                f"而本适配器的请求层只发 JSON（限流/429/错误翻译都在那一层，"
+                f"加一条 multipart 分支会让三段逻辑各多一套）"
+            ),
+            hint=(
+                "插件该怎么降级：先用 media.download 的反向（把文件放到可访问的 URL）"
+                "或直接发 message.send_text 带链接。URL 载体与 file_id 载体是支持的。"
+            ),
+        )
+    return item.url
 
 
 #: ``webhook_port`` 未配置时的默认端口。
@@ -502,6 +544,74 @@ class TelegramAdapter(AdapterPlugin):
             len(msg.text),
             result.get("message_id", "-"),
         )
+
+    # ------------------------------------------------------------------ #
+    # 出站媒体（图片 / 文件）
+    # ------------------------------------------------------------------ #
+
+    @property
+    def supports_media(self) -> bool:
+        """Telegram 能发出站媒体，**但只支持 URL / file_id 载体**。
+
+        # 为什么本地文件与原始字节不支持
+
+        这两条要走 ``multipart/form-data`` 上传（``sendPhoto`` 的
+        ``photo=<file>`` 形态）。本适配器的请求层（``TelegramAPI._post``）
+        只发 JSON —— 它是限流、429 重试、错误翻译的唯一入口，加一条
+        multipart 分支会让那三段逻辑各多一套。
+
+        **说清楚不支持的理由，比偷偷发一条没有图的消息好。**
+        调用方拿到的是 ``PlatformCapabilityMissing``，里面直接写「先把媒体
+        传到某个 URL / 用 file_id，或降级成发链接」。``media.download``
+        反过来可以把远端地址落到本地 —— 但 Telegram 这一侧要的是上传，
+        方向相反，别混。
+        """
+        return True
+
+    async def send_media(self, msg: OutgoingMessage) -> None:
+        """按媒体类型选 ``sendPhoto`` / ``sendDocument`` / … 发出去。"""
+        api = self._api
+        if api is None:
+            raise RuntimeError("Telegram 适配器未启动或已停止，无法发送")
+
+        if not msg.media:
+            raise ValueError("send_media 收到不含媒体的 OutgoingMessage")
+
+        chat_id, thread_id = parse_channel_id(msg.channel_id)
+        if not chat_id:
+            raise ValueError(f"OutgoingMessage.channel_id 非法: {msg.channel_id!r}")
+
+        for item in msg.media:
+            source = _telegram_media_source(item)
+            await api.send_media_message(
+                chat_id,
+                kind=item.kind,
+                source=source,
+                caption=item.caption or msg.text,
+                thread_id=thread_id,
+            )
+        self.ctx.logger.debug(
+            "已发送媒体 chat=%s thread=%s 条数=%d",
+            chat_id,
+            thread_id or "-",
+            len(msg.media),
+        )
+
+    # ------------------------------------------------------------------ #
+    # 平台原生 action
+    # ------------------------------------------------------------------ #
+
+    async def call_action(self, name: str, params: Any) -> Any:
+        """把框架翻译好的 Bot API 方法发出去。
+
+        与 QQ 那边同一条理由：Telegram 的所有方法共用一个 endpoint 与一套
+        重试/限流逻辑，所以「具名方法 + 参数对象」是通用的，
+        不需要为每个方法各写一个适配器方法。
+        """
+        api = self._api
+        if api is None:
+            raise RuntimeError("Telegram 适配器未启动或已停止，无法调用平台 action")
+        return await api.call(str(name), dict(params or {}))
 
     # ------------------------------------------------------------------ #
     # 停止

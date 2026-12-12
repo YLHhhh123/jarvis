@@ -49,28 +49,114 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def _find_brain_bin() -> Path | None:
+#: 本仓库约定的带外构建目录。README / scripts 统一把 ``CARGO_TARGET_DIR``
+#: 指到这里，所以默认产物在 ``target-msvc/debug/jarvis.exe`` 而**不是**
+#: ``target/debug/jarvis``。
+_DEFAULT_TARGET_DIR = "target-msvc"
+
+
+def _candidate_roots() -> list[Path]:
+    """按优先级列出可能的 cargo 产物根目录。
+
+    ``CARGO_TARGET_DIR`` 排第一：仓库用带外 target 目录时，唯一正确的产物
+    就在那儿。之后才是 ``target``／``target-msvc`` 这些约定俗成的名字。
+    """
+    roots: list[Path] = []
+    env_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        roots.append(p if p.is_absolute() else _repo_root() / p)
+    roots.append(_repo_root() / _DEFAULT_TARGET_DIR)
+    roots.append(_repo_root() / "target")
+    return roots
+
+
+def _is_windows_host() -> bool:
+    return sys.platform.startswith("win")
+
+
+def _reject_reason(path: Path) -> str | None:
+    """返回「这个文件为什么不能用」，能用就返回 ``None``。
+
+    为什么要在 **跑测试之前** 校验：``target/debug/jarvis`` 里曾遗留一个
+    Linux ELF，路径名对、文件也在，只有启动瞬间才炸成
+    ``WinError 193 %1 不是有效的 Win32 应用程序``。把它当「找到」会让 9 条
+    用例集体失败，而且报错指向断言而非环境。这里前移到发现阶段，直接跳过
+    并说明原因。
+    """
+    try:
+        head = path.read_bytes()[:4]
+    except OSError as exc:  # 读不了也算不可用
+        return f"无法读取文件头: {exc}"
+
+    if _is_windows_host():
+        if head[:2] != b"MZ":
+            shown = " ".join(f"{b:02x}" for b in head)
+            hint = "（这是 Linux ELF）" if head == b"\x7fELF" else ""
+            return f"不是 Windows PE 可执行文件{hint}，文件头 = {shown}"
+    else:
+        if not (head == b"\x7fELF" or head[:2] == b"#!" or head[:4] == b"\xcf\xfa\xed\xfe"):
+            shown = " ".join(f"{b:02x}" for b in head)
+            return f"不是可执行的 Linux 二进制，文件头 = {shown}"
+    return None
+
+
+def _find_brain_bin() -> tuple[Path | None, str]:
+    """找可用的 ``jarvis``，返回 ``(路径或 None, 跳过原因)``。
+
+    顺序：``JARVIS_BIN`` → ``CARGO_TARGET_DIR``/``target-msvc``/``target``
+    下的 debug、release → ``PATH``。同名候选若格式不对（比如 Windows 上
+    的遗留 ELF）会被**跳过并继续找下一个**，而不是当成找到了。
+    """
+    notes: list[str] = []
+
     explicit = os.environ.get("JARVIS_BIN", "").strip()
     if explicit:
         p = Path(explicit)
-        return p if p.is_file() else None
+        if not p.is_file():
+            return None, f"JARVIS_BIN={explicit} 指向的文件不存在"
+        bad = _reject_reason(p)
+        if bad:
+            return None, f"JARVIS_BIN={explicit} 不可用：{bad}"
+        return p, ""
 
-    for rel in ("target/debug/jarvis", "target/release/jarvis"):
-        p = _repo_root() / rel
-        if p.is_file():
-            return p
-        if sys.platform.startswith("win") and p.with_suffix(".exe").is_file():
-            return p.with_suffix(".exe")
+    for root in _candidate_roots():
+        for profile in ("debug", "release"):
+            base = root / profile / "jarvis"
+            names = [base.with_suffix(".exe"), base] if _is_windows_host() else [base]
+            for cand in names:
+                if not cand.is_file():
+                    continue
+                bad = _reject_reason(cand)
+                if bad:
+                    notes.append(f"{cand} → {bad}")
+                    continue
+                return cand, ""
 
     found = shutil.which("jarvis")
-    return Path(found) if found else None
+    if found:
+        bad = _reject_reason(Path(found))
+        if not bad:
+            return Path(found), ""
+        notes.append(f"PATH 里的 {found} → {bad}")
+
+    reason = (
+        "没有可用的 jarvis 二进制，这 9 条端到端用例需要真的起 "
+        "`jarvis brain --serve-stdin` 才能验证。请先构建到带外 target 目录：\n"
+        "    $env:CARGO_TARGET_DIR=\"A:\\DSH\\nexus\\target-msvc\"\n"
+        "    cargo build -p jarvis\n"
+        "产物应为 target-msvc\\debug\\jarvis.exe（或用 JARVIS_BIN 显式指定）。"
+    )
+    if notes:
+        reason += "\n已排除的候选：\n  - " + "\n  - ".join(notes)
+    return None, reason
 
 
-BRAIN_BIN = _find_brain_bin()
+BRAIN_BIN, _BRAIN_BIN_SKIP_REASON = _find_brain_bin()
 
 pytestmark = pytest.mark.skipif(
     BRAIN_BIN is None,
-    reason="未找到已编译的 jarvis 二进制（先 cargo build -p jarvis，或设 JARVIS_BIN）",
+    reason=_BRAIN_BIN_SKIP_REASON or "未找到可编译的 jarvis 二进制",
 )
 
 
@@ -226,6 +312,19 @@ evolve = false
         "NO_PROXY": "localhost,127.0.0.1,::1",
         "no_proxy": "localhost,127.0.0.1,::1",
     }
+
+    # Windows 上必须把 SystemRoot 传下去。缺了它，Rust 的 reqwest/schannel
+    # 初始化 TLS 时找不到系统证书存储，**每一个** HTTP 请求都会失败成
+    # `error sending request for url (...)`（连明文回环请求一起失败），
+    # 表现是「LLM 意图判断失败 → 降级到规则」→ reply 变成
+    # 「（服务暂时不可用，请稍后重试）」。这个坑极难从断言反推：
+    # 子进程能起、能握手、能吃帧，只有出网那一步静默失败。
+    # 其余变量（TEMP/APPDATA/...）实测都不影响，故只补必需的那个。
+    for key in ("SystemRoot", "SYSTEMROOT", "windir"):
+        value = os.environ.get(key)
+        if value and _is_windows_host():
+            env[key] = value
+            break
 
     try:
         yield {

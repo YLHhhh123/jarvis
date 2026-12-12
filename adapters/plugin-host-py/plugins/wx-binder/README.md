@@ -2,8 +2,14 @@
 
 用户想要你的微信 → 生成微信机器人扫码二维码 → 扫码成功后自动建 bot 并备注身份。
 
-**状态：`partial`** —— 意图识别、防抖、扫码状态机、bot 配置生成、身份备注全部
-实现并测试；扫码接口与发图、建 bot 依赖平台动作。
+**状态：`partial`** —— 平台动作**已全部实现**，**仍缺**：配置热加载通道。
+
+`weixin.request_login_qr` / `weixin.poll_login` / `weixin.create_bot` 三个动作
+已实现（iLink 平台组），加上框架层的 `message.send_image`，扫码三段全部打通。
+
+**仍缺**：扫完后写完配置需要**热加载平台**（原实现是
+`asyncio.create_task(load_platform(cfg))`）。宿主没有「重载某个平台」的能力位，
+所以新 bot 要等下次重启才生效。**另**：`session.context` 受 P0-1 影响。
 
 ## 原插件做什么
 

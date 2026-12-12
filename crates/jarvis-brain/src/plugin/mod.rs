@@ -54,6 +54,10 @@ pub mod remote;
 ///
 /// 见模块文档：钩子失败不拖垮一轮对话，是这一层最重要的不变量。
 pub mod remote_hooks;
+/// 宿主能力位（`host_api` 的内核侧实现点）。
+///
+/// 见模块文档：为什么是 trait 而不是把 `ToolRegistry` 塞进读循环。
+pub mod host_abilities;
 pub mod supervised;
 /// 运行中任务对插件的引用登记（卸载保护的基础）。
 pub mod active_turns;

@@ -2,10 +2,18 @@
 
 > 由 `astrbot_plugin_music` v1.0.0（1,865 行：`main.py` 239 + `music_lib/` 1,400+）移植。
 
-## 状态：`partial`
+## 状态：`partial` —— 文本模式**已实现**，**仍缺**：卡片 / 语音 / 文件三种形态
 
-搜索、触发词、平台识别、选歌解析、歌词文本、发送模式判定**全部完整**；
-三种发送模式（卡片 / 语音 / 文件）与歌词图片渲染是缺口。
+**原缺什么**：连文本都发不出去（`message.send_text` 没人实现）。
+**现在**：文本模式已通 —— `music_send` 在 `mode=text` 时真的调 `message.send_text`。
+
+**仍缺**（三个动作不在 `platform_api.CATALOG`，插件无权往里加）：
+- `music.send_card` —— OneBot `music` 段（`type=163` / `type=custom`）；
+- `music.send_record` —— `Record.fromURL(...)` 对应的音频段；
+- `music.send_file` —— 文件段（`message.send_file` 语义不同，不能顶替）。
+
+另有两条与平台无关：歌词图片渲染要 Pillow（宿主零依赖）、多轮选歌等待要
+`session_waiter`（工具是一问一答）。
 
 ## 原插件做什么
 

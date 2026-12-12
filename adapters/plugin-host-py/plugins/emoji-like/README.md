@@ -2,7 +2,18 @@
 
 按情绪给消息贴表情。
 
-**状态：`partial`** —— 情绪判定（模型输出解析 + 关键词规则）、表情挑选、
+**状态：`partial`** —— TG 反应**已实现**，**仍缺**：QQ 贴表情与主动调模型。
+
+`telegram.set_message_reaction` 已实现（翻译成 Bot API `setMessageReaction`），
+实测 `emoji_apply` 返回 `applied=true`。
+
+**仍缺**：
+- `qq.set_msg_emoji_like` 不在 `CATALOG` —— QQ 上贴不出去，只能走 TG；
+- 判情绪若要用模型，需要「插件主动调模型」的能力位（现退化为关键词规则）。
+
+---
+
+原状态说明（保留）：情绪判定（模型输出解析 + 关键词规则）、表情挑选、
 跟随判定、状态表情计划全部可用；**QQ 侧贴不出去**（缺
 `qq.set_msg_emoji_like`），Telegram 侧能贴（`telegram.set_message_reaction` 有）。
 

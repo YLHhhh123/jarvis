@@ -106,10 +106,11 @@ class WireFormatTests(unittest.TestCase):
             self.assertEqual(cls.TYPE, name, f"{cls.__name__} 的 type 值不对")
 
     def test_protocol_version_matches_kernel(self) -> None:
-        # 与 crates/jarvis-proto/src/plugin.rs 的 PROTOCOL_VERSION 对齐
-        self.assertEqual(f.PROTOCOL_VERSION, 4)
-        # 2/3/4 都收：老内核只发更少的帧，能力表空 = 合法降级
-        self.assertEqual(f.SUPPORTED_PROTOCOL_VERSIONS, frozenset({2, 3, 4}))
+        # 与 crates/jarvis-proto/src/plugin.rs 的 PROTOCOL_VERSION 对齐。
+        # 5 = 宿主能力位（HostCall / HostResult）；4 = 平台能力位。
+        self.assertEqual(f.PROTOCOL_VERSION, 5)
+        # 2/3/4/5 都收：老内核只发更少的帧，能力表空 = 合法降级
+        self.assertEqual(f.SUPPORTED_PROTOCOL_VERSIONS, frozenset({2, 3, 4, 5}))
 
     def test_encode_line_is_single_line_with_lf(self) -> None:
         payload = f.encode_line(f.ChatChunk(request_id="r", delta="多行\n内容"))
@@ -280,11 +281,12 @@ class RegistryExtensionTests(unittest.TestCase):
         self.assertTrue(v2 <= set(f.FRAME_TYPES), set(f.FRAME_TYPES))
 
     def test_all_eighteen_frames_registered(self) -> None:
-        """v2 的 8 个 + v3 的钩子/工具 8 个 + v4 的平台动作 2 个。"""
+        """v2 的 8 个 + v3 的钩子/工具 8 个 + v4 的平台动作 2 个 + v5 的宿主能力 2 个。"""
         import frames_v3  # noqa: F401 - 副作用就是注册
         import frames_v4  # noqa: F401
+        import frames_v5  # noqa: F401
 
-        self.assertEqual(len(f.FRAME_TYPES), 18)
+        self.assertEqual(len(f.FRAME_TYPES), 20)
 
 
 class IsResponseTests(unittest.TestCase):

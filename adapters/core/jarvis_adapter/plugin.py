@@ -320,6 +320,75 @@ class AdapterPlugin(ABC):
             )
         )
 
+    # -- 可选能力：出站媒体（图 / 文件） ---------------------------------- #
+
+    @property
+    def supports_media(self) -> bool:
+        """这个平台能不能发出站媒体（图片 / 文件）。默认 ``False``。
+
+        # 为什么它是「显式声明」而不是从 ``send`` 推断
+
+        ``send`` 在所有平台里都只发**文本**。如果框架假设「能发消息就能发图」，
+        那么不支持图的地方会安静地发出一条没有图的空消息，插件拿到
+        ``sent: True`` —— 那是最糟的失败模式（看起来成功、实际丢了内容）。
+
+        所以默认值必须是 False：**没说支持，就是没实现**。框架据此在调用时
+        给出明确错误，让插件走降级路径（把链接当文本发）。
+
+        返回 ``True`` 必须同时覆盖 :meth:`send_media`。
+        """
+        return False
+
+    async def send_media(self, msg: OutgoingMessage) -> None:
+        """发一条带媒体的消息。默认实现：**明确报错**。
+
+        # 为什么不降级成文字
+
+        语音那条路径可以降级（``send_voice`` 默认发文字，因为文字里就有信息）；
+        媒体不一样：``msg.text`` 往往是空的（纯图片），降级发出去等于什么都没发。
+        所以这里抛错，由插件/框架决定要不要改发链接。
+
+        # 为什么异常是 ``PlatformCapabilityMissing``
+
+        这是「本平台没实现这个能力」，不是「这次发送失败了」。两者对调用方的
+        含义完全不同：前者不该重试，后者可以。
+        """
+        from .actions import PlatformCapabilityMissing
+
+        raise PlatformCapabilityMissing(
+            "message.send_image" if msg.media and msg.media[0].kind == "image" else "message.send_file",
+            platform=self.name,
+            missing=f"插件 {self.name!r} 没有实现 send_media（supports_media=False）",
+            hint="降级成 message.send_text：把媒体地址当文本发出去。",
+        )
+
+    # -- 可选能力：平台原生 action ---------------------------------------- #
+
+    async def call_action(self, name: str, params: Any) -> Any:
+        """发一个**平台原生**的具名请求（OneBot ``call_action`` / Bot API method）。
+
+        # 为什么是一个通用方法而不是「每个动作一个方法」
+
+        框架层已经把 ``platform_api.CATALOG`` 里的动作翻译成「原生方法名 +
+        参数对象」（见 ``actions.QQ_ACTIONS`` / ``TELEGRAM_ACTIONS``）。
+        平台侧要做的只是「把这个具名请求发出去」，而那在 OneBot 里是
+        ``call_action``、在 Telegram 里是 ``POST /bot<token>/<method>`` ——
+        **形状完全一样**。
+
+        如果改成「每个动作一个方法」，9 个平台各要实现十几个方法（其中大半
+        平台永远用不到），而框架的映射表就失去意义了。
+
+        默认实现抛 ``PlatformCapabilityMissing``：本平台没有这条传输。
+        """
+        from .actions import PlatformCapabilityMissing
+
+        raise PlatformCapabilityMissing(
+            str(name),
+            platform=self.name,
+            missing=f"插件 {self.name!r} 没有实现 call_action 传输",
+            hint="该平台的原生动作不可用；用 message.send_text 发等价内容作为降级。",
+        )
+
 
 #: 插件未 attach 时的日志出口。只在 ``send_voice`` 的降级分支里用到。
 _module_logger = logging.getLogger(__name__)

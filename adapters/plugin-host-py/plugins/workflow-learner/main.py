@@ -85,6 +85,9 @@ DEFAULTS: dict[str, Any] = {
     "doc_prefix": "learn_",
     "poll_limit": 40,
     "notified_keep": 2000,
+    #: 落盘目录。空 = ``<插件目录>/var``。与 monitor / promise-keeper 同口径，
+    #: 好让测试和「想放别处」的部署都能把状态挪出仓库。
+    "state_dir": "",
     "llm_model": "",
     "vision_model": "",
     "llm_base_url": "",
@@ -413,7 +416,8 @@ class WorkflowLearner:
             DEFAULTS,
             manifest_path=plugin_config.default_manifest_path(_MAIN_FILE),
         )
-        self.var_dir = _PLUGIN_DIR / "var"
+        base = str(self.cfg.get("state_dir") or "").strip()
+        self.var_dir = Path(base) if base else (_PLUGIN_DIR / "var")
         self.var_dir.mkdir(parents=True, exist_ok=True)
         self.notified = NotifiedStore(
             self.var_dir / "notified.json", keep=int(self.cfg.get("notified_keep") or 2000)

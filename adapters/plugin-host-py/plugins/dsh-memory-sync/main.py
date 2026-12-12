@@ -85,6 +85,9 @@ DEFAULTS: dict[str, Any] = {
     "kb_base_url": kb_client.DEFAULT_BASE_URL,
     "kb_api_key": "",
     "request_timeout": 15.0,
+    #: 落盘目录（``manifest.json``）。空 = ``<插件目录>/var``。与其它插件同口径，
+    #: 好让测试与「想放别处」的部署把状态挪出仓库。
+    "state_dir": "",
 }
 
 #: 索引 / 摘要文档的标题后缀（原插件的命名习惯，保留以便和旧库对上）。
@@ -514,7 +517,8 @@ class DshMemorySync:
             DEFAULTS,
             manifest_path=plugin_config.default_manifest_path(_MAIN_FILE),
         )
-        self.var_dir = Path(_MAIN_FILE).resolve().parent / "var"
+        base = str(self.cfg.get("state_dir") or "").strip()
+        self.var_dir = Path(base) if base else (Path(_MAIN_FILE).resolve().parent / "var")
         self.var_dir.mkdir(parents=True, exist_ok=True)
         self.manifest = Manifest(self.var_dir / "manifest.json").load()
         self._last_run_at: float = 0.0

@@ -1,7 +1,16 @@
 # ticket
 
 工单系统：`/工单 <内容>` 全员可提交 → 投递到管理员群 → 管理员批处理 → 提交人收执。
-**状态：`partial`** —— 工单全生命周期 `complete`，投递到群需平台能力。
+**状态：`partial`** —— 平台部分**已实现**，问题出在接线。
+
+**原缺什么**：`message.send_text` 没人实现，提交能记账但 `delivered=false`。
+**现在**：该动作是框架层通用动作，实测 `ticket_submit` 走到
+`platform_api.call` 并拿到 `delivered=true`（假客户端注入下）。
+
+**仍缺**：宿主注入的 `session_id` 为空 → 真实部署里选路失败（P0-1）。
+
+另有一条**不是缺口**：`is_admin` 由调用方传入 —— `ToolCall` 帧不带 `ident`，
+插件无从自己判定（有意的边界，不猜权限）。
 
 ---
 

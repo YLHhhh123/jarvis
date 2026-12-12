@@ -35,7 +35,7 @@ from typing import Any, Callable, ClassVar, Iterable, Mapping
 
 #: 本宿主实现的协议版本。与 ``plugin.rs`` 的 ``PROTOCOL_VERSION`` 必须一致。
 #: 内核已推进到 4（钩子 + 工具 + 平台动作帧，见 ``frames_v3.py`` / ``frames_v4.py``）。
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 
 #: 本宿主认识的版本集合。握手时用 ``probe_protocol_version()`` 判定。
 #:
@@ -46,7 +46,7 @@ PROTOCOL_VERSION = 4
 #:
 #: 反过来（宿主 v4 / 内核 v3）也是安全的：宿主只有在收到 v3 的 Hello 时
 #: 就不装平台通道，所以不会发出内核不认识的那两帧。
-SUPPORTED_PROTOCOL_VERSIONS = frozenset({2, 3, 4})
+SUPPORTED_PROTOCOL_VERSIONS = frozenset({2, 3, 4, 5})
 
 
 # ---------------------------------------------------------------------------

@@ -10,11 +10,13 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 _PLUGIN_DIR = Path(__file__).resolve().parent
 # 宿主根目录：`plugin_test_support` 就在这里，要先能 import 到它。
@@ -404,7 +406,12 @@ class PluginTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def make_plugin(self, **overrides) -> "plugin_main.PromiseKeeper":
-        plugin = plugin_main.PromiseKeeper()
+        # 同 ``monitor``：构造时就会 ``mkdir`` 出 ``<插件目录>/var``。
+        # 用环境变量在构造前把 ``state_dir`` 指到临时目录，避免污染仓库。
+        with mock.patch.dict(
+            os.environ, {"JARVIS_PLUGIN_PROMISE_KEEPER_STATE_DIR": str(self.root)}
+        ):
+            plugin = plugin_main.PromiseKeeper()
         plugin.var_dir = self.root
         plugin.store = plugin_main.PromiseStore(self.root / "promises.json")
         plugin.cfg.update(overrides)

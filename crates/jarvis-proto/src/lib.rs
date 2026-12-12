@@ -108,6 +108,27 @@ pub enum Frame {
     /// 平台动作的结果：执行部 → 决策部（→ 宿主）。
     PlatformResult(PlatformResultFrame),
 
+    /// 媒体下载：决策部 → 执行部。
+    ///
+    /// # 为什么需要单独一帧，而不是复用 `PlatformCall`
+    ///
+    /// `PlatformCall` 那条链的语义是**「发给适配器」**：执行部拿它的
+    /// `action` + `session_id` 去适配器路由表里选路，选中之后 POST 到
+    /// `/v1/adapter/{id}/action`。而「把一个 URL 落到本地文件」与适配器
+    /// 毫无关系 —— 执行部自己做（它有网络与文件系统）。
+    ///
+    /// 硬把 `media.download` 塞进 `PlatformCall` 会让执行部必须按 action
+    /// 名分支（「这个名字走下载，别的走适配器」），那是一条只有一处使用、
+    /// 却要在热路径上永久存在的隐式规则。所以请求侧单独一帧。
+    ///
+    /// # 应答为什么复用 `PlatformResult`
+    ///
+    /// 执行部对它的处理与平台动作**完全同构**：一问一答、按 `request_id`
+    /// 配对、业务失败不报协议错误（`ok=false` + 人话原因）。
+    /// 造一个字段完全相同的 `MediaResultFrame` 只会让 `StdioExecutor` 多维护
+    /// 一张在途表 —— 多一张表就多一处会漏清理的状态。
+    MediaDownload(MediaDownloadRequest),
+
     /// 一个适配器上线 / 心跳：决策部 → 执行部。
     ///
     /// # 为什么要从决策部推给执行部
@@ -189,6 +210,10 @@ impl Frame {
             Frame::AdapterUpsert(_) | Frame::AdapterRemove(_) => Direction::ToExec,
             Frame::AdapterUpsertOk(_) => Direction::ToBrain,
 
+            // 媒体下载：决策部 → 执行部（执行部自己做，不经适配器）。
+            // 应答复用 `PlatformResult`，所以这一侧只有请求帧。
+            Frame::MediaDownload(_) => Direction::ToExec,
+
             Frame::Log(_) | Frame::Error(_) => Direction::Both,
         }
     }
@@ -224,6 +249,8 @@ impl Frame {
             Frame::ChatDone(r) => Some(&r.request_id),
             Frame::PlatformCall(c) => Some(&c.request_id),
             Frame::PlatformResult(r) => Some(&r.request_id),
+            // 媒体下载按 `request_id` 配对，与平台动作同构。
+            Frame::MediaDownload(d) => Some(&d.request_id),
             _ => None,
         }
     }
@@ -276,6 +303,117 @@ pub struct PlatformResultFrame {
     /// 失败时的原因。**这段文字可能进插件日志**，所以要是人话。
     #[serde(default)]
     pub error: String,
+}
+
+// ---------------------------------------------------------------------------
+// 版本 5：宿主能力位
+// ---------------------------------------------------------------------------
+//
+// # 为什么宿主能力要一条自己的链
+//
+// v4 的 `PlatformCall` 语义是「发给适配器」：执行部按 `session_id` 选路，
+// POST 到 `/v1/adapter/{id}/action`。而 `host_api.CATALOG` 里的四个动作
+// **没有一个**是那个语义：
+//
+// | 动作 | 谁答 | 走适配器有意义吗 |
+// |---|---|---|
+// | `host.list_commands` | 内核的工具注册表 | 否 —— 适配器不知道内核注册了什么工具 |
+// | `host.list_personas` | 内核的人格库 | 否 |
+// | `auth.resolve_tier` | 内核的配置 | 否 |
+// | `media.download` | 执行部的网络与文件系统 | 否 —— 适配器是平台 API 的客户端 |
+//
+// 所以宿主发出的宿主能力请求必须先到**内核**。到内核之后只有两种去向：
+// 内核自己答（前三个），或转给执行部（`media.download`）。这条分叉只存在于
+// 内核，宿主不需要知道 —— 于是协议的形态是「宿主 → 内核（`HostCall`）→
+// 宿主（`HostResult`）」，中间的转手对宿主不可见。
+//
+// # 为什么不在 `PlatformCall` 上加分支
+//
+// 那会让「这条链的语义是什么」变成一个需要按 action 名判断的问题。
+// 更实际的理由：`PlatformCall` 的失败路径已经写满了「没有在线适配器」
+// 这类文案，把宿主能力塞进去会得到「没有在线适配器」这种**与真实原因
+// 无关**的错误 —— 而宿主能力的失败原因通常是「宿主没注入客户端」
+// 或「内核没有这个概念」，排查方向完全不同。
+
+/// 宿主能力请求：宿主 → 内核（**不经执行部**）。
+///
+/// # 字段
+///
+/// - `action`：`host_api.CATALOG` 里的键。协议层**不校验**它在不在目录里
+///   —— 目录的真源在 Python 侧，Rust 抄一份必然漂移。不认识的 action
+///   由内核回一条带名字的 `ok=false`（列出已知动作），比静默好。
+/// - `params`：自由形状。每个动作的参数由目录声明。
+///
+/// `HostResultFrame` 与 `PlatformResultFrame` 形状**逐字相同**。不合并成
+/// 一个类型是有意的：两者的失败原因集合不重叠（一个是适配器/平台，
+/// 一个是内核概念），合并之后日志里就分不出「这条错是谁报的」。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostCallRequest {
+    pub request_id: String,
+    /// `host_api.CATALOG` 里的键，如 `host.list_commands`。
+    pub action: String,
+    /// 动作参数。
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+/// 宿主能力的结果：内核 → 宿主。
+///
+/// `ok=false` 是**正常回答**（能力不支持、内核没有这个概念、参数缺失），
+/// 不是协议错误。宿主把它原样变成 `HostCapabilityMissing` 抛回插件。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostResultFrame {
+    pub request_id: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub result: serde_json::Value,
+    /// 失败时的原因。**这段文字会进插件日志**，所以要是人话。
+    #[serde(default)]
+    pub error: String,
+}
+
+impl HostResultFrame {
+    /// 成功。
+    pub fn ok(request_id: impl Into<String>, result: serde_json::Value) -> Self {
+        Self {
+            request_id: request_id.into(),
+            ok: true,
+            result,
+            error: String::new(),
+        }
+    }
+
+    /// 失败。**必须带原因** —— 空原因的失败等于让上层去猜。
+    pub fn failed(request_id: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            ok: false,
+            result: serde_json::Value::Null,
+            error: error.into(),
+        }
+    }
+}
+
+/// 媒体下载请求：决策部 → 执行部。
+///
+/// # 为什么字段是这两个
+///
+/// `host_api.CATALOG` 里 `media.download` 声明的参数就是 `("url", "target_path")`。
+/// 协议层照抄它们 —— 这是**唯一**一处 Rust 侧复制 Python 目录的地方，理由：
+/// 它要经过序列化边界，字段名本身就是契约，抄一份不会漂移（漂移了测试会炸）。
+///
+/// # `target_path` 是**相对路径**还是绝对路径
+///
+/// 由执行部的沙箱决定（见 `jarvis-exec` 的 `builtin::media`）：绝对路径必须
+/// 落在允许的根目录内，相对路径相对那个根目录解析。协议层不解释路径语义
+/// —— 那属于执行部的安全边界，写在协议里会让「哪一侧负责校验」变含糊。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MediaDownloadRequest {
+    pub request_id: String,
+    /// `http(s)://` 地址。
+    pub url: String,
+    /// 要写到哪儿。
+    pub target_path: String,
 }
 
 // ---------------------------------------------------------------------------

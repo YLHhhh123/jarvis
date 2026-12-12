@@ -2,7 +2,19 @@
 
 人物画像 / 克隆人格：统计群友发言，拼出画像或人格设定的 prompt。
 
-**状态：`partial`** —— 分词、词频、活跃时段、口头禅、缓存、存档、prompt 组装
+**状态：`partial`** —— 取资料**已实现**，**仍缺**：素材、生成、装人格三样。
+
+`qq.get_stranger_info` 已实现（翻译成 OneBot `get_stranger_info`），实测
+`portrait_fetch_info` 拿到完整 profile。
+
+**仍缺**（三项都不在任何目录里）：
+- `qq.get_group_msg_history` —— 翻群历史取素材；
+- `llm.generate` —— 插件主动调模型写正文；
+- `host.set_session_persona` —— 把 prompt 装进某个会话的人格。
+
+---
+
+原状态说明（保留）：分词、词频、活跃时段、口头禅、缓存、存档、prompt 组装
 全部实现并测试；**翻群历史、主动调模型、按会话装人格**三件事宿主没有。
 
 ## 原插件做什么

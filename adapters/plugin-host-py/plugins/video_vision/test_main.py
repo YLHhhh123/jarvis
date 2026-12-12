@@ -122,9 +122,26 @@ def make_downloader(routes: dict[str, Any]) -> tuple[plugin_main.DouyinDownloade
 
 
 def make_plugin(tmpdir: Path | None = None, **config):
-    shell = plugin_test_support.activate(
-        plugin_main, capabilities=[plugin_api.CAP_HOOKS, plugin_api.CAP_TOOLS]
-    )
+    # ``__init__`` 会调 ``plugin_config.state_dir(PLUGIN_ID)`` 读会话记录，
+    # 而 ``state_dir()`` 自己就 ``mkdir`` —— 也就是说**构造的那一刻**仓库里
+    # 就多出一个 ``plugins/video_vision/var``。事后设 ``state_dir_override``
+    # 只能改「以后写到哪」，改不掉已经建出来的目录。
+    # 所以构造前先把 ``state_dir`` 本身劫持到临时目录。
+    if tmpdir is not None:
+        with mock.patch.object(
+            plugin_main.plugin_config,
+            "state_dir",
+            lambda _pid, *, base=None: Path(tmpdir),
+        ):
+            shell = plugin_test_support.activate(
+                plugin_main,
+                capabilities=[plugin_api.CAP_HOOKS, plugin_api.CAP_TOOLS],
+            )
+    else:
+        shell = plugin_test_support.activate(
+            plugin_main,
+            capabilities=[plugin_api.CAP_HOOKS, plugin_api.CAP_TOOLS],
+        )
     instance = shell.instance
     if tmpdir is not None:
         instance.state_dir_override = Path(tmpdir)

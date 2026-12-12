@@ -44,7 +44,10 @@ class FrameShapeTests(unittest.TestCase):
 
     def test_protocol_v4_constant(self):
         self.assertEqual(v4.PROTOCOL_V4, 4)
-        self.assertEqual(frames.PROTOCOL_VERSION, 4)
+        # v5 已发布：协议版本号随「宿主能力位」前进到 5。
+        # 这一条**不在**本文件里断言 v4 的具体数字（那会与 v5 冲突），
+        # 只断言「至少到 v4」—— 平台动作帧在 v5 里逐字保留。
+        self.assertGreaterEqual(frames.PROTOCOL_VERSION, 4)
 
     def test_platform_call_roundtrip(self):
         call = v4.PlatformCall(

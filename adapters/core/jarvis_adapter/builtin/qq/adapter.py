@@ -68,7 +68,7 @@ import logging
 import socket
 from typing import Any, Mapping
 
-from jarvis_adapter.message import OutgoingMessage
+from jarvis_adapter.message import OutgoingMedia, OutgoingMessage
 from jarvis_adapter.plugin import AdapterPlugin
 
 from .convert import PLATFORM, event_to_message
@@ -80,6 +80,22 @@ from .onebot import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _onebot_media_ref(item: OutgoingMedia) -> str:
+    """把一条出站媒体转成 OneBot ``data.file`` 的值。
+
+    三种载体分别变成 OneBot 认的三种形态（见 ``supports_media`` 的注释）。
+    ``data`` 优先：已经拿到字节时不该让它再走一次网络或磁盘。
+
+    **本地路径原样交出去**（不做 ``file://`` 前缀）：NapCat / go-cqhttp
+    都接受裸路径，而带 scheme 的写法在不同实现之间不一致。
+    """
+    if item.data:
+        return "base64://" + base64.b64encode(item.data).decode("ascii")
+    if item.path:
+        return item.path
+    return item.url
 
 #: ``stop()`` 等 hypercorn 收尾的上限（秒）。框架另有 5 秒总预算，
 #: 这里必须更小，否则框架超时会把我们 cancel 掉，反而拿不到干净退出。
@@ -489,6 +505,96 @@ class QQAdapter(AdapterPlugin):
             len_hint,
             (result or {}).get("message_id") if isinstance(result, Mapping) else "-",
         )
+
+    # ------------------------------------------------------------------ #
+    # 出站媒体（图片 / 文件）
+    # ------------------------------------------------------------------ #
+
+    @property
+    def supports_media(self) -> bool:
+        """QQ 能发出站媒体（``image`` / ``file`` 段）。
+
+        # 为什么这里可以直接说 True
+
+        OneBot v11 的消息段模型对媒体是**一等公民**：图片就是
+        ``{"type":"image","data":{"file": ...}}``，文件就是 ``file`` 段。
+        我们已经有 ``_send_segments``（``send`` / ``send_voice`` 共用），
+        所以发图与发文件不需要新的传输层 —— 只是换一种段。
+
+        ``data.file`` 接受三种形态，与本适配器的降级规则一致：
+
+        - ``http(s)://...`` → 交给 NapCat 自己下载（最省事，也最常用）
+        - 本地绝对路径 → NapCat 与适配器同机时直接读
+        - ``base64://...`` → 自包含（图片字节已在内存里时用它）
+        """
+        return True
+
+    async def send_media(self, msg: OutgoingMessage) -> None:
+        """发一条带媒体的消息。
+
+        每条媒体一个段，文字（``msg.text``，通常是 caption）作为**最后**
+        一个 text 段 —— 放在最前面会让部分客户端把图片和说明拆成两条。
+
+        ``reply_to_id`` 仍然按 OneBot 的规则放在数组最前面。
+        """
+        if not msg.media:
+            # 没有媒体的消息不该走这里（框架会走 ``send``）。真走到了说明
+            # 调用方判断错了，明确报错而不是发一条空消息。
+            raise ValueError("send_media 收到不含媒体的 OutgoingMessage")
+        segments: list[dict[str, Any]] = []
+        reply_id = id_str(msg.reply_to_id)
+        if reply_id:
+            segments.append({"type": "reply", "data": {"id": reply_id}})
+        for item in msg.media:
+            segments.append(
+                {
+                    "type": "image" if item.kind == "image" else "file",
+                    "data": {"file": _onebot_media_ref(item)},
+                }
+            )
+        if msg.text:
+            segments.append({"type": "text", "data": {"text": msg.text}})
+        await self._send_segments(msg, segments, len_hint=len(msg.text))
+
+    # ------------------------------------------------------------------ #
+    # 平台原生 action（框架层翻译好的具名请求）
+    # ------------------------------------------------------------------ #
+
+    async def call_action(self, name: str, params: Any) -> Any:
+        """把框架翻译好的 OneBot action 发出去。
+
+        # 为什么用 ``bot.call_action`` 而不是再写一层映射
+
+        OneBot v11 的 API 就是「action 名 + 参数对象」，与
+        ``actions.QQ_ACTIONS`` 里的映射一一对应。再写一层
+        ``if name == "send_like": ...`` 会把同一份知识存两份，
+        而两份迟早漂移。
+
+        ``aiocqhttp`` 的 ``CQHttp.call_action(action, **params)`` 内部处理了
+        echo 配对、超时、多账号连接选择 —— 那正是我们不想重写的东西。
+
+        # 失败语义
+
+        平台拒绝（``LikeRejected`` 之类）会从 ``call_action`` 里抛出，
+        框架层统一翻译成 ``PlatformActionError`` 并保留原始原因。
+        """
+        bot = self._bot
+        if bot is None:
+            raise RuntimeError("QQ 适配器未启动或已停止，无法调用平台 action")
+        caller = getattr(bot, "call_action", None)
+        if not callable(caller):
+            # 测试替身可能只实现了 send_msg。这是**能力缺失**而不是执行失败：
+            # 换一个真 bot 就能用。
+            from jarvis_adapter.actions import PlatformCapabilityMissing
+
+            raise PlatformCapabilityMissing(
+                str(name),
+                platform=self.name,
+                missing="本适配器拿到的 bot 对象没有 call_action（aiocqhttp 的 CQHttp 有）",
+                hint="该动作在当前连接上不可用；用 message.send_text 发等价内容。",
+            )
+        payload = dict(params or {})
+        return await caller(name, **payload)
 
     # ------------------------------------------------------------------ #
     # 能力声明

@@ -2,8 +2,16 @@
 
 给群友的 QQ 名片点赞：`赞我` / `@某人 赞`、订阅每日自动点赞、查谁赞了我。
 
-**状态：`partial`** —— 错误分类、点赞轮次、每日守卫、三套语池全部实现并测试；
-真正点赞（`qq.send_like`）依赖平台。
+**状态：`partial`** —— 平台部分**已实现**，问题出在接线，不在本插件。
+
+`qq.send_like` / `qq.get_stranger_info` / `qq.get_profile_like` 三个动作此前
+「登记了但没人实现」；现在框架层已把它们翻译成 OneBot 原生调用
+（`send_like` / `get_stranger_info` / `get_profile_like`），实测能真发。
+
+**仍缺**：宿主注入的 `session_id` 是空串，执行部对每个动作都报 `NoPlatform`，
+于是 `session.context` 拿不到「我是谁」。详见 `docs/PLUGIN-STATUS.md` 的 P0-1。
+**谁能补**：`host.py` 把当前帧的 `ident.session_id` 写进平台客户端。
+**影响**：不传 `user_id` 的「赞我」路径失效；显式传 `user_id` 的路径正常。
 
 ## 原插件做什么
 

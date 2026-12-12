@@ -34,7 +34,7 @@ class HandshakeTests(HostTestCase):
         run = run_host(lines_of(HELLO_V2), plugins_dir=self.plugins_dir)
         self.assertEqual(run.returncode, 0, run.err_text)
         ready = run.first("ready")
-        self.assertEqual(ready["protocol_version"], 4)
+        self.assertEqual(ready["protocol_version"], 5)
         self.assertEqual(ready["loaded"], ["good"])
         self.assertIn("host_id", ready)
         self.assertTrue(ready["host_id"])
@@ -432,8 +432,8 @@ class ConfigTests(HostTestCase):
         run = run_host(b"", args=["--print-protocol"])
         self.assertEqual(run.returncode, 0)
         info = json.loads(run.out_text)
-        self.assertEqual(info["protocol_version"], 4)
-        self.assertEqual(len(info["frames"]), 18)
+        self.assertEqual(info["protocol_version"], 5)
+        self.assertEqual(len(info["frames"]), 20)
 
 
 class TokenizeTests(unittest.TestCase):

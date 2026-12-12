@@ -10,10 +10,12 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _PLUGIN_DIR = Path(__file__).resolve().parent
 # 宿主根目录：`plugin_test_support` 就在这里，要先能 import 到它。
@@ -199,7 +201,13 @@ class FakeServerCase(unittest.TestCase):
         self._tmp.cleanup()
 
     def make_plugin(self, **overrides) -> "plugin_main.WorkflowLearner":
-        plugin = plugin_main.WorkflowLearner()
+        # 构造时就会 ``mkdir`` 出 ``<插件目录>/var``（``notified.json`` 落盘处）。
+        # 用环境变量在构造前把 ``state_dir`` 指到临时目录，避免污染仓库。
+        with mock.patch.dict(
+            os.environ,
+            {"JARVIS_PLUGIN_WORKFLOW_LEARNER_STATE_DIR": str(self.root)},
+        ):
+            plugin = plugin_main.WorkflowLearner()
         plugin.var_dir = self.root
         plugin.notified = plugin_main.NotifiedStore(self.root / "notified.json")
         plugin.cfg.update(
@@ -329,7 +337,10 @@ class ImportTests(FakeServerCase):
     def test_import_reports_kb_disabled_distinctly(self) -> None:
         """知识库没开 ≠ 导入失败。文案要说清怎么开。"""
         server = testing.FakeKbServer(with_workflow=True, enabled=False)
-        with server:
+        with server, mock.patch.dict(
+            os.environ,
+            {"JARVIS_PLUGIN_WORKFLOW_LEARNER_STATE_DIR": str(self.root)},
+        ):
             plugin = plugin_main.WorkflowLearner()
             plugin.var_dir = self.root
             plugin.cfg.update(
@@ -426,8 +437,13 @@ class StatusTests(FakeServerCase):
     def test_status_when_kb_disabled(self) -> None:
         """知识库没开时工作流信息照样要给 —— 否则不知道是哪一边的问题。"""
         server = testing.FakeKbServer(with_workflow=True, enabled=False)
-        with server:
+        with server, mock.patch.dict(
+            os.environ,
+            {"JARVIS_PLUGIN_WORKFLOW_LEARNER_STATE_DIR": str(self.root)},
+        ):
             plugin = plugin_main.WorkflowLearner()
+            plugin.var_dir = self.root
+            plugin.notified = plugin_main.NotifiedStore(self.root / "notified.json")
             plugin.cfg.update(
                 {"workflow_url": server.base_url, "kb_base_url": server.base_url}
             )

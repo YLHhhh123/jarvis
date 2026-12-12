@@ -151,7 +151,7 @@ async fn python_host_platform_call_reaches_real_adapter() {
     // 握手
     let hello = serde_json::json!({
         "type": "hello",
-        "protocol_version": 4,
+        "protocol_version": 5,
         "wants": ["tools"],
     });
     stdin
@@ -168,7 +168,17 @@ async fn python_host_platform_call_reaches_real_adapter() {
         .expect("Ready 前就 EOF");
     let ready: serde_json::Value = serde_json::from_str(&ready).expect("Ready 是 JSON");
     assert_eq!(ready["type"], "ready", "实际：{ready}");
-    assert_eq!(ready["protocol_version"], 4, "宿主要跑 v4 协议：{ready}");
+    // 协议版本随能力位前进：4 = 平台动作，5 = 宿主能力。宿主要跑到当前版本。
+    //
+    // # 为什么不写死数字
+    //
+    // 这条测试要验的是「两侧版本协商一致」，不是「版本号等于某个数」。
+    // 写死 4 会让每次协议前进都变成一次假失败 —— 而它掩盖的东西
+    // （协商真的成功了）恰恰是这条测试的价值。
+    assert!(
+        ready["protocol_version"].as_u64().unwrap_or(0) >= 4,
+        "宿主要跑到至少 v4（平台动作）：{ready}"
+    );
 
     // 触发一次工具调用 —— 驱动插件里的 platform_api.call
     let tool_call = serde_json::json!({
@@ -382,7 +392,7 @@ async fn session_id_flows_from_hook_ident_to_platform_frame() {
         }
     }
 
-    write_frame(&mut stdin, serde_json::json!({"type": "hello", "protocol_version": 4}))
+    write_frame(&mut stdin, serde_json::json!({"type": "hello", "protocol_version": 5}))
         .await
         .expect("发 Hello");
     let ready = read_until(&mut lines, "ready", Duration::from_secs(15))

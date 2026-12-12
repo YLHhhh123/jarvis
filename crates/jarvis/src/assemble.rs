@@ -98,6 +98,17 @@ pub struct Assembled {
     pub persona: jarvis_brain::persona::Persona,
     /// 人格加载状态，供启动日志打印一行摘要。
     pub persona_state: PersonaState,
+    /// 宿主能力的内核侧实现（`host_api` 的三个本地动作）。
+    ///
+    /// # 为什么在装配期就造好
+    ///
+    /// 它要的三样东西（工具表 / 人格库路径 / 配置）**装配期都已经就绪**。
+    /// 做成「用到时再造」会让「宿主能力需要什么」变成一个散在运行期的问题，
+    /// 而它本该是一处装配代码读得完的。
+    ///
+    /// 它是 `Arc<dyn HostAbilities>`：`RemoteHookHost::attach_host_abilities`
+    /// 要一个 `Arc`，而具体类型（`KernelHostAbilities`）不该泄漏给调用方。
+    pub host_abilities: Arc<dyn jarvis_brain::plugin::host_abilities::HostAbilities>,
     /// 演化配置（`[persona] evolve` 那一组开关）。
     pub evolve_cfg: jarvis_brain::EvolveConfig,
     /// 人格守卫，反思结果落库前的闸门。
@@ -940,6 +951,80 @@ async fn assemble_inner(
     let tools_final = tools_provider.registry();
     let dispatcher_final = tools_provider.dispatcher();
 
+    // 6.3.5) 宿主能力：把三个数据源接成内核侧的 `HostAbilities`。
+    //
+    // # 为什么在这里构造
+    //
+    // 三个数据源到这一刻都已经确定：`tools_final`（工具表）、
+    // `cfg.persona.db_path`（人格库，上面第 2 步验证过它能打开）、
+    // `cfg`（配置）。再晚一点构造就要跨好几个 move 边界把它带过去。
+    //
+    // # 人格库为什么用「打开一次再读 id」的闭包
+    //
+    // `PersonaStore` 是 `Mutex<Connection>`，不适合放进一个要跨线程调用的
+    // 闭包里长期持有（它不 `Sync` 共享得好，而且每次列表都持锁会与
+    // 反思器/演化那条写路径抢锁）。改成「每次调用临时打开」的代价是一次
+    // SQLite open（几十微秒）—— 而这个动作在一次插件生命周期里通常只调
+    // 一次（缓存由插件自己做）。
+    //
+    // 库文件不存在时**不创建**它（`PersonaStore::open` 会创建）：那是一个
+    // 副作用，不该因为「宿主问了一次人格列表」而让磁盘上多一个空库。
+    let host_abilities: Arc<dyn jarvis_brain::plugin::host_abilities::HostAbilities> = {
+        let tools_for_host = tools_final.clone();
+        let db_path = cfg.persona.db_path.clone();
+        let default_id = cfg.persona.default_persona_id.clone();
+        let personas: Arc<dyn Fn() -> Result<Vec<crate::host_abilities::PersonaEntry>, String> + Send + Sync> =
+            Arc::new(move || {
+                if !db_path.exists() {
+                    return Err(format!(
+                        "人格库 {} 不存在（`[persona] db_path` 指向它）",
+                        db_path.display()
+                    ));
+                }
+                let store = jarvis_core::PersonaStore::open(&db_path)
+                    .map_err(|e| format!("打开人格库失败：{e}"))?;
+                let ids = store
+                    .list_core_ids()
+                    .map_err(|e| format!("列人格 id 失败：{e}"))?;
+                Ok(ids
+                    .into_iter()
+                    .map(|id| crate::host_abilities::PersonaEntry {
+                        is_default: !default_id.trim().is_empty() && id == default_id,
+                        name: id.clone(),
+                        id,
+                    })
+                    .collect())
+            });
+
+        // 权限分级的数据源：**如实**反映当前配置能力。
+        //
+        // Jarvis 没有管理员配置节（核实过：`config_file.rs` 里 `admin`
+        // 出现 0 次）。所以这里只有两种可能：
+        // - 配了 api_keys → `KeysAreNotTiers`（解释「那为什么不是权限源」）；
+        // - 没配 → `NotConfigured`。
+        //
+        // 两种都会让 `auth.resolve_tier` **明确报错**，而不是猜一个数字。
+        let key_count = cfg
+            .server
+            .api_keys
+            .keys
+            .iter()
+            .filter(|k| !k.trim().is_empty())
+            .count();
+        let tiers = if key_count > 0 {
+            crate::host_abilities::TierSource::KeysAreNotTiers {
+                api_key_count: key_count,
+            }
+        } else {
+            crate::host_abilities::TierSource::NotConfigured
+        };
+
+        Arc::new(
+            crate::host_abilities::KernelHostAbilities::new(tools_for_host, personas)
+                .with_tiers(tiers),
+        )
+    };
+
     // 记录「装配实际从注册表取了什么」—— 这是第 3 步是否真生效的唯一可见证据。
     // 走到这里说明三个必需零件都从注册表取到了 —— 没有 fallback。
     tracing::info!(
@@ -1311,6 +1396,7 @@ async fn assemble_inner(
         exec,
         persona,
         persona_state,
+        host_abilities,
         evolve_cfg,
         guard,
         reflector,

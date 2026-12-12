@@ -246,9 +246,25 @@ class TestResolvePluginDirs:
         assert dirs == [tmp_path / "plugins", tmp_path / "extra"]
 
     def test_absolute_kept(self, tmp_path: Path) -> None:
-        abs_dir = "/srv/Jarvis/plugins"
+        """绝对路径原样保留，不与配置文件目录拼接。
+
+        这里的绝对路径必须按**当前平台**构造，不能写死 ``/srv/...``：
+        Windows 上 ``Path("/srv/Jarvis/plugins")`` 没有盘符，``is_absolute()``
+        返回 False（它是「当前盘符相对路径」），于是会被 ``base / p`` 拼成
+        ``C:\\srv\\Jarvis\\plugins`` —— 断言必然失败但不是实现错。
+        用 ``tmp_path.anchor`` 取平台锚点（Windows ``C:\\``，POSIX ``/``），
+        两边都是真绝对路径。
+        """
+        abs_dir = str(Path(tmp_path.anchor) / "srv" / "Jarvis" / "plugins")
+        assert Path(abs_dir).is_absolute(), f"测试自身构造的不是绝对路径: {abs_dir}"
         cfg = load_config(
-            write_toml(tmp_path, f'[core]\nplugin_dirs = ["{abs_dir}"]\n'), env={}
+            # TOML 里反斜杠是转义符，Windows 路径必须把 \ 写成 \\ ，否则
+            # "\s" 会被解析成非法转义。POSIX 路径不含反斜杠，替换是幂等的。
+            write_toml(
+                tmp_path,
+                '[core]\nplugin_dirs = ["%s"]\n' % abs_dir.replace("\\", "\\\\"),
+            ),
+            env={},
         )
         assert str(resolve_plugin_dirs(cfg)[0]) == abs_dir
 

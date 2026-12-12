@@ -72,7 +72,7 @@ import asyncio
 import logging
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from jarvis_adapter.errors import AdapterError
 from jarvis_adapter.message import OutgoingMessage
@@ -90,9 +90,14 @@ from .api import (
 )
 from .convert import PLATFORM, message_to_incoming
 from .login import (
+    DEFAULT_QR_POLL_INTERVAL,
+    DEFAULT_QR_POLL_TIMEOUT_SECONDS,
     DEFAULT_STATE_FILE,
     LoginState,
+    _state_from_confirmed,
+    get_qrcode,
     login_flow,
+    poll_qrcode_status,
     read_state_raw,
     render_qrcode,
     resolve_state_path,
@@ -655,6 +660,141 @@ class ILinkAdapter(AdapterPlugin):
                 len(chunk),
                 result.get("message_id", "-"),
             )
+
+    # ------------------------------------------------------------------ #
+    # 平台原生 action：微信扫码登录三段
+    # ------------------------------------------------------------------ #
+
+    async def call_action(self, name: str, params: Any) -> Any:
+        """实现 ``weixin.*`` 三个动作。
+
+        # 为什么是「一个方法 + 三支分支」
+
+        框架层（``actions.WEIXIN_ACTIONS``）把这三个动作原样交给这里 ——
+        它们的「方法名」就是动作名。用同一个入口，与 QQ/Telegram 的
+        ``call_action`` 保持同一形状（框架不用为每个平台记一套调用约定）。
+
+        # 三个动作分别对应 iLink 登录协议的哪一段
+
+        - ``request_login_qr`` → ``POST ilink/bot/get_bot_qrcode?bot_type=N``
+          （``login.get_qrcode``）
+        - ``poll_login`` → ``GET ilink/bot/get_qrcode_status?qrcode=...``
+          （``login.poll_qrcode_status``，长轮询；超时/网络错误按官方文档当 ``wait``）
+        - ``create_bot`` → **协议层没有「创建 bot」这个动作**。iLink 的模型是
+          「扫码 → 拿到 token → bot 就是这个 token 代表的号」。所以这个动作
+          的真实语义是「把凭证装进当前适配器并热生效」，而唯一合法的凭证
+          来源就是 ``poll_login`` 的 ``confirmed`` 结果。编一个 config 是
+          没法让微信 bot 跑起来的 —— 缺 token 就是没有凭证。
+
+        失败一律抛异常（``ValueError`` 参数错 / ``ILinkAuthError`` 认证错），
+        由框架层翻译成 ``PlatformActionError`` 并保留原始原因。
+        """
+        api = self._api
+        if api is None:
+            raise RuntimeError("iLink 适配器未启动或已停止，无法调用平台 action")
+
+        payload = dict(params or {})
+        if name == "weixin.request_login_qr":
+            data = await get_qrcode(
+                api,
+                bot_type=str(payload.get("bot_type") or DEFAULT_BOT_TYPE),
+                local_tokens=self._local_tokens(),
+            )
+            return {
+                "qrcode": str(data.get("qrcode", "") or "").strip(),
+                "qrcode_img_content": str(data.get("qrcode_img_content", "") or "").strip(),
+                # 官方文档的 interval 是「再轮一次之前等几秒」。服务端没给就用
+                # 本适配器自己那套保守值。
+                "interval": float(data.get("interval") or DEFAULT_QR_POLL_INTERVAL),
+            }
+
+        if name == "weixin.poll_login":
+            qrcode = str(payload.get("qrcode") or "").strip()
+            if not qrcode:
+                raise ValueError("weixin.poll_login 需要 qrcode")
+            raw = await poll_qrcode_status(
+                api,
+                qrcode,
+                verify_code=str(payload.get("verify_code") or ""),
+                base_url=api.base_url,
+                timeout_seconds=float(
+                    payload.get("timeout_seconds") or DEFAULT_QR_POLL_TIMEOUT_SECONDS
+                ),
+            )
+            status = str(raw.get("status", "") or "wait").strip() or "wait"
+            # 「已确认」时**顺手装进适配器**：调用方（插件）拿到凭证之后本来
+            # 就该让 bot 能用。多一步「再调 create_bot」只会多一个忘调的坑。
+            if status == "confirmed":
+                state = _state_from_confirmed(raw, default_base_url=api.base_url)
+                self._apply_login(state)
+                return {
+                    "status": status,
+                    "token": state.token,
+                    "account_id": state.bot_id,
+                    "base_url": state.base_url,
+                    "user_id": state.user_id,
+                }
+            return {"status": status}
+
+        if name == "weixin.create_bot":
+            config = payload.get("config")
+            if not isinstance(config, Mapping):
+                raise ValueError(
+                    "weixin.create_bot 需要 config（weixin.poll_login 的 confirmed 结果）"
+                )
+            token = str(
+                config.get("weixin_oc_token") or config.get("token") or ""
+            ).strip()
+            if not token:
+                raise ValueError(
+                    "weixin.create_bot 的 config 缺少 weixin_oc_token：iLink 的 bot 凭证"
+                    "只能来自扫码（weixin.poll_login 的 confirmed 结果），没有凭证就没有 bot 可建"
+                )
+            state = LoginState(
+                token=token,
+                base_url=str(
+                    config.get("weixin_oc_base_url") or config.get("base_url") or ""
+                ).strip(),
+                bot_id=str(
+                    config.get("weixin_oc_account_id") or config.get("account_id") or ""
+                ).strip(),
+                user_id=str(config.get("user_id") or "").strip(),
+            )
+            self._apply_login(state)
+            return {
+                "bot_id": state.bot_id,
+                "user_id": state.user_id,
+                "base_url": state.effective_base_url(),
+                "hot_loaded": True,
+            }
+
+        raise ValueError(f"ILinkAdapter 不认识的平台 action: {name!r}")
+
+    def _local_tokens(self) -> list[str]:
+        """本地已有的 token（``get_qrcode`` 的防重复绑定用）。本进程只持一个。"""
+        token = self._login.token.strip()
+        return [token] if token else []
+
+    def _apply_login(self, state: LoginState) -> None:
+        """把一份新凭证装进适配器并落盘（热生效，不重启）。
+
+        # 为什么必须同时改 api 的两个字段
+
+        ``ILinkAPI`` 的 ``token`` 与 ``base_url`` 都是**可变的**：``base_url``
+        在扫码成功后由服务端下发（见 ``LoginState.effective_base_url`` 的注释
+        ——「收不到消息的头号原因」就是忘了覆盖它）。
+
+        只改自己的 ``_login`` 而漏掉 api，会让适配器「日志显示已登录、
+        请求却仍打到默认 host」—— 那是最难查的一类状态不一致。
+        """
+        self._login = state
+        api = self._api
+        if api is not None:
+            api.token = state.token
+            api.base_url = state.effective_base_url()
+        self._persist()
+        if self.is_attached:
+            self.ctx.logger.info("iLink 凭证已更新并落盘：%s", state.describe())
 
 
 # --------------------------------------------------------------------------- #

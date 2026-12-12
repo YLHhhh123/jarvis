@@ -141,6 +141,18 @@ pub struct ExecServer {
     handshaked: bool,
     /// 累计处理的任务数，仅用于日志。
     tasks_handled: u64,
+    /// 媒体下载后端（可选）。
+    ///
+    /// # 为什么它在这里而不是注册表里
+    ///
+    /// `BackendRegistry::aggregate_capabilities` 会取各后端 `max_concurrent`
+    /// 的**最小值**进 `Ready` 帧。下载不是任务，它不占并发槽 —— 把它注册
+    /// 进去（`default` 是 1）会让整个执行部自报「只能并发 1」，
+    /// 那是一次静默的能力退化。所以它由 server 直接持有。
+    ///
+    /// `None` 时 `Frame::MediaDownload` 会拿到一条明确的 `ok=false`
+    /// （「执行部没有装配 media 后端」），而不是静默丢弃让宿主等到超时。
+    media: Option<Arc<crate::builtin::media::MediaBackend>>,
 }
 
 impl std::fmt::Debug for ExecServer {
@@ -165,6 +177,7 @@ impl ExecServer {
             rx,
             handshaked: false,
             tasks_handled: 0,
+            media: None,
         }
     }
 
@@ -206,6 +219,26 @@ impl ExecServer {
     /// 访问注册表（诊断 / 动态加后端时用）。
     pub fn registry(&self) -> &Arc<BackendRegistry> {
         &self.registry
+    }
+
+    /// 装一个媒体下载后端（`Frame::MediaDownload` 的执行体）。
+    ///
+    /// # 为什么是 builder 而不是构造参数
+    ///
+    /// 现有的三处 `ExecServer::from_registry` 调用点（`jarvis exec`、
+    /// `jarvis exec --listen`、以及一堆测试）都不关心下载。做成构造参数
+    /// 会逼它们全部多传一个 `None`，而那个 `None` 在可读性上是纯噪音。
+    ///
+    /// 不装时该帧拿到明确的 `ok=false`（见 `on_media_download`）——
+    /// 与「装了但没有文件系统权限」是两件可区分的事。
+    pub fn with_media(mut self, media: crate::builtin::media::MediaBackend) -> Self {
+        self.media = Some(Arc::new(media));
+        self
+    }
+
+    /// 有没有装媒体后端（诊断 / 测试用）。
+    pub fn has_media(&self) -> bool {
+        self.media.is_some()
     }
 
     /// 方便调用方自己持有出站端（比如同时接一个 tracer）。
@@ -387,6 +420,12 @@ impl ExecServer {
             // 在 dispatch 里 await 它会堵住读循环 —— 那正是本模块开头那条
             // 「serve 永不被单个任务阻塞」的铁律，`Task` 也是这么处理的。
             Frame::PlatformCall(c) => self.on_platform_call(c),
+            // 媒体下载：宿主能力里唯一需要执行部的一个。
+            //
+            // 它**不是平台动作**：语义词完全不同（「把这个 URL 落到本地文件」
+            // 与「把这个动作发给某个平台的适配器」）。所以是独立的帧与独立的
+            // 分发分支，不是 `PlatformCall` 上的一条 if。
+            Frame::MediaDownload(d) => self.on_media_download(d),
             // 适配器表的下游副本：决策部收 HTTP 报到，推给这里。
             Frame::AdapterUpsert(u) => self.on_adapter_upsert(u),
             Frame::AdapterRemove(r) => self.on_adapter_remove(r),
@@ -528,6 +567,58 @@ impl ExecServer {
         if let Err(e) = self.tx.try_send(frame) {
             tracing::warn!(error = %e, "回帧失败（通道繁忙或已关闭）");
         }
+    }
+
+    /// 处理一次媒体下载。
+    ///
+    /// # 与 `on_platform_call` 的三处相同、一处不同
+    ///
+    /// 相同：要握手前置、要 `spawn`（下载可能几秒，不能堵读循环）、
+    /// 失败不变成 `ProtoError`（应答复用 `PlatformResultFrame`，
+    /// 宿主按 `request_id` 配对）。
+    ///
+    /// 不同：它**不占 `ProcessTable`** 且**不看注册表** —— 下载没有任务
+    /// 语义，也不需要「哪个后端支持它」这个问题（只有一个实现）。
+    ///
+    /// # 为什么没装后端时要回帧
+    ///
+    /// 不回帧 = 宿主等到超时，报「等了 20 秒」这种与真实原因无关的错。
+    /// 而真实原因（「这个部署没开下载」）本来是可以用一句话说清的。
+    fn on_media_download(&mut self, req: jarvis_proto::MediaDownloadRequest) -> Result<()> {
+        let request_id = req.request_id.clone();
+        if !self.handshaked {
+            self.reply(Frame::PlatformResult(jarvis_proto::PlatformResultFrame {
+                request_id,
+                ok: false,
+                result: serde_json::Value::Null,
+                error: "未握手：执行部还没完成 Hello/Ready 往返".into(),
+            }));
+            return Ok(());
+        }
+
+        let media = self.media.clone();
+        let tx = self.tx.clone();
+
+        tokio::spawn(async move {
+            let frame = match media {
+                Some(m) => m.download(&req).await,
+                None => jarvis_proto::PlatformResultFrame {
+                    request_id: req.request_id.clone(),
+                    ok: false,
+                    result: serde_json::Value::Null,
+                    error: "[media_unavailable] 执行部没有装配 media 后端\
+                            （`ExecServer::with_media` 未调用），media.download 不可用"
+                        .into(),
+                },
+            };
+            // 与平台动作同口径：用 `send` 而不是 `try_send` —— 通道满时
+            // 丢弃会让宿主等到超时，等几十毫秒比丢帧好。
+            if let Err(e) = tx.send(Frame::PlatformResult(frame)).await {
+                tracing::warn!(error = %e, "回媒体下载结果失败（通道已关闭）");
+            }
+        });
+
+        Ok(())
     }
 
     fn on_hello(&mut self, h: Hello) -> Result<()> {

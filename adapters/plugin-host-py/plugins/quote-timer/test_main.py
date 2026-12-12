@@ -1040,10 +1040,30 @@ class ManifestTest(unittest.TestCase):
             with self.subTest(action=action):
                 platform_api.spec(action)
 
-    def test_missing_actions_absent_from_catalog(self):
+    def test_missing_actions_are_not_implemented_by_this_plugin(self):
+        """``MISSING_ACTIONS`` 的语义是「**本插件**还没实现」，不是「目录里没有」。
+
+        这条原本写的是 ``assertNotIn(action, platform_api.CATALOG)`` ——
+        那在当初成立（CATALOG 只有两个通用动作），但它把**两个不同的事实**
+        混成了一个断言：
+
+        1. 平台根本没有这个动作（``message.send_record`` / ``message.send_video``
+           / ``media.download_local``）—— 那是真缺口；
+        2. 平台有这个动作，但本插件还没接上（``message.send_file`` 现在就是
+           这一类：框架与 QQ 适配器都已实现，本插件的转发循环仍只发
+           text / image）。
+
+        第 2 类会随着适配器补动作**自然地从「目录里没有」变成「目录里有」**，
+        而那不代表本插件的行为变了。所以断言改成钉住本插件自己的契约：
+        这些动作不能同时出现在 ``REQUIRED_ACTIONS``（声称要用的）里。
+        """
         for action in qt.MISSING_ACTIONS:
             with self.subTest(action=action):
-                self.assertNotIn(action, platform_api.CATALOG)
+                self.assertNotIn(
+                    action,
+                    qt.REQUIRED_ACTIONS,
+                    f"{action} 同时出现在 REQUIRED 与 MISSING 里，声明自相矛盾",
+                )
 
 
 if __name__ == "__main__":

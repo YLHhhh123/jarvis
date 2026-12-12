@@ -86,7 +86,9 @@ use serde::{Deserialize, Serialize};
 // `jarvis_proto::plugin` 是插件协议的子模块 —— 让 `lib.rs` 反向依赖子模块的
 // 类型会形成一个只为了一个 struct 的循环引用。所以两个结构体留在一处
 // （lib.rs），这里只把它们挂进 `PluginFrame` 枚举。
-pub use crate::{PlatformCallRequest, PlatformResultFrame};
+//
+// v5 的宿主能力帧同理（`HostCallRequest` / `HostResultFrame`）。
+pub use crate::{HostCallRequest, HostResultFrame, PlatformCallRequest, PlatformResultFrame};
 
 /// 插件宿主的协议帧。
 ///
@@ -218,6 +220,37 @@ pub enum PluginFrame {
     /// 适配器不在线、平台侧拒绝），不是协议错误。宿主把它原样抛回给
     /// 插件，插件据此决定降级还是报错。
     PlatformResult(PlatformResultFrame),
+
+    // ------------------------------------------------------------------
+    // 版本 5：宿主能力位
+    // ------------------------------------------------------------------
+    //
+    // # 与 v4 的根本差别：**这条链不进执行部**
+    //
+    // 平台动作问的是「外面那个平台」—— 那件事只有适配器知道，所以请求要
+    // 经执行部转一手。宿主能力问的是「我们这个系统自己知道什么」：
+    // 内核注册了哪些工具、库里有哪些人格、配置里有没有权限分级。
+    // 适配器对这些一无所知，转给它只会得到一条「没有在线适配器」——
+    // 一个与真实原因毫不相干的错误。
+    //
+    // 所以 `HostCall` 由宿主发出、**到内核就停**。`media.download` 是唯一
+    // 一个需要执行部的能力（它有网络与文件系统），而那一次转手由内核完成，
+    // 宿主看不到 —— 它只看到「问内核，内核回答」。
+    //
+    // # 为什么方向仍然是宿主发起
+    //
+    // 与 v4 同因：插件的业务逻辑在运行中忽然要「列一下命令表」，那一刻
+    // 内核并没有在问它任何事。做成「内核轮询宿主有没有想问的」等于把推送
+    // 变成拉取，延迟与 CPU 都白花。
+    /// 一次宿主能力调用：宿主 → 内核（**不经执行部**）。
+    HostCall(HostCallRequest),
+
+    /// 宿主能力的结果：内核 → 宿主。
+    ///
+    /// `ok=false` 同样是**业务结果**：内核不认识这个动作、需要配置里先定义
+    /// 管理员、下载被沙箱拒了 —— 全都是正常回答，宿主转成
+    /// `HostCapabilityMissing` 抛回插件。
+    HostResult(HostResultFrame),
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +543,7 @@ pub struct ToolResultFrame {
 /// | 2 | `ChatChunk` / `ChatDone`（流式） | 回 `ChatOk`，失去逐字效果 |
 /// | 3 | `HookList*` / `HookCall` / `HookResult` / `ToolList*` / `ToolCall` / `ToolResult` | 钩子表为空，正常跑 |
 /// | 4 | `PlatformCall` / `PlatformResult`（平台能力位） | 宿主不认识这两帧 → 平台动作全部失败，对话/钩子/工具不受影响 |
+/// | 5 | `HostCall` / `HostResult`（宿主能力位） | 宿主不认识这两帧 → 宿主能力全部失败，对话/钩子/工具/平台动作不受影响 |
 ///
 /// 版本 3 的兼容策略与 2 不同：2 是「老宿主回老帧，新决策部认两种收尾」；
 /// 3 是「新决策部**先问**老宿主有哪些钩子，老宿主不认识 `HookList` 就会
@@ -522,7 +556,7 @@ pub struct ToolResultFrame {
 /// 决策部时，决策部不认识 `PlatformCall` 会忽略它 —— 宿主的等待表里那条
 /// 请求最终超时，插件拿到一条明确的「没有响应」错误。**不能**把它降级成
 /// 「静默成功」：那会让插件以为消息发出去了。
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// 握手请求。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -716,6 +750,7 @@ impl PluginFrame {
                 | PluginFrame::ToolListOk(_)
                 | PluginFrame::ToolResult(_)
                 | PluginFrame::PlatformResult(_)
+                | PluginFrame::HostResult(_)
         )
     }
 
@@ -747,6 +782,8 @@ impl PluginFrame {
             PluginFrame::ToolResult(r) => Some(&r.request_id),
             PluginFrame::PlatformCall(r) => Some(&r.request_id),
             PluginFrame::PlatformResult(r) => Some(&r.request_id),
+            PluginFrame::HostCall(r) => Some(&r.request_id),
+            PluginFrame::HostResult(r) => Some(&r.request_id),
             _ => None,
         }
     }
@@ -763,6 +800,8 @@ impl PluginFrame {
     /// 「谁该处理它、谁来回答」这件事上与 `Chat` 完全同构：
     /// 决策部（经执行部）处理，回一个带同一 `request_id` 的应答。
     /// 读循环按这个判据分发，于是平台动作不需要第二套状态机。
+    ///
+    /// `HostCall` 同理，只是它的处理者只有决策部自己。
     pub fn is_request(&self) -> bool {
         matches!(
             self,
@@ -772,6 +811,7 @@ impl PluginFrame {
                 | PluginFrame::ToolList(_)
                 | PluginFrame::ToolCall(_)
                 | PluginFrame::PlatformCall(_)
+                | PluginFrame::HostCall(_)
         )
     }
 
@@ -796,6 +836,7 @@ impl PluginFrame {
                 | PluginFrame::ToolListOk(_)
                 | PluginFrame::ToolResult(_)
                 | PluginFrame::PlatformResult(_)
+                | PluginFrame::HostResult(_)
                 | PluginFrame::Bye(_)
         )
     }
@@ -916,8 +957,9 @@ mod tests {
         // 这条测试让「不小心改回去」变成一次编译后立刻可见的失败。
         //
         // 名字保留 `is_three` 是历史：它守的是「版本必须显式且被测试盯着」，
-        // 而不是某个具体数字。数字随协议前进（4 = 平台能力位）。
-        assert_eq!(PROTOCOL_VERSION, 4, "版本 4 才带平台能力帧");
+        // 而不是某个具体数字。数字随协议前进
+        // （4 = 平台能力位，5 = 宿主能力位）。
+        assert_eq!(PROTOCOL_VERSION, 5, "版本 5 才带宿主能力帧");
     }
 
     #[test]
@@ -1307,6 +1349,17 @@ mod tests {
                 result: serde_json::Value::Null,
                 error: String::new(),
             }),
+            PluginFrame::HostCall(HostCallRequest {
+                request_id: "id-hostcall".into(),
+                action: "host.list_commands".into(),
+                params: serde_json::Value::Null,
+            }),
+            PluginFrame::HostResult(HostResultFrame {
+                request_id: "id-hostresult".into(),
+                ok: true,
+                result: serde_json::Value::Null,
+                error: String::new(),
+            }),
         ];
 
         for f in cases {
@@ -1360,6 +1413,11 @@ mod tests {
                 session_id: "qq:group:1".into(),
                 params: serde_json::Value::Null,
             }),
+            PluginFrame::HostCall(HostCallRequest {
+                request_id: "f".into(),
+                action: "host.list_commands".into(),
+                params: serde_json::Value::Null,
+            }),
         ];
         for f in paired {
             assert!(f.is_request(), "{f:?} 应当是请求帧");
@@ -1383,6 +1441,18 @@ mod tests {
             }),
             PluginFrame::PlatformResult(PlatformResultFrame {
                 request_id: "e".into(),
+                ok: true,
+                result: serde_json::Value::Null,
+                error: String::new(),
+            }),
+            PluginFrame::PlatformResult(PlatformResultFrame {
+                request_id: "e".into(),
+                ok: true,
+                result: serde_json::Value::Null,
+                error: String::new(),
+            }),
+            PluginFrame::HostResult(HostResultFrame {
+                request_id: "f".into(),
                 ok: true,
                 result: serde_json::Value::Null,
                 error: String::new(),
@@ -1543,5 +1613,133 @@ mod tests {
         assert!(result.is_response(), "应答");
         assert!(result.is_final(), "平台结果没有后续增量");
         assert!(!result.is_request());
+    }
+
+    // ===== 版本 5：宿主能力帧 =====
+
+    /// `HostCall` 的往返与线上形状。
+    #[test]
+    fn host_call_roundtrips() {
+        let f = PluginFrame::HostCall(HostCallRequest {
+            request_id: "hc-1".into(),
+            action: "host.list_commands".into(),
+            params: serde_json::json!({}),
+        });
+        assert_eq!(roundtrip(&f), f);
+
+        let s = serde_json::to_string(&f).expect("应当可序列化");
+        assert!(s.contains(r#""type":"host_call""#), "变体名要蛇形: {s}");
+        assert!(
+            s.contains(r#""action":"host.list_commands""#),
+            "动作名是跨语言契约: {s}"
+        );
+    }
+
+    /// `HostResult` 两种形态都要往返：成功带 `result`，失败带 `error`。
+    #[test]
+    fn host_result_roundtrips_both_shapes() {
+        let ok = PluginFrame::HostResult(HostResultFrame::ok(
+            "hc-1",
+            serde_json::json!({"commands": [{"name": "抽卡"}]}),
+        ));
+        assert_eq!(roundtrip(&ok), ok);
+        match &ok {
+            PluginFrame::HostResult(r) => {
+                assert!(r.ok);
+                assert_eq!(r.result["commands"][0]["name"], "抽卡");
+                assert_eq!(r.error, "");
+            }
+            other => panic!("类型错了: {other:?}"),
+        }
+
+        let bad = PluginFrame::HostResult(HostResultFrame::failed(
+            "hc-2",
+            "Jarvis 没有权限分级系统，需要先在配置里定义管理员",
+        ));
+        assert_eq!(roundtrip(&bad), bad);
+        match &bad {
+            PluginFrame::HostResult(r) => {
+                assert!(!r.ok);
+                assert!(r.result.is_null(), "失败时不该伪造结果");
+                assert!(r.error.contains("权限分级"), "原因要原样过去: {}", r.error);
+            }
+            other => panic!("类型错了: {other:?}"),
+        }
+    }
+
+    /// **缺字段容忍**：`params` 有 `#[serde(default)]`。
+    ///
+    /// `host.list_commands` / `host.list_personas` 两个动作一个参数都不要。
+    /// 若 `params` 必填，宿主就得为它们编一个 `{}` —— 那是「用假数据填字段」。
+    #[test]
+    fn host_call_tolerates_missing_params() {
+        let json = r#"{"type":"host_call","request_id":"hc","action":"host.list_personas"}"#;
+        let f: PluginFrame = serde_json::from_str(json).expect("缺 params 应当可解析");
+        match f {
+            PluginFrame::HostCall(c) => {
+                assert_eq!(c.action, "host.list_personas");
+                assert_eq!(
+                    c.params,
+                    serde_json::Value::Null,
+                    "缺省是 null，不是空对象"
+                );
+            }
+            other => panic!("类型错了: {other:?}"),
+        }
+    }
+
+    /// `HostCall` 是请求、`HostResult` 是收尾应答。
+    #[test]
+    fn host_frames_classify_by_direction() {
+        let call = PluginFrame::HostCall(HostCallRequest {
+            request_id: "hc".into(),
+            action: "host.list_commands".into(),
+            params: serde_json::Value::Null,
+        });
+        assert!(call.is_request(), "宿主发起 → 是请求");
+        assert!(!call.is_response());
+        assert!(!call.is_final(), "请求还没结束，等应答");
+
+        let result = PluginFrame::HostResult(HostResultFrame::ok(
+            "hc",
+            serde_json::Value::Null,
+        ));
+        assert!(result.is_response(), "应答");
+        assert!(result.is_final(), "宿主能力结果没有后续增量");
+        assert!(!result.is_request());
+    }
+
+    /// **宿主能力帧与平台动作帧是两对不同的帧。**
+    ///
+    /// 这条守的是「不要在 `PlatformCall` 那条链上加分支」这条设计约束：
+    /// 两种语义各有自己的帧类型，所以读循环不需要按 action 名判断该往哪走。
+    #[test]
+    fn host_call_is_not_platform_call() {
+        let host = PluginFrame::HostCall(HostCallRequest {
+            request_id: "x".into(),
+            action: "host.list_commands".into(),
+            params: serde_json::Value::Null,
+        });
+        let platform = PluginFrame::PlatformCall(PlatformCallRequest {
+            request_id: "x".into(),
+            action: "message.send_text".into(),
+            session_id: "qq:group:1".into(),
+            params: serde_json::Value::Null,
+        });
+        let host_line = serde_json::to_string(&host).unwrap();
+        let platform_line = serde_json::to_string(&platform).unwrap();
+        assert!(!host_line.contains("platform_call"), "{host_line}");
+        assert!(!platform_line.contains("host_call"), "{platform_line}");
+        // 两者的应答也不是同一个类型（失败原因的集合不重叠）。
+        let host_result = PluginFrame::HostResult(HostResultFrame::failed("x", "内核没有这个概念"));
+        let platform_result =
+            PluginFrame::PlatformResult(PlatformResultFrame {
+                request_id: "x".into(),
+                ok: false,
+                result: serde_json::Value::Null,
+                error: "没有在线适配器".into(),
+            });
+        assert!(host_result.is_response() && platform_result.is_response());
+        assert_ne!(host_result, platform_result, "两种应答必须是不同类型");
     }
 }

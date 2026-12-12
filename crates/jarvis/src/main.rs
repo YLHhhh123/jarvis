@@ -34,6 +34,11 @@ mod config_file;
 mod compress_cron;
 mod cron;
 mod ingress;
+/// 宿主能力（`host_api`）的内核侧实现。
+///
+/// 三个数据源（工具表 / 人格库 / 配置）分属三层，所以实现在装配层而不是
+/// `jarvis-brain` —— 见模块文档的依赖方向说明。
+mod host_abilities;
 mod kb_api;
 mod kb_state;
 mod link_api;
@@ -1442,6 +1447,9 @@ async fn run_chat(cfg: &AppConfig, cwd: PathBuf, config_path: Option<&std::path:
         exec,
         persona,
         persona_state,
+        // REPL 是单轮调试入口，不挂宿主能力（它没有钩子宿主 ——
+        // 宿主能力是「钩子宿主里的插件」才需要的通道）。
+        host_abilities: _host_abilities,
         evolve_cfg,
         guard: evolve_guard,
         reflector: evolve_reflector,

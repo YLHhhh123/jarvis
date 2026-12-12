@@ -65,11 +65,40 @@ def make_action_app(handler: PlatformActionHandler, *, adapter_id: str) -> web.A
 
     单独一个函数（而不是塞进 ``ActionServer``）是为了让测试能直接用
     ``aiohttp.test_utils`` 起它，不必碰端口与生命周期。
+
+    # 多插件进程：``handler`` 可以是「注册表」
+
+    ``adapter_id`` 为空、且 ``handler`` 带 ``handler_for(name)`` 方法时，本函数
+    按**路径里的 adapter_id** 选插件。理由：一个适配器进程可能同时挂 QQ 与
+    Telegram，它们共用 ``core.jarvis.base_url``（一个端口），只能靠路径区分。
+    此时路径 id 是**选路依据**而不是被校验的值。
+
+    单插件模式（``adapter_id`` 非空）保持原语义：路径 id 必须与自身一致，
+    不一致就 400 —— 动作只会发给自己的 id，不会跨适配器转发。
     """
     app = web.Application()
+    registry = handler if not adapter_id and hasattr(handler, "handler_for") else None
 
     async def handle_action(request: web.Request) -> web.Response:
         path_id = request.match_info.get("adapter_id", "")
+
+        if registry is not None:
+            target = registry.handler_for(path_id)
+            if target is None:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"没有名为 {path_id!r} 的插件（本进程有: "
+                            f"{sorted(registry._handlers)}）"
+                            if hasattr(registry, "_handlers")
+                            else f"没有名为 {path_id!r} 的插件"
+                        ),
+                    },
+                    status=400,
+                )
+            return await _dispatch(request, target, path_id)
+
         if path_id != adapter_id:
             return web.json_response(
                 {
@@ -82,58 +111,24 @@ def make_action_app(handler: PlatformActionHandler, *, adapter_id: str) -> web.A
                 status=400,
             )
 
-        try:
-            raw = await request.text()
-            payload = json.loads(raw) if raw.strip() else {}
-        except (ValueError, TypeError) as exc:
-            return web.json_response(
-                {"ok": False, "error": f"请求体不是合法 JSON: {exc}"},
-                status=400,
-            )
-
-        if not isinstance(payload, Mapping):
-            return web.json_response(
-                {"ok": False, "error": f"请求体必须是 JSON 对象，收到 {type(payload).__name__}"},
-                status=400,
-            )
-
-        action = payload.get("action")
-        if not isinstance(action, str) or not action.strip():
-            return web.json_response(
-                {"ok": False, "error": "请求体缺少 `action`（必须是非空字符串）"},
-                status=400,
-            )
-        params = payload.get("params") or {}
-        if not isinstance(params, Mapping):
-            return web.json_response(
-                {"ok": False, "error": f"`params` 必须是 JSON 对象，收到 {type(params).__name__}"},
-                status=400,
-            )
-
-        try:
-            result = await handler.call(action.strip(), params)
-        except PlatformCapabilityMissing as exc:
-            # 200 而不是 4xx：见模块头。
-            logger.warning("动作不支持 action=%s: %s", action, exc)
-            return web.json_response({"ok": False, "error": str(exc)})
-        except PlatformActionError as exc:
-            logger.warning("动作执行失败 action=%s: %s", action, exc)
-            return web.json_response({"ok": False, "error": str(exc)})
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 平台实现里的一切异常
-            logger.exception("动作执行出现未预期异常 action=%s", action)
-            return web.json_response(
-                {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            )
-
-        logger.info("动作完成 action=%s", action)
-        return web.json_response({"ok": True, "result": result})
+        return await _dispatch(request, handler, path_id)
 
     app.router.add_post(ACTION_PATH, handle_action)
 
     async def handle_health(_request: web.Request) -> web.Response:
         """一个极小的健康检查。执行部用不到它，但运维 curl 一下很有用。"""
+        if registry is not None:
+            return web.json_response(
+                {
+                    "ok": True,
+                    "multi": True,
+                    "plugins": sorted(getattr(registry, "_handlers", {})),
+                    "actions": {
+                        name: registry.actions_for(name)
+                        for name in sorted(getattr(registry, "_handlers", {}))
+                    },
+                }
+            )
         return web.json_response(
             {
                 "ok": True,
@@ -144,6 +139,59 @@ def make_action_app(handler: PlatformActionHandler, *, adapter_id: str) -> web.A
 
     app.router.add_get("/v1/adapter/health", handle_health)
     return app
+
+
+async def _dispatch(
+    request: web.Request, handler: PlatformActionHandler, label: str
+) -> web.Response:
+    """解析请求体、调 handler、把结果翻译成响应。**所有错误形状都在这里。**"""
+    try:
+        raw = await request.text()
+        payload = json.loads(raw) if raw.strip() else {}
+    except (ValueError, TypeError) as exc:
+        return web.json_response(
+            {"ok": False, "error": f"请求体不是合法 JSON: {exc}"},
+            status=400,
+        )
+
+    if not isinstance(payload, Mapping):
+        return web.json_response(
+            {"ok": False, "error": f"请求体必须是 JSON 对象，收到 {type(payload).__name__}"},
+            status=400,
+        )
+
+    action = payload.get("action")
+    if not isinstance(action, str) or not action.strip():
+        return web.json_response(
+            {"ok": False, "error": "请求体缺少 `action`（必须是非空字符串）"},
+            status=400,
+        )
+    params = payload.get("params") or {}
+    if not isinstance(params, Mapping):
+        return web.json_response(
+            {"ok": False, "error": f"`params` 必须是 JSON 对象，收到 {type(params).__name__}"},
+            status=400,
+        )
+
+    try:
+        result = await handler.call(action.strip(), params)
+    except PlatformCapabilityMissing as exc:
+        # 200 而不是 4xx：见模块头。
+        logger.warning("动作不支持 adapter=%s action=%s: %s", label, action, exc)
+        return web.json_response({"ok": False, "error": str(exc)})
+    except PlatformActionError as exc:
+        logger.warning("动作执行失败 adapter=%s action=%s: %s", label, action, exc)
+        return web.json_response({"ok": False, "error": str(exc)})
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 平台实现里的一切异常
+        logger.exception("动作执行出现未预期异常 adapter=%s action=%s", label, action)
+        return web.json_response(
+            {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        )
+
+    logger.info("动作完成 adapter=%s action=%s", label, action)
+    return web.json_response({"ok": True, "result": result})
 
 
 class ActionServer:

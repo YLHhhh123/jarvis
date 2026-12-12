@@ -46,6 +46,9 @@ from typing import Any, Iterable, Mapping, Sequence
 import frames as frames_mod
 import frames_v3 as v3
 import frames_v4 as v4
+import frames_v5 as v5
+import host_api
+import host_client
 import platform_api
 import platform_client
 import plugin_api
@@ -373,6 +376,12 @@ class PluginHost:
         # 插件在模块导入期问一次 ``supports()`` 就会拿到一个后来变假的答案。
         # 握手之后才装，意味着「内核在」与「平台通道在」是同一件事。
         self.platform: platform_client.HostPlatformClient | None = None
+        #: 宿主能力客户端。``None`` = 还没装（握手之前，或内核版本 < 5）。
+        #:
+        #: 与 ``platform`` 同一套理由：装太早会让 ``host_api.supports()``
+        #: 报一个后来变假的 True。它**只在 v5 及以上注入** —— 老内核不认识
+        #: ``host_call``，注进去只会让插件的调用等到超时。
+        self.capabilities_client: host_client.HostCapabilityClient | None = None
 
     # -- 帧分发 ----------------------------------------------------------
 
@@ -406,6 +415,13 @@ class PluginHost:
         # 「不该由内核发来的帧」那条兜底之前处理，否则会被当成协议违规。
         if isinstance(frame, v4.PlatformResult):
             self.on_platform_result(frame)
+            return
+        # --- 内核 v5：宿主能力的结果 ---
+        #
+        # 与 `PlatformResult` 同一条理由：它是「宿主发出请求、内核回结果」
+        # 的方向，必须在「不该由内核发来的帧」那条兜底之前处理。
+        if isinstance(frame, v5.HostResult):
+            self.on_host_result(frame)
             return
         # 内核可能比宿主新。已知帧类型里出现"宿主不该收到"的（Ready/ChatOk/...）
         # 说明对面接错了管道 —— 记日志但不自杀，让内核自己发现请求没回。
@@ -495,6 +511,30 @@ class PluginHost:
             log(
                 f"[platform] 内核协议版本 {version} < 4，不注入平台客户端"
                 f"（插件调用会立刻报「没有平台通道」，而不是等超时）"
+            )
+
+        # ---- 宿主能力通道：v5 及以上才注入 ----
+        #
+        # # 为什么与平台通道分开判断
+        #
+        # 两个能力位是**独立演进**的：内核可能到了 v4（有平台动作）但还没到
+        # v5（没有宿主能力）。用一个版本号判两件事，会在那种部署里把
+        # `host_api` 的调用送进一条永远等不到回应的路。
+        #
+        # 老内核不注入时 `host_api` 保持默认（`UnsupportedHostClient`），
+        # 插件拿到的是一条立刻抛的「没有宿主通道」—— 与等 30 秒超时相比，
+        # 那是天壤之别：前者能立刻降级，后者把整轮对话挂住。
+        if version >= v5.PROTOCOL_V5:
+            self.capabilities_client = host_client.install_into(
+                self.writer.write,
+                actions=None,
+            )
+            log("[host] 宿主能力通道已注入（host_api.set_client）")
+        else:
+            self.capabilities_client = None
+            log(
+                f"[host] 内核协议版本 {version} < 5，不注入宿主能力客户端"
+                f"（插件调用会立刻报「没有宿主通道」，而不是等超时）"
             )
 
     # -- Chat ------------------------------------------------------------
@@ -779,6 +819,31 @@ class PluginHost:
             # 不是错误，记 debug 级就够（超时是常见路径）。
             log(f"[platform:{frame.request_id}] 无人认领的结果（可能已超时），已丢弃")
 
+    # -- 宿主能力（内核 v5） ---------------------------------------------
+
+    def on_host_result(self, frame: "v5.HostResult") -> None:
+        """宿主发出去的能力调用有结果了。**同步**处理：只兑现一个 future。
+
+        # 为什么必须同步且极快
+
+        它跑在读线程上。这里做任何慢操作（写盘、等 IO）都会让下一条
+        `HookCall` 排在后面 —— 而钩子是「过路检查」，慢一个就拖住整轮。
+        实现上只有一次字典 pop 与一次 `call_soon_threadsafe`。
+        """
+        self.note_good_frame()
+        delivered = self.capabilities_client is not None and self.capabilities_client.deliver(
+            frame
+        )
+        if delivered:
+            log(
+                f"[host:{frame.request_id}] -> ok={frame.ok}"
+                + (f" error={frame.error[:120]}" if frame.error else "")
+            )
+        else:
+            # 无人认领：请求已超时，或对端回了一个本进程没发过的 id。
+            # 不是错误，记 debug 级就够（超时是常见路径）。
+            log(f"[host:{frame.request_id}] 无人认领的结果（可能已超时），已丢弃")
+
     def on_tool_list(self, frame: "v3.ToolList") -> None:
         specs = [
             v3.WireToolSpec(
@@ -865,6 +930,23 @@ class PluginHost:
         remaining = self.runner.drain(self.config.drain_timeout)
         if remaining:
             log(f"[shutdown] {remaining} 个请求在 {self.config.drain_timeout}s 内没跑完，直接放弃")
+        # 两条通道上的等待者都要叫醒。
+        #
+        # # 为什么不叫醒只是「慢一点」而不是「错」
+        #
+        # 内核已经退出（或正在退出），那些请求永远不会有结果。不叫醒的话，
+        # 插件的协程会挂到自己的超时（默认 30 秒），而这 30 秒里
+        # `self.runner.stop()` 之后的事件循环已经不会再跑业务协程 ——
+        # 那段时间纯粹是在等一个不可能到来的帧。
+        for name, client in (
+            ("平台", self.platform),
+            ("宿主能力", self.capabilities_client),
+        ):
+            if client is None:
+                continue
+            n = client.fail_all_pending(reason)
+            if n:
+                log(f"[shutdown] {name}通道上 {n} 个在途调用已叫醒（{reason}）")
         if notify and not self.bye_sent:
             try:
                 self.writer.write(Bye(reason=reason))
