@@ -714,9 +714,13 @@ class PluginHost:
         ident = payload.get("ident")
         if not isinstance(ident, dict):
             return
-        sid = ident.get("session_id")
-        if isinstance(sid, str) and sid.strip():
-            self.platform.set_session(sid)
+        # 传整份 ident 而不是只传 session_id。
+        #
+        # `session.context` 需要 `sender_id` / `role` 才答得出「谁在说话、
+        # 是不是管理员」，而那些字段只在 ident 里。只传 session_id 的话
+        # 插件得自己从 `ctx.get("ident")` 抠出来再传进动作参数 ——
+        # 漏了不报错，只是 `is_admin` 永远是 False。
+        self.platform.set_ident(ident)
 
     async def _run_hooks(
         self, records: Sequence[Any], hook_name: str, payload: Any

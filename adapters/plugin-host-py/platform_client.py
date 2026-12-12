@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 import platform_api
 import frames_v4
@@ -117,6 +117,18 @@ class HostPlatformClient:
         self._send = send
         self._timeout = timeout
         self._session_id = session_id
+        #: 当前这一轮的身份。宿主在每轮钩子调用时刷新（见 `set_ident`）。
+        #:
+        #: # 为什么整份存下来，而不是只存 session_id
+        #:
+        #: `session.context` 的契约是「回答这一轮是谁在说话、在哪个群」。
+        #: 其中的 `sender_id` / `role` **不在 session_id 里** —— 那是入站
+        #: 消息的属性，只有钩子载荷的 `ident` 才有。
+        #:
+        #: 让插件自己 `ctx.get("ident")` 再逐个传进动作参数，既啰嗦又容易漏。
+        #: 漏了的表现是「动作能发出去，但 `is_admin` 永远是 False」——
+        #: 一个不报错的功能缺失。所以宿主记住整份 ident，调用时自动补齐。
+        self._ident: dict[str, str] = {}
         #: 当前会话的 id。宿主的钩子调用会随帧更新它。
         #:
         #: # 为什么必须是可变的
@@ -150,6 +162,26 @@ class HostPlatformClient:
             "failed": 0,
             "timeouts": 0,
         }
+
+    def set_ident(self, ident: Any) -> None:
+        """记下这一轮的身份。宿主在每轮钩子调用时刷新它。
+
+        只认 mapping 里的**非空字符串**；缺的字段保持缺席（不是空串）——
+        「不知道 sender 是谁」与「sender 是空字符串」对插件是两件事。
+
+        同时更新 `session_id`：它是路由依据，`ident` 里有就以它为准。
+        """
+        if not isinstance(ident, Mapping):
+            return
+        cleaned: dict[str, str] = {}
+        for key in ("session_id", "sender_id", "group_id", "platform", "role"):
+            value = ident.get(key)
+            if isinstance(value, str) and value.strip():
+                cleaned[key] = value
+        self._ident = cleaned
+        sid = cleaned.get("session_id")
+        if sid:
+            self._session_id = sid
 
     def set_session(self, session_id: str) -> None:
         """更新「当前会话」。宿主在每轮钩子调用时刷新它。
@@ -194,6 +226,14 @@ class HostPlatformClient:
         self.stats["calls"] += 1
 
         session_id = str(params.pop("session_id", "") or self._session_id)
+        # 把这一轮的其余身份补进动作参数 —— 只补**没给的**。
+        #
+        # 插件显式传的值永远优先（它可能有意覆盖，比如代别人发）。
+        # 补的这几个都是 `session.context` 的输入：不补的话那个动作只能回答
+        # 「在哪个群」，答不出「谁在说话、是不是管理员」。
+        for key in ("sender_id", "group_id", "role"):
+            if key not in params and key in self._ident:
+                params[key] = self._ident[key]
         request_id = f"pc-{uuid.uuid4().hex}"
 
         loop = asyncio.get_running_loop()

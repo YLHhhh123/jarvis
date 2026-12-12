@@ -591,3 +591,82 @@ class SessionTrackingTests(unittest.TestCase):
             ident = payload.get("ident") if isinstance(payload, dict) else None
             if isinstance(ident, dict):
                 self.assertIsNone(ident.get("session_id"))
+
+
+class IdentAutoFillTests(unittest.TestCase):
+    """宿主自动补齐动作参数里的身份字段。
+
+    # 为什么需要它
+
+    `session.context` 的契约是「回答这一轮是谁在说话、在哪个群」。
+    其中 `sender_id` / `role` **不在 session_id 里** —— 那是入站消息的属性，
+    只有钩子载荷的 `ident` 才有。
+
+    让插件自己 `ctx.get("ident")` 再逐个传进动作参数，既啰嗦又容易漏。
+    漏了的表现是「动作能发出去，但 `is_admin` 永远是 False」——
+    一个不报错的功能缺失。所以宿主记住整份 ident，调用时自动补齐。
+    """
+
+    def _client(self) -> Any:
+        from platform_client import HostPlatformClient
+
+        self.sent: list[Any] = []
+        return HostPlatformClient(lambda f: self.sent.append(f), session_id="")
+
+    def _call_and_capture(self, client: Any, action: str, **params: Any) -> Any:
+        """调一次动作，返回写出的那个帧（不等结果 —— 假 sender 不会回）。"""
+        import asyncio
+
+        async def run() -> None:
+            task = asyncio.ensure_future(client.call(action, **params))
+            await asyncio.sleep(0.02)
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+
+        asyncio.run(run())
+        return self.sent[0] if self.sent else None
+
+    def test_ident_fills_sender_and_role(self) -> None:
+        client = self._client()
+        client.set_ident(
+            {"session_id": "qq:group:123", "sender_id": "u42", "role": "admin"}
+        )
+        frame = self._call_and_capture(client, "session.context")
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame.params.get("sender_id"), "u42")
+        self.assertEqual(frame.params.get("role"), "admin")
+
+    def test_explicit_params_win(self) -> None:
+        """插件显式传的值优先 —— 它可能有意覆盖（比如代别人发）。"""
+        client = self._client()
+        client.set_ident({"session_id": "qq:group:123", "sender_id": "u42"})
+        frame = self._call_and_capture(
+            client, "session.context", sender_id="someone-else"
+        )
+        self.assertEqual(frame.params.get("sender_id"), "someone-else")
+
+    def test_empty_ident_values_are_skipped(self) -> None:
+        """空串不当成「有值」—— 不补空串进参数。
+
+        「不知道 sender 是谁」与「sender 是空字符串」对插件是两件事：
+        前者该让 `session.context` 回空，后者会让它以为「有一个 id 为空的用户」。
+        """
+        client = self._client()
+        client.set_ident({"session_id": "qq:g:1", "sender_id": "  ", "role": ""})
+        self.assertNotIn("sender_id", client._ident)
+        self.assertNotIn("role", client._ident)
+
+    def test_set_ident_updates_session(self) -> None:
+        client = self._client()
+        client.set_ident({"session_id": "qq:group:999"})
+        self.assertEqual(client._session_id, "qq:group:999")
+
+    def test_non_mapping_ident_is_ignored(self) -> None:
+        client = self._client()
+        client.set_session("qq:g:1")
+        for junk in (None, "string", 42, ["list"]):
+            client.set_ident(junk)
+        self.assertEqual(client._session_id, "qq:g:1", "非法 ident 不该改动已有会话")
