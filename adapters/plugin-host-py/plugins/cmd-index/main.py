@@ -760,7 +760,7 @@ class CmdIndexPlugin:
             },
             "host_command_action": {
                 "action": COMMAND_LIST_ACTION,
-                "in_catalog": COMMAND_LIST_ACTION in platform_api.CATALOG,
+                "in_catalog": platform_api.known_any(COMMAND_LIST_ACTION),
                 "client_supports": platform_api.supports(COMMAND_LIST_ACTION),
                 "last_error": self.platform_error,
             },

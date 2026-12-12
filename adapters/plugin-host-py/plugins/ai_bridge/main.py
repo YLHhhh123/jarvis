@@ -496,8 +496,8 @@ class AiBridgePlugin:
                     f"宿主没有实现 {DISPATCH_ACTION}（动作在 CATALOG 里，但没有适配器实现）"
                 ),
                 "action": DISPATCH_ACTION,
-                "in_catalog": DISPATCH_ACTION in platform_api.CATALOG,
-                "required_params": list(platform_api.spec(DISPATCH_ACTION).params),
+                "in_catalog": platform_api.known_any(DISPATCH_ACTION),
+                "required_params": list(platform_api.spec_any(DISPATCH_ACTION).params),
                 "command": text,
                 "requested_identity": "bot" if self.run_as_bot else "sender",
             }
@@ -632,7 +632,7 @@ class AiBridgePlugin:
                 f"（CATALOG 里没有 {MISSING_TOOL_ACTION} 之类的读取动作）"
             ),
             "action": MISSING_TOOL_ACTION,
-            "in_catalog": MISSING_TOOL_ACTION in platform_api.CATALOG,
+            "in_catalog": platform_api.known_any(MISSING_TOOL_ACTION),
             "catalog_size": len(platform_api.CATALOG),
             "workaround": (
                 "插件之间的工具调用在 Jarvis 里是「同一个工具表」："
@@ -682,7 +682,7 @@ class AiBridgePlugin:
                 f"CATALOG 里没有 {MISSING_TOOL_ACTION}"
             ),
             "action": MISSING_TOOL_ACTION,
-            "in_catalog": MISSING_TOOL_ACTION in platform_api.CATALOG,
+            "in_catalog": platform_api.known_any(MISSING_TOOL_ACTION),
             "requested": {"tool": tool_name, "args": dict(parsed)},
             "workaround": (
                 "工具表在 Jarvis 里是共享的：模型可以直接按工具名调用，"
@@ -718,26 +718,26 @@ class AiBridgePlugin:
             "actions": {
                 "list_commands": {
                     "action": COMMAND_LIST_ACTION,
-                    "in_catalog": COMMAND_LIST_ACTION in platform_api.CATALOG,
+                    "in_catalog": platform_api.known_any(COMMAND_LIST_ACTION),
                     "client_supports": platform_api.supports(COMMAND_LIST_ACTION),
                 },
                 "dispatch": {
                     "action": DISPATCH_ACTION,
-                    "in_catalog": DISPATCH_ACTION in platform_api.CATALOG,
+                    "in_catalog": platform_api.known_any(DISPATCH_ACTION),
                     "client_supports": platform_api.supports(DISPATCH_ACTION),
-                    "required_params": list(platform_api.spec(DISPATCH_ACTION).params),
+                    "required_params": list(platform_api.spec_any(DISPATCH_ACTION).params),
                     "note": "动作在目录里，但需要适配器实现；私聊没有等价通道",
                 },
                 "tool_dispatch": {
                     "action": MISSING_TOOL_ACTION,
-                    "in_catalog": MISSING_TOOL_ACTION in platform_api.CATALOG,
+                    "in_catalog": platform_api.known_any(MISSING_TOOL_ACTION),
                 },
             },
             "dispatches": self.dispatches,
             "last_dispatch": self.last_dispatch,
             "capability_gap": {
                 "command_dispatcher": not platform_api.supports(DISPATCH_ACTION),
-                "tool_dispatch": MISSING_TOOL_ACTION not in platform_api.CATALOG,
+                "tool_dispatch": not platform_api.known_any(MISSING_TOOL_ACTION),
                 "permission_bypass": (
                     "run_as_bot 只是身份诉求："
                     f"{DISPATCH_ACTION} 参数里没有身份字段，插件无法强制绕过发送者权限"

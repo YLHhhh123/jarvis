@@ -572,8 +572,12 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual(data["capabilities"], ["hooks", "tools"])
 
     def test_command_action_really_in_catalog(self):
-        # 这条钉住「宿主命令表是真的能拉」这个事实：动作在目录里。
-        self.assertIn(plugin_main.COMMAND_LIST_ACTION, platform_api.CATALOG)
+        # 这条钉住「宿主命令表是真的能拉」这个事实：动作有确定归属。
+        #
+        # 用 `known_any` 而不是 `in CATALOG`：`host.list_commands` 是**宿主能力**，
+        # 拆分后搬到了 `host_api.CATALOG`（`platform_api.CATALOG` 只留需要
+        # 适配器的平台动作）。断言「这个动作名有归属」才是本条的本意。
+        self.assertTrue(platform_api.known_any(plugin_main.COMMAND_LIST_ACTION))
 
     def test_mode_normalization(self):
         _shell, instance = make_plugin(mode="weird")

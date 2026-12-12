@@ -20,11 +20,29 @@ Jarvis 的 Python 宿主目前只有 ``chat`` / ``hooks`` / ``tools`` 三种能�
 插件只认动作名，不认平台 SDK。等宿主将来接上平台能力，只要 ``set_client()``
 一次注入一个真实现，**这 7 个插件一行都不用改**。
 
-# 动作目录（CATALOG）是唯一真源
+# 三类动作必须分清（这次拆分的主因）
 
-每个动作在这里登记一次：名字、语义、必需参数。插件用 ``REQUIRED_ACTIONS``
-引用它，README 与测试都拿同一份目录核对 —— 这样"README 说要什么"和
-"代码真的调什么"不会分叉。
+动作名看起来都一样（``a.b`` 的形状），但**背后要走的链路完全不同**：
+
+| 类别 | 动作 | 链路 | 在哪个模块 |
+| --- | --- | --- | --- |
+| **平台动作**（23 个） | ``message.*`` / ``session.context`` / ``qq.*`` / ``telegram.*`` / ``weixin.*`` | 宿主 → 内核 → 执行部 → **适配器** | 本模块 ``CATALOG`` |
+| **宿主能力**（4 个） | ``host.list_commands`` / ``host.list_personas`` / ``media.download`` / ``auth.resolve_tier`` | 宿主 → **内核查询** | :mod:`host_api` |
+| **内核概念**（1 个） | ``command.dispatch_in_group`` | 不存在 | :mod:`host_api` 里明确的 unsupported |
+
+混在一个 ``CATALOG`` 里的代价是真实的：插件作者按名字调用却不知道要走哪条路；
+运维看到 ``PlatformCapabilityMissing`` 不知道该查适配器还是查宿主配置。
+
+# 兼容性：61 个已移植插件一行不改
+
+它们的调用点写的是 ``platform_api.call("host.list_commands")``。本模块的
+:func:`call` / :func:`supports` / :func:`require` / :func:`missing_actions` /
+:func:`describe_actions` 在本地未命中时**转发**到 :mod:`host_api`，
+:func:`call` 还会记一条 deprecation 日志（每个动作只记一次）。
+
+抛出来的 ``HostCapabilityMissing`` 是 ``PlatformCapabilityMissing`` 的子类，
+所以老的 ``except`` 照样接住 —— 但它是可区分的类型，日志能看出「宿主缺能力」
+还是「平台缺能力」。
 
 # 默认客户端是"不支持"
 
@@ -45,14 +63,17 @@ Jarvis 的 Python 宿主目前只有 ``chat`` / ``hooks`` / ``tools`` 三种能�
 
     platform_api.set_client(MyAdapterClient())
 
-改完立刻生效，插件侧零改动。
+改完立刻生效，插件侧零改动。宿主能力的真实现注入见 :mod:`host_api`。
 """
 
 from __future__ import annotations
 
 import inspect
+import logging
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Protocol, runtime_checkable
+
+_logger = logging.getLogger(__name__)
 
 __all__ = [
     "ActionSpec",
@@ -67,7 +88,9 @@ __all__ = [
     "require",
     "reset_client",
     "set_client",
+    "known_any",
     "spec",
+    "spec_any",
     "supports",
 ]
 
@@ -103,7 +126,24 @@ def _spec(name: str, summary: str, params: Iterable[str] = ()) -> ActionSpec:
     return ActionSpec(name=name, summary=summary, params=tuple(params))
 
 
-#: 动作目录。**新增动作只能加在这里**，插件的 README 与测试都引用它。
+#: 动作目录。**新增平台动作只能加在这里**，插件的 README 与测试都引用它。
+#:
+#: # 这里只装「平台动作」（23 个）
+#:
+#: 判据只有一个：**它是否需要某个平台适配器在线才能做**。
+#:
+#: - ``message.*`` / ``session.context`` / ``qq.*`` / ``telegram.*`` / ``weixin.*``
+#:   全部满足 —— 它们最终都会变成 ``POST /v1/adapter/{id}/action``。
+#:
+#: 另外两类曾经混在这里，现在搬走了（见模块头「三类动作」）：
+#:
+#: - **宿主能力**（``host.list_commands`` / ``host.list_personas`` /
+#:   ``media.download`` / ``auth.resolve_tier``）→ :mod:`host_api`
+#: - **内核概念**（``command.dispatch_in_group``）→ :mod:`host_api` 里一条
+#:   明确的 unsupported 记录，因为 Jarvis 没有命令分发器
+#:
+#: 为了不破坏已经写好的插件，:func:`call` 在本地目录未命中时会**转发**
+#: 到 :mod:`host_api` 并记一条 deprecation 日志。见 :func:`call`。
 CATALOG: dict[str, ActionSpec] = {
     # -- 会话上下文（几乎每个插件都要，一次给全） --------------------------
     "session.context": _spec(
@@ -119,36 +159,13 @@ CATALOG: dict[str, ActionSpec] = {
     ),
     "message.send_image": _spec(
         "message.send_image",
-        "向指定会话发送一张图片（http(s) URL 或本地文件路径）",
+        "向指定会话发送一张图片（http(s) URL、本地文件路径或原始字节）",
         ("chat_id", "image"),
     ),
-    # -- 宿主自身的命令表（菜单过滤要用） --------------------------------
-    "host.list_commands": _spec(
-        "host.list_commands",
-        "列出宿主当前注册的全部命令及其元数据"
-        "（name / description / aliases / admin_only / parent / enabled / plugin_active）",
-    ),
-    "host.list_personas": _spec(
-        "host.list_personas",
-        "列出宿主当前配置的人格（name / prompt），供「人格列表」「切换资料人格」使用",
-    ),
-    # -- 媒体 -------------------------------------------------------------
-    "media.download": _spec(
-        "media.download",
-        "把一个 http(s) 媒体地址下载到本地路径（用于缓存头像）",
-        ("url", "target_path"),
-    ),
-    # -- 权限（跨群执行要判级别） ----------------------------------------
-    "auth.resolve_tier": _spec(
-        "auth.resolve_tier",
-        "查一个用户的分级权限等级（0=无权限，2=中级超管及以上视为有权限）",
-        ("user_id",),
-    ),
-    # -- 命令执行（跨群） ------------------------------------------------
-    "command.dispatch_in_group": _spec(
-        "command.dispatch_in_group",
-        "在指定群的上下文里执行一条命令串，返回该命令产生的文本结果",
-        ("group_id", "command_text"),
+    "message.send_file": _spec(
+        "message.send_file",
+        "向指定会话发送一个文件（http(s) URL、本地文件路径或原始字节）",
+        ("chat_id", "file"),
     ),
     # -- Telegram ---------------------------------------------------------
     "telegram.set_message_reaction": _spec(
@@ -257,14 +274,20 @@ CATALOG: dict[str, ActionSpec] = {
 
 
 def spec(name: str) -> ActionSpec:
-    """取一个动作声明。没登记就报错 —— 防止插件偷偷调目录外的动作。"""
-    try:
-        return CATALOG[name]
-    except KeyError:
-        raise KeyError(
-            f"动作 {name!r} 没在 platform_api.CATALOG 里登记。"
-            f"已登记的有 {len(CATALOG)} 个：{sorted(CATALOG)}"
-        ) from None
+    """取一个动作声明。平台动作直接给，**宿主能力转发**到 :mod:`host_api`。
+
+    # 为什么转发（与 ``call`` / ``supports`` 同一条理由）
+
+    ``spec`` 在插件里几乎全是**内省**用途：渲染 README、给用户看「这个动作
+    要什么参数」、自检「我要的动作登记了吗」。61 个已移植插件里有一批把
+    平台动作与宿主能力写在同一个 ``REQUIRED_ACTIONS`` 里，然后逐个
+    ``spec()`` 一遍（``tg-kit`` 的清单就是）。只查本地目录会让这类调用
+    直接 KeyError —— 那是纯展示路径上的崩溃。
+
+    所以这里与 :func:`call` 一致：本地没有就问 :mod:`host_api`。
+    真正用来区分「哪一类」的是 :data:`CATALOG` 的成员关系，不是这个函数。
+    """
+    return spec_any(name)
 
 
 # ---------------------------------------------------------------------------
@@ -416,12 +439,40 @@ def reset_client() -> None:
 
 
 def supports(action: str) -> bool:
-    """当前客户端是否支持某个动作。插件用它决定降级路径。"""
-    return bool(_client.supports(action))
+    """当前客户端是否支持某个动作。插件用它决定降级路径。
+
+    # 宿主能力也答（兼容转发）
+
+    ``supports`` 是``call`` 之前的**决策点**：插件用它选路径
+    （``if platform_api.supports("host.list_commands"): 用真实命令表 else: 走内置``）。
+    如果这里对宿主能力一律回 False，那些已经写好的插件会**静默走降级分支** ——
+    功能看起来"能用"，但永远用不到真实数据，而且没有任何报错。
+
+    所以宿主能力在这里也转发到 :mod:`host_api.supports`。这条转发**不告警**：
+    它每秒可能被问几十次，而 ``call`` 那条转发已经说过「该改哪里」了。
+    """
+    if action in CATALOG:
+        return bool(_client.supports(action))
+    import host_api
+
+    if host_api.is_host_action(action):
+        return host_api.supports(action)
+    return False
 
 
 def require(action: str, *, plugin_id: str = "") -> None:
-    """确认某个动作可用；不可用立刻抛 ``PlatformCapabilityMissing``。"""
+    """确认某个动作可用；不可用立刻抛 ``PlatformCapabilityMissing``。
+
+    宿主能力同样转发（见 :func:`supports` 的注释）—— 抛出来的是
+    ``HostCapabilityMissing``，它是本模块异常的**子类**，老的 ``except``
+    照样接住。
+    """
+    if action not in CATALOG:
+        import host_api
+
+        if host_api.is_host_action(action):
+            host_api.require(action, plugin_id=plugin_id)
+            return
     spec(action)  # 未登记的动作先炸，别等到运行时
     if not _client.supports(action):
         raise PlatformCapabilityMissing(action, params=spec(action).params, plugin_id=plugin_id)
@@ -435,8 +486,35 @@ async def call(action: str, /, *, plugin_id: str = "", **params: Any) -> Any:
 
     为什么先 ``supports`` 再 ``call``：让"不支持"的错误发生在参数校验之前，
     报错里带的是**动作名**，不是某个 SDK 的 AttributeError。
+
+    # 兼容转发（重要）
+
+    这个目录**只剩平台动作**（见 ``CATALOG`` 的注释）。宿主能力搬到了
+    :mod:`host_api`，但已经移植的 61 个插件里写的是
+    ``platform_api.call("host.list_commands")`` —— **它们一行都不用改**。
+
+    未命中本地目录的名字在这里被分类处理：
+
+    1. ``host_api`` 认识它（宿主动作，或明确不支持的内核动作）→ **转发**过去，
+       并记一条 deprecation 日志，说清「这个动作将迁到 host_api」；
+    2. 两边都不认识 → ``KeyError``（与改造前完全一致，拼错动作名照样立刻炸）。
+
+    转发**不改异常类型**：``HostCapabilityMissing`` 是
+    ``PlatformCapabilityMissing`` 的子类，所以老的 ``except`` 照样接得住，
+    但日志与结构化字段能区分出「这是宿主侧缺能力」。
+
+    为什么用 warn 而不是 error：这是一条**可用的**路径（插件工作正常），
+    只是调用点该更新。用 error 会让 61 个插件的每次调用都刷一条错误，
+    把真正的错误埋掉。
     """
-    declared = spec(action)
+    declared = CATALOG.get(action)
+    if declared is None:
+        # `**params` 而不是 `params=params` —— 后者会把整个 dict 收成一个
+        # 名叫 `params` 的键，下游拿到的就是 `{'params': {...}}` 而不是
+        # 真实的参数。这个 bug 的症状是「插件收到的参数多了一层包装」，
+        # 而调用链上看不出来（`**params` 的签名会照单全收）。
+        return await _forward_to_host(action, plugin_id=plugin_id, **params)
+
     if not _client.supports(action):
         raise PlatformCapabilityMissing(
             action,
@@ -451,16 +529,135 @@ async def call(action: str, /, *, plugin_id: str = "", **params: Any) -> Any:
     return result
 
 
+#: 已经因为「转发到 host_api」而告警过的动作名。
+#:
+#: # 为什么只告警一次
+#:
+#: 一个插件在每轮对话里都可能调 ``host.list_commands``。每次 warn 会让日志
+#: 变成一片重复行，反而看不见第一条（那一条才有「该改哪里」的信息）。
+#: 记集合是有意的全局状态：它只增不减，量级等于 CATALOG 的大小（二十几）。
+_WARNED_FORWARDED: set[str] = set()
+
+
+def spec_any(action: str):
+    """查任一动作的 ``ActionSpec`` —— 平台动作或宿主能力。
+
+    # 为什么需要它
+
+    拆分之后 ``CATALOG`` 只装平台动作，宿主能力搬到了 :mod:`host_api`。
+    但 61 个已移植插件里大量写着 ``platform_api.spec("command.dispatch_in_group")``
+    与 ``action in platform_api.CATALOG`` —— 那些是**内省**用途（给用户
+    展示「这个动作需要什么参数」「它在不在目录里」），不是真的调用。
+
+    让它们逐个改成 `host_api` 既无意义又容易漏。这个函数就是那条兼容通道：
+    平台动作走 ``spec``，宿主能力走 ``host_api.spec``。
+
+    **注意**：明确不支持的内核动作（``host_api.UNSUPPORTED``）在这里也会
+    返回一个虚拟的 ``ActionSpec`` —— 因为对「内省」来说，知道「它存在但没人
+    实现」比抛 KeyError 有用得多。真调用仍会抛 ``HostCapabilityMissing``。
+    """
+    if action in CATALOG:
+        return CATALOG[action]
+
+    import host_api
+
+    if action in host_api.CATALOG:
+        return host_api.spec(action)
+
+    if action in host_api.UNSUPPORTED:
+        # 虚拟 spec：名字有归属，但没有实现。**参数照实给出** —— 插件与日志
+        # 都靠它回答「我该传什么」，即使最终会抛 unsupported。
+        return ActionSpec(
+            name=action,
+            summary="（内核不支持该动作）" + host_api.UNSUPPORTED[action].split("。")[0],
+            params=host_api.UNSUPPORTED_PARAMS.get(action, ()),
+        )
+
+    raise KeyError(
+        f"动作 {action!r} 既不是平台动作也不是宿主能力 —— "
+        f"平台动作 {len(CATALOG)} 个，宿主能力见 host_api.CATALOG"
+    )
+
+
+def known_any(action: str) -> bool:
+    """这个动作名是否在**某一侧**有确定归属。
+
+    插件用它替代 ``action in platform_api.CATALOG`` 做内省 —— 后者在拆分
+    之后会对宿主能力返回 False，把「有归属」误报成「不存在」。
+    """
+    if action in CATALOG:
+        return True
+    import host_api
+
+    return host_api.is_host_action(action)
+
+
+async def _forward_to_host(action: str, *, plugin_id: str = "", **params: Any) -> Any:
+    """把宿主能力的调用转发到 :mod:`host_api`。
+
+    延迟 import：``host_api`` 在模块顶部 ``import platform_api``（要用
+    ``ActionSpec`` 与异常基类），顶层互相 import 会形成环。放在函数里
+    只多一次 ``sys.modules`` 查找。
+    """
+    import host_api
+
+    if not host_api.is_host_action(action):
+        # 两边都不认：拼错了。保持与改造前一致的 KeyError。
+        raise KeyError(
+            f"动作 {action!r} 没在 platform_api.CATALOG 里登记，"
+            f"也不是宿主能力。平台动作有 {len(CATALOG)} 个：{sorted(CATALOG)}；"
+            f"宿主能力见 host_api.CATALOG（{sorted(host_api.CATALOG)}）"
+        )
+
+    if action not in _WARNED_FORWARDED:
+        _WARNED_FORWARDED.add(action)
+        _logger.warning(
+            "动作 %s 是宿主能力，不在 platform_api.CATALOG 里；本次已自动转发到 "
+            "host_api（行为不变）。请把调用点改成 host_api.call(%r)："
+            "platform_api 只保留需要平台适配器的动作，这个动作将在下一个大版本"
+            "从转发表里移除。",
+            action,
+            action,
+        )
+
+    return await host_api.call(action, plugin_id=plugin_id, **params)
+
+
 # ---------------------------------------------------------------------------
 # 自检辅助
 # ---------------------------------------------------------------------------
 
 
 def missing_actions(required: Iterable[str]) -> list[str]:
-    """给定插件声明的一组必需动作，找出当前客户端缺的（保持声明顺序）。"""
-    return [action for action in required if not _client.supports(action)]
+    """给定插件声明的一组必需动作，找出当前客户端缺的（保持声明顺序）。
+
+    用模块级 :func:`supports` 而不是 ``_client.supports``：宿主能力要走转发，
+    否则 ``host.list_commands`` 会永远出现在「缺什么」的清单里。
+    """
+    return [action for action in required if not supports(action)]
 
 
 def describe_actions(actions: Iterable[str]) -> list[str]:
-    """把动作名渲染成人类可读行，README 与工具输出共用。"""
-    return [spec(action).render() for action in actions]
+    """把动作名渲染成人类可读行，README 与工具输出共用。
+
+    # 为什么这里也要认宿主能力
+
+    插件在 README/自检里会把**一整份** ``REQUIRED_ACTIONS`` 交给它渲染，
+    而那份清单里通常混着平台动作与宿主能力（``tg-kit`` 就是）。
+    只查 ``CATALOG`` 会让这类调用直接 KeyError —— 那是纯展示路径上的
+    崩溃，代价远大于收益。所以：本地查不到就问 ``host_api``。
+    """
+    out: list[str] = []
+    for action in actions:
+        if action in CATALOG:
+            out.append(spec(action).render())
+            continue
+        import host_api
+
+        if host_api.is_host_action(action):
+            out.extend(host_api.describe_actions([action]))
+            continue
+        raise KeyError(
+            f"动作 {action!r} 既不是平台动作也不是宿主能力，无法渲染描述"
+        )
+    return out

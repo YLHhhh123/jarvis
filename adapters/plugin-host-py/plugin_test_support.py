@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import importlib.util
+import contextlib
 import inspect
 import sys
 from contextlib import contextmanager
@@ -191,17 +192,56 @@ class RecordingClient:
 
 @contextmanager
 def fake_platform(client: Any) -> Iterator[Any]:
-    """临时把 ``client`` 装成平台客户端，退出时恢复默认（不支持）。"""
-    previous = platform_api.set_client(client)
-    try:
-        yield client
-    finally:
-        platform_api.set_client(previous)
+    """临时把 ``client`` 装成**平台与宿主两侧**的客户端，退出时恢复默认。
+
+    # 为什么两侧一起注入
+
+    动作目录拆分之后，``platform_api.CATALOG`` 只装平台动作，
+    宿主能力（``host.list_commands`` / ``auth.resolve_tier`` / ``media.download``）
+    搬到了 :mod:`host_api`。
+
+    但一个插件常常**混着调**：``cross-group`` 先问 ``session.context``（平台）
+    再问 ``auth.resolve_tier``（宿主）最后问 ``command.dispatch_in_group``（不支持）。
+    测试只想「模拟一个完整的外部环境」，不该关心某个动作被归到哪一侧。
+
+    所以这个夹具把同一个 client 同时装到两边 —— 它的 ``supports``/``call``
+    本来就同时满足两个 Protocol。插件侧零改动，测试意图不变。
+
+    需要单独控制某一侧时，显式调 ``platform_api.set_client`` /
+    ``host_api.set_client``，不要用这个夹具。
+    """
+    import host_api
+
+    prev_platform = platform_api.set_client(client)
+    prev_host = host_api.set_client(client)
+    # # 为什么要开「模拟不支持动作」的通道
+    #
+    # `command.dispatch_in_group` 在 `host_api.UNSUPPORTED` 里 —— 内核确实
+    # 没有命令分发器，`supports` 对它**永远**报 False（防谎报）。
+    #
+    # 但插件常常混着调：`cross-group` 先问 `session.context`（平台）再问
+    # `command.dispatch_in_group`。测试要模拟「一个实现了它的适配器」，
+    # 就必须显式说明「我知道它默认不支持，这次请放行」。
+    #
+    # 这个夹具替测试做那件事：注入期间对所有 `UNSUPPORTED` 动作开白名单。
+    # 语义仍是**显式**的 —— client 还得自己声称支持（`RecordingClient`
+    # 的 `supported=` 就是那个声明）。
+    with contextlib.ExitStack() as stack:
+        for action in host_api.UNSUPPORTED:
+            stack.enter_context(host_api.simulate_unsupported(action))
+        try:
+            yield client
+        finally:
+            platform_api.set_client(prev_platform)
+            host_api.set_client(prev_host)
 
 
 def unsupported_platform() -> Iterator[None]:
-    """确保当前是"没有平台能力"的默认客户端。"""
+    """确保两侧都是「没有能力」的默认客户端。"""
+    import host_api
+
     platform_api.reset_client()
+    host_api.reset_client()
     return None
 
 

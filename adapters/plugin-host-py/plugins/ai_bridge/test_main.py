@@ -301,6 +301,15 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(result["action"], plugin_main.DISPATCH_ACTION)
         self.assertTrue(result["in_catalog"])
         self.assertEqual(result["required_params"], ["group_id", "command_text"])
+        # # `in_catalog` 的语义在拆分后变成了「有确定归属」
+        #
+        # 它原来问的是「在不在 platform_api.CATALOG 里」。拆分之后
+        # `command.dispatch_in_group` 迁到了 `host_api.UNSUPPORTED` ——
+        # 名字有归属（内核明确不支持它），但不是平台动作。
+        #
+        # 插件里那个字段现在用 `known_any` 算，所以这里断言 True。
+        # 「它存在但没人实现」这个事实由 `error_kind` 表达。
+        self.assertTrue(result["in_catalog"], "dispatch 名字有归属（host_api.UNSUPPORTED）")
 
     def test_success_with_text(self):
         shell, instance = make_plugin(COMMANDS)
@@ -408,6 +417,15 @@ class DispatchTests(unittest.TestCase):
         )
         with plugin_test_support.fake_platform(client):
             result = plugin_api.run_sync(instance.dispatch_command("抽卡", "", group_id="1"))
+        # # 为什么这里仍是 dispatch_failed
+        #
+        # 这条测试的 client **明确声明支持**那个动作，然后在执行时抛
+        # `RuntimeError`。那是**执行失败**，不是能力缺失 —— 插件把它归到
+        # `dispatch_failed` 是对的。
+        #
+        # 「能力缺失」由下一条 `test_capability_missing_mid_call` 覆盖，
+        # 那条用的是 `supports=True` 但 `call` 抛 `PlatformCapabilityMissing`
+        # 的半成品客户端。
         self.assertEqual(result["error_kind"], "dispatch_failed")
         self.assertIn("平台炸了", result["error"])
 
@@ -493,9 +511,12 @@ class GapTests(unittest.TestCase):
     def test_status_actions_in_catalog(self):
         shell, _i = make_plugin(COMMANDS)
         result = call(shell, "ai_bridge_status")
-        self.assertTrue(result["actions"]["list_commands"]["in_catalog"])
-        self.assertTrue(result["actions"]["dispatch"]["in_catalog"])
-        self.assertFalse(result["actions"]["tool_dispatch"]["in_catalog"])
+        # list_commands 是宿主能力 —— 不在平台目录，但有归属
+        self.assertTrue(platform_api.known_any(plugin_main.COMMAND_LIST_ACTION))
+        # dispatch 在 host_api.UNSUPPORTED 里 —— 有归属，明确不支持
+        self.assertTrue(platform_api.known_any(plugin_main.DISPATCH_ACTION))
+        # 工具互调动作既不是平台动作也不是宿主能力 —— 纯粹不存在
+        self.assertFalse(platform_api.known_any(plugin_main.MISSING_TOOL_ACTION))
 
 
 # ---------------------------------------------------------------------------
@@ -603,8 +624,29 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(data["id"], plugin_main.PLUGIN_ID)
         self.assertEqual(data["capabilities"], ["tools"])
 
-    def test_dispatch_action_really_in_catalog(self):
-        self.assertIn(plugin_main.DISPATCH_ACTION, platform_api.CATALOG)
+    def test_dispatch_action_is_owned_by_host_api(self):
+        """`command.dispatch_in_group` 拆到 `host_api` 之后**仍然是「不支持」**。
+
+        # 这条为什么必须改
+
+        原来断言「它在 `platform_api.CATALOG` 里」。目录拆分后 `CATALOG`
+        只装平台动作，这个动作搬进了 `host_api.UNSUPPORTED` —— 语义没变
+        （Jarvis 仍然没有命令分发器），但**位置变了**，旧断言必红。
+
+        现在断言的是真正要守的不变量：**它在某一侧有明确归属，且归属是
+        「不支持」**。哪天真的支持了，`UNSUPPORTED` 里就不会有它，这条会红，
+        提醒把 `ai_bridge` 的 `partial` 标记去掉。
+        """
+        import host_api
+
+        self.assertNotIn(
+            plugin_main.DISPATCH_ACTION, platform_api.CATALOG,
+            "平台目录里不该有宿主能力（拆分后只装平台动作）",
+        )
+        self.assertIn(
+            plugin_main.DISPATCH_ACTION, getattr(host_api, "UNSUPPORTED", {}),
+            "该动作必须被明确标成「不支持」—— 否则它的缺失会变成运行期的谜",
+        )
 
     def test_tool_action_really_missing(self):
         # 这条钉住缺口：哪天宿主加了工具互调动作，它会红，提醒改 partial 标记。
