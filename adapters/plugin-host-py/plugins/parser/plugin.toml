@@ -1,0 +1,63 @@
+id = "parser"
+main = "main.py"
+version = "1.0.0"
+description = "万能链接解析器：B站/微博/抖音/TikTok/小红书/快手/油管/知乎/A站/网易云/通用网页（结构化结果，不下载媒体）"
+capabilities = ["tools"]
+
+# 原插件的配置在 _conf_schema.json 里（27KB，19 个平台各自的 enable/use_proxy/cookies）。
+# 这里把**真正影响解析行为**的项搬过来，平台开关用平铺写法（platform_<name>）。
+[config]
+enabled = true
+
+# 解析白名单 / 黑名单（会话 id，逗号分隔）。空 = 不限制。
+# 原插件同名同义：先判白名单「不在就跳」，再判黑名单「在就跳」。
+whitelist = ""
+blacklist = ""
+
+# 防抖秒数：同一会话里同一条链接 / 同一份内容在该窗口内只处理一次。
+# 0 = 关闭。原插件 debounce_interval。
+debounce_seconds = 60
+
+# 请求超时秒数。原插件 common_timeout。
+timeout = 20
+
+# 代理地址。原插件 proxy（全局一份）。留空 = 直连。
+proxy = ""
+
+# 结果缓存（原插件没有，是为跨进程工具调用加的）
+cache_capacity = 256
+cache_ttl = 300
+
+# 单条结果最多带多少媒体（防「一条动态 200 张图」）
+max_media = 30
+# 正文最长字符数
+max_text_chars = 2000
+
+# 缺 Cookie 时是否仍尝试（false = 直接报「需要登录」）
+allow_without_cookie = true
+# 通用网页兜底（og:/twitter:）。关掉后只解析认得出的平台。
+generic_fallback = true
+
+# ---- 平台开关（原 _conf_schema.json 的 parser.<name>.enable）----
+# 默认全开。关掉的平台仍出现在 parser_platforms 里，只是匹配不到。
+platform_bilibili = true
+platform_weibo = true
+platform_douyin = true
+platform_tiktok = true
+platform_xhs = true
+platform_kuaishou = true
+platform_youtube = true
+platform_zhihu = true
+platform_acfun = true
+platform_ncm = true
+platform_generic = true
+
+# ---- 平台 Cookie（原 parser.<name>.cookies）----
+# 形如 "SESSDATA=xxx; bili_jct=yyy"。留空 = 匿名访问（部分平台会降级）。
+cookies_bilibili = ""
+cookies_weibo = ""
+cookies_douyin = ""
+cookies_xhs = ""
+cookies_zhihu = ""
+cookies_acfun = ""
+cookies_ncm = ""

@@ -17,7 +17,13 @@ web/coverage/
 __pycache__/
 *.py[cod]
 .venv/
+venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 *.egg-info/
 
 # 本地配置（含密钥）
@@ -32,13 +38,27 @@ config.toml
 
 # 数据与状态
 nexus-data/
+jarvis-data/
 data/
+logs/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.bin
 *.nxvx
 vectors.bin
 ilink-state.json
+# 插件自己的落盘目录（state.json / manifest.json / 缓存）。
+# 这些是**运行时状态**，由插件首次运行时生成，不进版本控制。
+# 注意 plugins/_shared 里的代码才是契约来源，var/ 只放数据。
+# 用 ``**/`` 前缀是因为 git 的 ``*`` 不跨目录，而插件目录在
+# adapters/plugin-host-py/plugins/<id>/ 下有两层前缀。
+**/plugins/*/var/
+**/plugins/*/cache/
+**/plugins/*/logs/
 
 # 研究与临时
 /_research
@@ -80,3 +100,13 @@ _run_*
 dt-test/
 # 测试运行时目录（不该进仓库）
 .nexus-test/
+.nexus-test-*/
+# 测试/工具留下的临时工作区
+.tmp/
+tmp/
+*.tmp
+# 构建与测试日志（仓库根常见）
+build*.log
+test*.log
+fetch.log
+*_cargo.log

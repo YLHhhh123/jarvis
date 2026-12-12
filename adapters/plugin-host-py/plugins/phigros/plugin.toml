@@ -1,0 +1,42 @@
+id = "phigros"
+main = "main.py"
+version = "2.0.0"
+description = "Phigros 音游数据查询：存档 / RKS 历史 / Best30 / 排行榜 / 搜歌 / 新曲速递（文本输出，不渲染图片）"
+capabilities = ["tools"]
+
+# 原插件的 11 个配置项在 _conf_schema.json 里（由 AstrBot WebUI 渲染）。
+# 这里保留同名同义的项；渲染相关的两项保留为「记录用户原选择」，实际不生效。
+[config]
+enabled = true
+
+# Phigros Query 开放平台基址（原 config.yaml 的 phigros.api.base_url）
+base_url = "https://r0semi.xtower.site/api/v1/open"
+# 开放平台令牌（原 phigros_api_token）。留空 = 不带 X-OpenApi-Token 头。
+api_token = ""
+# 请求超时秒数（原 phigros.api.timeout）
+timeout = 30
+# 限流：窗口秒数内最多几次（原 phigros.api.max_requests / window_seconds）
+max_requests = 60
+window_seconds = 60
+
+# 默认 TapTap 版本（原 default_taptap_version）
+default_taptap_version = "cn"
+# 搜歌默认返回几条（原 default_search_limit，1-20）
+default_search_limit = 5
+# RKS 历史默认取几条（原 default_history_limit，1-50）
+default_history_limit = 10
+
+# 是否调服务端的图片渲染接口（/image/bn、/image/song）。
+# 原插件是 enable_renderer（本地 Pillow 渲染）；这里换成「用服务端渲染」。
+# 注意：拿到的是 SVG/PNG 原始内容，不是 URL —— 发送需要宿主支持（见 README）。
+enable_server_render = true
+
+# 绑定是否落盘。原插件总是写 user_data.json 并每次备份。
+# 这里默认不落盘（纯内存）；要落盘就置 true，文件权限 0600。
+persist_bindings = false
+# 落盘目录。留空 = <插件目录>/var/phi_users.json
+data_dir = ""
+
+# 原插件 renderer_mode（auto/phi_style/playwright/html2pil/pillow）。
+# 图片渲染没搬，这个值只在 phi_metrics 里回显，方便对照原配置。
+renderer_mode = "auto"

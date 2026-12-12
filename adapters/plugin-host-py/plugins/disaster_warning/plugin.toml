@@ -1,0 +1,70 @@
+id = "disaster_warning"
+main = "main.py"
+version = "4.0.0"
+description = "多数据源灾害预警：地震/海啸/气象（中国地震台网·气象局·台湾气象署·日本气象厅·USGS·Global Quake），HTTP 轮询 + 去重融合"
+capabilities = ["tools"]
+
+# 原插件的配置在 32KB 的 _conf_schema.json 里（19 个源各一组，五层嵌套）。
+# 这里只保留**影响解析与去重**的项；源开关用平铺写法 `source_<id>`。
+[config]
+enabled = true
+
+# 请求超时秒数与重试次数
+timeout = 15
+max_attempts = 2
+
+# ---- 去重（原 EventDeduplicationService 的三个参数）----
+# 同一指纹的时间窗口（分钟）。窗口内同源重复 → 拦下；不同源 → 放行给融合。
+dedup_window_minutes = 1
+# 位置网格容差（km）。没有稳定事件 id 时用它把位置折算成网格。
+location_tolerance_km = 20
+# 震级容差。同上。
+magnitude_tolerance = 0.5
+
+# 心跳过滤的节流窗口（秒）。原 _is_heartbeat_message 的 30 秒去噪。
+heartbeat_throttle_seconds = 30
+
+# ---- 融合 ----
+# 同一地震的多源合并成一条（主源优先、次源补空）。
+enable_fusion = true
+
+# ---- 输出 ----
+# 一次 poll 最多返回几条（防止一次拉回 50 条历史刷屏）
+max_events = 20
+# 只推地震预警、不推地震测定
+warning_only = false
+
+# ---- 订阅的源 ----
+# 逗号分隔的 source_id 列表。空 = 全部启用的源。
+# 可用值见 disaster_sources（18 个）。
+sources = ""
+
+# ---- 推送 ----
+# 是否在 poll 后自动推送（需要 message.send_text）
+push_enabled = false
+# 推送目标会话 id
+push_chat_id = ""
+
+# ---- 单源开关（原 _conf_schema.json 里每个源的 enabled）----
+# 关掉一个源就写 false。注意：只有 8 个源真的能 HTTP 轮询（ws-api.wolfx.jp 与
+# api.p2pquake.net）；另外 10 个是 WS-only，开了也取不到数（会进 ws_only 列表）。
+source_cea_wolfx = true
+source_cwa_wolfx = true
+source_jma_wolfx = true
+source_cenc_wolfx = true
+source_jma_wolfx_info = true
+source_jma_p2p = true
+source_jma_p2p_info = true
+source_jma_tsunami_p2p = true
+
+# WS-only 的源默认「登记但关着」—— 开了也只是进 ws_only 列表
+source_cea_fanstudio = false
+source_cea_pr_fanstudio = false
+source_cwa_fanstudio = false
+source_cwa_fanstudio_report = false
+source_jma_fanstudio = false
+source_cenc_fanstudio = false
+source_usgs_fanstudio = false
+source_china_tsunami_fanstudio = false
+source_china_weather_fanstudio = false
+source_global_quake = false
