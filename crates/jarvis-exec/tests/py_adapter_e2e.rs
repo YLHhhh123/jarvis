@@ -296,3 +296,151 @@ async fn python_host_platform_call_reaches_real_adapter() {
         "工具结果里应当带上适配器返回的 message_id：{tr}"
     );
 }
+
+// --------------------------------------------------------------------------- //
+// **session_id 从钩子 ident 一路传到帧里**
+// --------------------------------------------------------------------------- //
+
+/// 这条补的是同目录下另一条测试的漏洞。
+///
+/// `python_adapter_e2e` 那条在帧里**硬编码**了 `session_id`：
+///
+/// ```ignore
+/// {"type": "platform_call", ..., "session_id": "qq:group:123", ...}
+/// ```
+///
+/// 于是它验的是「给一个 session_id，执行部能路由」—— 而**没验**
+/// 「宿主自己能不能从钩子载荷里取到 session_id」。
+///
+/// 那个缺口是真实存在的：宿主曾把 `session_id=""` 一路带到执行部，
+/// 24 个平台动作全部 `NoPlatform`。而每一层都「正常工作」——
+/// 插件调了、帧写了、内核转了、执行部路由了，只有最后一跳选不到人。
+///
+/// 所以这条测试**先发一个钩子帧带 `ident.session_id`，再让插件发消息**，
+/// 断言帧里的 session_id 是那个值而不是空串。
+#[tokio::test]
+async fn session_id_flows_from_hook_ident_to_platform_frame() {
+    let Some(py) = python() else {
+        eprintln!("跳过：PATH 里没有 python");
+        return;
+    };
+    let dir = host_dir();
+    let host_py = dir.join("host.py");
+    assert!(host_py.exists(), "找不到 {}", host_py.display());
+
+    let mut child = tokio::process::Command::new(&py)
+        .arg(&host_py)
+        .arg("--plugins-dir")
+        .arg(dir.join("examples"))
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("起 Python 宿主");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+
+    // 写一帧、读一帧
+    async fn write_frame(
+        stdin: &mut tokio::process::ChildStdin,
+        frame: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut line = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())
+    }
+
+    async fn read_until(
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        want: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let next = tokio::time::timeout_at(deadline, lines.next_line()).await;
+            let line = match next {
+                Ok(Ok(Some(l))) => l,
+                Ok(Ok(None)) => return Err("宿主 stdout 关闭".into()),
+                Ok(Err(e)) => return Err(format!("读失败：{e}")),
+                Err(_) => return Err(format!("等 {want} 超时")),
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v: serde_json::Value =
+                serde_json::from_str(&line).map_err(|e| format!("坏帧：{e}：{line}"))?;
+            if v.get("type").and_then(|x| x.as_str()) == Some(want) {
+                return Ok(v);
+            }
+        }
+    }
+
+    write_frame(&mut stdin, serde_json::json!({"type": "hello", "protocol_version": 4}))
+        .await
+        .expect("发 Hello");
+    let ready = read_until(&mut lines, "ready", Duration::from_secs(15))
+        .await
+        .expect("握手");
+    assert!(
+        ready.get("loaded").and_then(|v| v.as_array()).is_some(),
+        "Ready 里应当有 loaded"
+    );
+
+    // 关键一步：钩子帧带 ident.session_id。宿主必须记下它。
+    write_frame(
+        &mut stdin,
+        serde_json::json!({
+            "type": "hook_call",
+            "request_id": "h1",
+            "hook": "on_llm_request",
+            "payload": {
+                "messages": [{"role": "user", "content": "验证会话传递"}],
+                "ident": {"session_id": "qq:group:424242", "platform": "qq"}
+            }
+        }),
+    )
+    .await
+    .expect("发 HookCall");
+    read_until(&mut lines, "hook_result", Duration::from_secs(15))
+        .await
+        .expect("钩子结果");
+
+    // 再触发一次真实的平台调用
+    write_frame(
+        &mut stdin,
+        serde_json::json!({
+            "type": "tool_call",
+            "request_id": "t1",
+            "tool": "platform_probe",
+            "arguments": {"action": "message.send_text", "text": "会话传递验证"}
+        }),
+    )
+    .await
+    .expect("发 ToolCall");
+
+    let call = read_until(&mut lines, "platform_call", Duration::from_secs(15))
+        .await
+        .expect("PlatformCall 帧");
+
+    let sid = call.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+    assert_eq!(
+        sid, "qq:group:424242",
+        "宿主应当从钩子 payload 的 ident.session_id 取出会话 —— \
+         空串会让执行部选不到任何平台（24 个动作全部 NoPlatform）"
+    );
+    assert_eq!(
+        call.get("action").and_then(|v| v.as_str()),
+        Some("message.send_text")
+    );
+
+    // 干净退出
+    let _ = write_frame(&mut stdin, serde_json::json!({"type": "bye", "request_id": "b1"})).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+}
