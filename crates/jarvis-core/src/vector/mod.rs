@@ -386,6 +386,71 @@ impl MemoryIndex {
         Ok(out)
     }
 
+    /// 语义检索（带归属过滤）。
+    ///
+    /// 与 [`Self::search`] 的唯一区别：在**过取之后、截断之前**丢掉
+    /// `owner` 看不见的条目。
+    ///
+    /// # 为什么必须在这里过滤，而不能在调用方过滤
+    ///
+    /// 调用方拿到的是「已经截断到 k 条」的结果。如果先截断再过滤，
+    /// 一个索引里 90% 是别人的私聊记忆时，`k=8` 会返回 8 条然后被滤成 0 条
+    /// —— 表现是「语义检索时好时坏、私聊越多越查不到东西」。
+    ///
+    /// 所以过取比例也要放大：过滤比例未知，取 `k*4+16` 而不是 `k*2+8`。
+    /// 这是**猜测**，不是保证 —— 真实部署里应当监控
+    /// 「过滤后不足 k 条」的比例，据此调这个系数。
+    pub async fn search_scoped(
+        &self,
+        query: &str,
+        k: usize,
+        owner: Option<&crate::store::backend::OwnerFilter>,
+    ) -> Result<Vec<(Memory, f32)>> {
+        let Some(owner) = owner else {
+            // 没有过滤条件：逐字走原路径，行为与改造前完全一致。
+            return self.search(query, k).await;
+        };
+        if k == 0 || self.index.is_empty() {
+            return Ok(Vec::new());
+        }
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let qv = self.embedder.embed_one(q).await?;
+
+        // 过取放大：归属过滤会丢掉一部分候选，比例未知。
+        let over = k
+            .saturating_mul(4)
+            .saturating_add(16)
+            .min(self.index.len());
+        let candidates = self.index.search(&qv, over);
+
+        let mut out = Vec::with_capacity(k.min(candidates.len()));
+        for (id, score) in candidates {
+            match self.store.get(&id) {
+                Ok(Some(m)) => {
+                    if m.is_superseded() {
+                        continue;
+                    }
+                    if owner.tier_of(&m).is_none() {
+                        continue; // 看不见的记忆不该进候选
+                    }
+                    out.push((m, score));
+                }
+                Ok(None) => {
+                    tracing::debug!(id = %id, "索引中的条目在库里已不存在，跳过");
+                }
+                Err(e) => return Err(e),
+            }
+            if out.len() >= k {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// 按类型检索（先粗筛再语义排序）。
     ///
     /// 用途：只想召回「偏好」而不想要「事件」时。做法是先取同类型的全部候选，

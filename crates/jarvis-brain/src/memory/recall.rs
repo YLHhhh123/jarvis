@@ -69,6 +69,18 @@ pub struct MemoryItem {
     pub score: f32,
     /// 距今多少小时（用于时间衰减）
     pub age_hours: f64,
+    /// 来源场景的**展示串**（`"QQ 群「A群」"`）。`None` = 不知道。
+    ///
+    /// # 为什么是已经渲染好的字符串，而不是 core 的 `MemoryOrigin`
+    ///
+    /// 决策部要在**不带 `core` feature** 的构建里也能编译（见模块文档的
+    /// 「与 jarvis-core 的边界」）。引入 `MemoryOrigin` 会把 rusqlite
+    /// 拖进这条链。存一个 `String` 则只是数据 —— 转换发生在
+    /// `core_adapter`，那里本来就依赖 core。
+    ///
+    /// 另一个好处：渲染策略（平台名怎么中文化）只写一份，
+    /// 在 core 里；这里不重复实现一次然后两边分叉。
+    pub origin: Option<String>,
 }
 
 impl MemoryItem {
@@ -85,7 +97,14 @@ impl MemoryItem {
             kind: kind.into(),
             score,
             age_hours,
+            origin: None,
         }
+    }
+
+    /// 链式设来源展示串。
+    pub fn with_origin(mut self, origin: Option<String>) -> Self {
+        self.origin = origin.filter(|s| !s.trim().is_empty());
+        self
     }
 }
 
@@ -110,6 +129,7 @@ pub fn to_item(
         kind: kind.into(),
         score: 1.0,
         age_hours: age_hours.unwrap_or(0.0),
+        origin: None,
     }
 }
 
@@ -131,6 +151,7 @@ pub fn to_item_scored(
         kind: kind.into(),
         score,
         age_hours,
+        origin: None,
     }
 }
 
@@ -188,6 +209,32 @@ pub trait RecallBackend: Send + Sync {
     /// 按 query 召回候选。
     async fn recall(&self, query: &str, limit: usize) -> Result<Vec<MemoryItem>>;
 
+    /// 带归属过滤的召回。**这是生产部署必须走的那条路。**
+    ///
+    /// # 为什么是默认方法
+    ///
+    /// 加一个必选方法会让所有既有实现（含第三方插件、测试 mock）编不过。
+    /// 默认实现转调 [`Self::recall`] —— 也就是「不过滤」，与改造前逐字一致。
+    ///
+    /// # 但这个默认值是有代价的，必须说清
+    ///
+    /// 一个**能**过滤却忘了 override 的实现会静默泄漏别人的私聊记忆，
+    /// 而表现只是「AI 偶尔提起陌生人的事」。所以：
+    ///
+    /// - 仓库内两个真实实现（`KeywordRecallBackend` / `VectorRecallBackend`）
+    ///   都 override 了，且各有测试钉住（见 `core_tests`）；
+    /// - 拿不到 `Memory`（拿不到归属）的后端**本来也无法过滤**，
+    ///   对它来说「不过滤」不是疏忽而是事实 —— 上层应当在接入这类后端
+    ///   时把「记忆是全局的」当成前提（比如纯向量库没存归属列的情形）。
+    async fn recall_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        _owner: Option<&jarvis_core::store::OwnerFilter>,
+    ) -> Result<Vec<MemoryItem>> {
+        self.recall(query, limit).await
+    }
+
     /// 后端标识，只用于日志与指标。默认值让实现方不必关心它。
     fn name(&self) -> &'static str {
         "recall-backend"
@@ -225,6 +272,26 @@ impl RecallBackend for NoopRecallBackend {
 pub trait VectorSearch: Send + Sync {
     /// 返回 `(候选, 相似度)`。相似度约定在 `0..=1`。
     async fn search(&self, query: &str, k: usize) -> Result<Vec<(MemoryItem, f32)>>;
+
+    /// 带归属过滤的检索。**拿得到 `Memory` 的实现必须 override 它。**
+    ///
+    /// 默认实现转调 [`Self::search`]（不过滤），理由与
+    /// [`RecallBackend::recall_scoped`] 相同：既有的第三方索引不该因为
+    /// 一个新增能力而编不过。
+    ///
+    /// 但这里的默认值比那边更值得警惕：向量检索**天然跨人**——
+    /// 一个共享索引里躺着所有人的向量，少一次过滤就是把别人的私事
+    /// 当成「语义最相关」递给模型。所以仓库内唯一的实现
+    /// （`vector_adapter`）override 了它，并且是**过滤之后才截断 k**
+    /// —— 先取 k 再过滤会让结果条数随过滤比例缩水。
+    async fn search_scoped(
+        &self,
+        query: &str,
+        k: usize,
+        _owner: Option<&jarvis_core::store::OwnerFilter>,
+    ) -> Result<Vec<(MemoryItem, f32)>> {
+        self.search(query, k).await
+    }
 
     /// 实现标识，用于日志。
     fn name(&self) -> &'static str {
@@ -282,11 +349,23 @@ impl std::fmt::Debug for VectorRecallBackend {
 #[async_trait]
 impl RecallBackend for VectorRecallBackend {
     async fn recall(&self, query: &str, limit: usize) -> Result<Vec<MemoryItem>> {
+        self.recall_scoped(query, limit, None).await
+    }
+
+    async fn recall_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        owner: Option<&jarvis_core::store::OwnerFilter>,
+    ) -> Result<Vec<MemoryItem>> {
         if limit == 0 || query.trim().is_empty() {
             return Ok(Vec::new());
         }
 
-        let hits = self.index.search(query, self.fetch_k(limit)).await?;
+        let hits = self
+            .index
+            .search_scoped(query, self.fetch_k(limit), owner)
+            .await?;
 
         // 相似度已经由索引给出，这里只做两件防御性处理：
         // - 越界的相似度夹回 0..=1（否则 rank 里的比较会失真）
@@ -313,7 +392,6 @@ impl RecallBackend for VectorRecallBackend {
         "vector"
     }
 }
-
 // ---------------------------------------------------------------------------
 // 召回配置
 // ---------------------------------------------------------------------------
@@ -536,6 +614,54 @@ impl Recaller {
         }
     }
 
+    /// 带归属过滤的召回（`Arc` 版，含 panic 隔离）。**生产主路径。**
+    ///
+    /// `owner` 为 `None` 时行为与 [`Self::try_recall_ranked_owned`]
+    /// 逐字一致 —— 它最终调的就是本函数，只是参数是 `None`。
+    ///
+    /// # 为什么过滤条件要一路透传到后端
+    ///
+    /// 不能在 `rank` 之后过滤。原因有两个：
+    ///
+    /// 1. **候选数会被吃掉**。后端已经按 `want` 截断过一次，
+    ///    再滤掉别人的私聊就会只剩两三条 —— 「记忆本来就少，
+    ///    还被我自己的过滤吃了」。这与 `CANDIDATE_OVERFETCH` 的
+    ///    那条理由同源，只是换了个起因。
+    /// 2. **看不见的内容不该被读出来**。哪怕只是进个中间变量，
+    ///    它也可能被 `debug!` 打进日志 —— 而日志会进第三方系统。
+    pub async fn try_recall_ranked_owned_scoped(
+        &self,
+        backend: Arc<dyn RecallBackend>,
+        query: String,
+        owner: Option<jarvis_core::store::OwnerFilter>,
+    ) -> Result<Vec<MemoryItem>> {
+        if query.trim().is_empty() || self.config.limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let want = self
+            .config
+            .limit
+            .saturating_mul(CANDIDATE_OVERFETCH)
+            .max(self.config.limit)
+            .min(MAX_CANDIDATES);
+
+        let candidates = match crate::plugin::guard::guard_async("recall-backend", async move {
+            backend.recall_scoped(&query, want, owner.as_ref()).await
+        })
+        .await
+        {
+            Ok(r) => r?,
+            Err(p) => {
+                return Err(crate::error::BrainError::Orchestration(format!(
+                    "召回后端崩溃：{}（按召回失败处理，对话继续）",
+                    p.message
+                )));
+            }
+        };
+        Ok(self.rank(candidates))
+    }
+
     /// 召回 + 渲染，一步到位。空结果返回空串（与 [`Self::render`] 一致）。
     pub async fn recall_and_render(&self, backend: &dyn RecallBackend, query: &str) -> String {
         let items = self.recall_ranked(backend, query).await;
@@ -547,6 +673,26 @@ impl Recaller {
     /// 空结果返回空串而不是「（无相关记忆）」——
     /// 让调用方能简单地用 `if !s.is_empty()` 判断要不要拼这段，
     /// 不必再解析一句占位文本。
+    ///
+    /// # 来源标注的位置
+    ///
+    /// `origin` 存在时，在该条**尾部**追加一行缩进说明：
+    ///
+    /// ```text
+    /// 1. [event] A群讨论过部署方案（相关度 0.82）
+    ///    （这条来自：QQ 群「A群」）
+    /// ```
+    ///
+    /// 三个选择及其理由：
+    ///
+    /// 1. **放尾部而不是头部**：头部是「正文」，模型读列表时先抓正文。
+    ///    把来源塞在最前面会让每条记忆都以「（来自…）」开头，
+    ///    8 条下来提示词里全是重复的前缀，挤掉真正的内容。
+    /// 2. **独立一行而不是行内**：行内会让长正文把来源挤到视觉末尾、
+    ///    或者被 `max_content_chars` 截断时连来源一起截掉。
+    /// 3. **没有 origin 就整行不出现**：老数据（`origin: None`）渲染出的
+    ///    字节与改造前**完全相同** —— 这是向后兼容的一部分，
+    ///    不是偷懒。
     pub fn render(&self, items: &[MemoryItem]) -> String {
         if items.is_empty() {
             return String::new();
@@ -561,6 +707,9 @@ impl Recaller {
                 m.content.trim(),
                 m.score
             ));
+            if let Some(origin) = m.origin.as_deref() {
+                s.push_str(&format!("   （这条来自：{origin}）\n"));
+            }
         }
         s
     }
@@ -597,6 +746,29 @@ pub mod core_adapter {
     use super::{age_hours_since, MemoryItem, RecallBackend};
     use crate::error::Result;
 
+    /// core 的 `MemoryOrigin` → `MemoryItem::origin` 的展示串（不含括号）。
+    ///
+    /// # 为什么在这里做，而不是让 `MemoryItem` 存结构化 origin
+    ///
+    /// 决策部要在不带 `core` 的构建里编译（见模块文档）。结构化类型
+    /// 会把这个边界捅穿；一个 `String` 不会。
+    ///
+    /// 渲染规则与 `jarvis_core::model::MemoryOrigin::render_hint` 完全一致：
+    /// 平台名中文化、群名用「」包起来。**复用 core 的那份实现**而不是
+    /// 重写 —— 两处各写一份，迟早会在「微信」写成「wechat」这种细节上分叉，
+    /// 而那种分叉没有任何测试会抓。
+    ///
+    /// `render_hint` 返回的是 `（这条来自：…）`（带全角括号），
+    /// 而 `MemoryItem::origin` 的语义是「括号里面那段」，所以剥掉外壳。
+    pub(crate) fn origin_display_of(m: &Memory) -> Option<String> {
+        let hint = m.origin.as_ref()?.render_hint()?;
+        // 前缀固定，剥错了宁可返回 None（不显示来源），
+        // 也不要显示出一个畸形的半句。
+        hint.strip_prefix("（这条来自：")
+            .and_then(|s| s.strip_suffix('）'))
+            .map(|s| s.to_string())
+    }
+
     /// 把 core 的 `Memory` 转成决策部的 `MemoryItem`。
     ///
     /// 年龄由 `created_at`（毫秒）算出，`score` 从 `importance` 起算：
@@ -608,13 +780,16 @@ pub mod core_adapter {
     /// `kind: MemoryKind`），orphan rule 也允许（`MemoryItem` 是本 crate 的类型）。
     impl From<Memory> for MemoryItem {
         fn from(m: Memory) -> Self {
-            super::to_item_scored(
+            let origin = origin_display_of(&m);
+            let mut item = super::to_item_scored(
                 m.id,
                 m.content,
                 m.kind.as_str(),
                 m.importance,
                 age_hours_since(m.created_at),
-            )
+            );
+            item.origin = origin;
+            item
         }
     }
 
@@ -641,10 +816,23 @@ pub mod core_adapter {
     /// 为什么不在这里做分页扫描：召回的候选池上限就是
     /// [`super::MAX_CANDIDATES`]，`limit` 已经在后端之外被放大过，
     /// 这里再放大只会拖慢热路径。
+    ///
+    /// # 归属过滤（隐私边界）
+    ///
+    /// `owner` 有值时，这条后端**必须**过滤 —— 它是生产部署里唯一
+    /// 真实的召回路径（没有嵌入服务时的退化路径就是常态）。
+    /// 少了这一步，`SearchQuery` 那边的精心分层在召回上等于不存在，
+    /// 而表现只是「AI 偶尔提起别人的事」，极难归因。
+    ///
+    /// 过滤走的是 core 的 [`OwnerFilter::tier_of`] —— **同一个判定函数**，
+    /// 不是这里另写一份 `if scope == Private`。两份判定迟早会分叉，
+    /// 而分叉的那一侧就是泄漏。
     pub struct KeywordRecallBackend {
         store: std::sync::Arc<jarvis_core::store::memory::MemoryStore>,
         /// 每次最多扫多少条最近记忆。0 表示用 `limit`。
         scan_limit: usize,
+        /// 归属过滤。`None` = 不过滤（与改造前逐字一致）。
+        owner: Option<jarvis_core::store::OwnerFilter>,
     }
 
     impl KeywordRecallBackend {
@@ -652,11 +840,18 @@ pub mod core_adapter {
             Self {
                 store,
                 scan_limit: 0,
+                owner: None,
             }
         }
 
         pub fn with_scan_limit(mut self, scan_limit: usize) -> Self {
             self.scan_limit = scan_limit;
+            self
+        }
+
+        /// 按归属过滤。这是**唯一**让召回尊重隐私的入口。
+        pub fn with_owner(mut self, owner: Option<jarvis_core::store::OwnerFilter>) -> Self {
+            self.owner = owner;
             self
         }
     }
@@ -665,6 +860,7 @@ pub mod core_adapter {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("KeywordRecallBackend")
                 .field("scan_limit", &self.scan_limit)
+                .field("owner_filtered", &self.owner.is_some())
                 .finish_non_exhaustive()
         }
     }
@@ -695,6 +891,14 @@ pub mod core_adapter {
                 if m.is_superseded() {
                     continue;
                 }
+                // 归属过滤排在**取内容之前**：看不见的记忆不该被打分，
+                // 也不该出现在任何中间变量里（调试日志、tracing span
+                // 都可能把 `m` 打出来）。
+                if let Some(f) = &self.owner {
+                    if f.tier_of(&m).is_none() {
+                        continue;
+                    }
+                }
                 let hay = m.content.to_lowercase();
                 // 命中率作为粗排分：整句包含 > 分词命中
                 let score = if hay.contains(&needle) {
@@ -709,18 +913,39 @@ pub mod core_adapter {
                     }
                     (hit as f32 / needle.split_whitespace().count().max(1) as f32) * 0.8
                 };
-                out.push(super::to_item_scored(
+                let mut item = super::to_item_scored(
                     m.id.clone(),
                     m.content.clone(),
                     m.kind.as_str(),
                     score,
                     age_hours_since(m.created_at),
-                ));
+                );
+                item.origin = origin_display_of(&m);
+                out.push(item);
                 if out.len() >= limit {
                     break;
                 }
             }
             Ok(out)
+        }
+
+        /// 带归属过滤的召回。构造期已设好同一条过滤时走快路径。
+        async fn recall_scoped(
+            &self,
+            query: &str,
+            limit: usize,
+            owner: Option<&jarvis_core::store::OwnerFilter>,
+        ) -> Result<Vec<MemoryItem>> {
+            if owner == self.owner.as_ref() {
+                return self.recall(query, limit).await;
+            }
+            // 不同（或构造期没设）：临时构造一个带本次过滤的后端。
+            // 复制 `store` 的 Arc 只加一次引用计数，代价可忽略。
+            KeywordRecallBackend::new(self.store.clone())
+                .with_scan_limit(self.scan_limit)
+                .with_owner(owner.cloned())
+                .recall(query, limit)
+                .await
         }
 
         fn name(&self) -> &'static str {
@@ -755,13 +980,29 @@ pub mod vector_adapter {
     use async_trait::async_trait;
     use jarvis_core::vector::MemoryIndex;
 
-    use super::{age_hours_since, to_item_scored, MemoryItem, VectorRecallBackend, VectorSearch};
+    use super::{
+        age_hours_since, core_adapter::origin_display_of, to_item_scored, MemoryItem,
+        VectorRecallBackend, VectorSearch,
+    };
     use crate::error::{BrainError, Result};
 
     #[async_trait]
     impl VectorSearch for MemoryIndex {
         async fn search(&self, query: &str, k: usize) -> Result<Vec<(MemoryItem, f32)>> {
-            let hits = MemoryIndex::search(self, query, k)
+            // 显式限定到 trait 方法：`MemoryIndex` 自己也有一个
+            // 返回 `(Memory, f32)` 的 `search_scoped`，不限定会撞上它。
+            <MemoryIndex as VectorSearch>::search_scoped(self, query, k, None).await
+        }
+
+        async fn search_scoped(
+            &self,
+            query: &str,
+            k: usize,
+            owner: Option<&jarvis_core::store::OwnerFilter>,
+        ) -> Result<Vec<(MemoryItem, f32)>> {
+            // core 侧的 `search_scoped` 在**过取之后、截断之前**过滤：
+            // 先截断再过滤会让结果条数随「别人的私聊占比」缩水。
+            let hits = MemoryIndex::search_scoped(self, query, k, owner)
                 .await
                 .map_err(|e| BrainError::Config(format!("向量检索失败: {e}")))?;
 
@@ -771,13 +1012,15 @@ pub mod vector_adapter {
                     // 保留 core 给的相似度作为元组第二项：
                     // `VectorRecallBackend` 会把它写进 `MemoryItem::score`
                     // 并按 limit 截断，所以这里不能提前丢掉它。
-                    let item = to_item_scored(
+                    let origin = origin_display_of(&m);
+                    let mut item = to_item_scored(
                         m.id,
                         m.content,
                         m.kind.as_str(),
                         score,
                         age_hours_since(m.created_at),
                     );
+                    item.origin = origin;
                     (item, score)
                 })
                 .collect())
@@ -1044,6 +1287,37 @@ mod tests {
         assert!(out.contains("0.80"));
     }
 
+    #[test]
+    fn render_without_origin_is_byte_identical_to_legacy() {
+        // 向后兼容的**字节级**证据：没有 origin 时渲染结果必须与改造前
+        // 一模一样的格式。改造前的格式就是下面这个字符串。
+        let r = Recaller::default();
+        let out = r.render(&[MemoryItem::new("x", "内容 x", "fact", 0.80, 0.0)]);
+        assert_eq!(out, "【相关记忆】\n1. [fact] 内容 x（相关度 0.80）\n");
+    }
+
+    #[test]
+    fn render_appends_origin_line_when_present() {
+        let r = Recaller::default();
+        let m = MemoryItem::new("x", "A群讨论过部署方案", "event", 0.82, 0.0)
+            .with_origin(Some("QQ 群「A群」".into()));
+        let out = r.render(&[m]);
+        assert!(out.contains("1. [event] A群讨论过部署方案（相关度 0.82）"), "{out}");
+        assert!(out.contains("   （这条来自：QQ 群「A群」）"), "{out}");
+        // 来源在正文之后，不挤占正文
+        let body_pos = out.find("A群讨论过部署方案").unwrap();
+        let origin_pos = out.find("这条来自").unwrap();
+        assert!(origin_pos > body_pos, "来源该在正文之后: {out}");
+    }
+
+    #[test]
+    fn render_skips_blank_origin() {
+        let r = Recaller::default();
+        let m = MemoryItem::new("x", "正文", "fact", 0.5, 0.0).with_origin(Some("   ".into()));
+        let out = r.render(&[m]);
+        assert!(!out.contains("这条来自"), "空白 origin 不该渲染: {out}");
+    }
+
     // -----------------------------------------------------------------------
     // to_item / 时间换算
     // -----------------------------------------------------------------------
@@ -1277,8 +1551,8 @@ mod tests {
 mod core_tests {
     use std::sync::Arc;
 
-    use jarvis_core::model::{Memory, MemoryKind};
-    use jarvis_core::store::MemoryStore;
+    use jarvis_core::model::{Memory, MemoryKind, MemoryOrigin, MemoryOwner};
+    use jarvis_core::store::{MemoryStore, OwnerFilter};
 
     use super::core_adapter::KeywordRecallBackend;
     use super::{MemoryItem, RecallBackend, RecallConfig, Recaller};
@@ -1362,5 +1636,136 @@ mod core_tests {
         let rendered = r.recall_and_render(&backend, "Rust").await;
         assert!(rendered.contains("【相关记忆】"), "{rendered}");
         assert!(rendered.contains("Rust 内核"), "{rendered}");
+    }
+
+    // -----------------------------------------------------------------------
+    // 归属：召回路径上的隐私边界
+    // -----------------------------------------------------------------------
+
+    /// **关键**：召回后端必须过滤归属。
+    ///
+    /// 这是生产路径 —— 没有嵌入服务时关键词召回就是唯一入口。
+    /// 少了这一步，`SearchQuery` 那边的分层在真实部署里等于不存在。
+    #[tokio::test]
+    async fn keyword_backend_hides_other_peoples_private_memories() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let a = Memory::new("alice 的手机号 138xxxx", MemoryKind::Fact)
+            .with_owner(Some(MemoryOwner::private("usr_alice")));
+        let b = Memory::new("bob 的手机号 139xxxx", MemoryKind::Fact)
+            .with_owner(Some(MemoryOwner::private("usr_bob")));
+        let global = Memory::new("人设：说话简洁", MemoryKind::Pref);
+        for m in [&a, &b, &global] {
+            store.upsert(m).unwrap();
+        }
+        let store = Arc::new(store);
+
+        // Bob 的视角
+        let as_bob = KeywordRecallBackend::new(store.clone())
+            .with_owner(Some(OwnerFilter::private("usr_bob")));
+        let hits = as_bob.recall("手机号", 10).await.unwrap();
+        assert_eq!(hits.len(), 1, "Bob 应只看到自己的: {hits:?}");
+        assert_eq!(hits[0].id, b.id);
+        assert!(
+            hits.iter().all(|h| !h.content.contains("138")),
+            "隐私事故：Bob 看到了 Alice 的手机号: {hits:?}"
+        );
+
+        // 全局记忆对谁都可见
+        let global_hits = as_bob.recall("人设", 10).await.unwrap();
+        assert_eq!(global_hits.len(), 1);
+        assert_eq!(global_hits[0].id, global.id);
+
+        // 不过滤时（owner = None）三条全在 —— 向后兼容
+        let unfiltered = KeywordRecallBackend::new(store).recall("手机号", 10).await.unwrap();
+        assert_eq!(unfiltered.len(), 2, "owner=None 时必须与改造前一致: {unfiltered:?}");
+    }
+
+    #[tokio::test]
+    async fn keyword_backend_layers_private_context() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let global = Memory::new("通用 rust 事实", MemoryKind::Fact);
+        let mine = Memory::new("我的 rust 私事", MemoryKind::Fact)
+            .with_owner(Some(MemoryOwner::private("usr_me")));
+        let my_group = Memory::new("群1 的 rust 事", MemoryKind::Event)
+            .with_owner(Some(MemoryOwner::in_group("grp_1")));
+        let other_group = Memory::new("别的群 rust 事", MemoryKind::Event)
+            .with_owner(Some(MemoryOwner::in_group("grp_9")));
+        for m in [&global, &mine, &my_group, &other_group] {
+            store.upsert(m).unwrap();
+        }
+        let store = Arc::new(store);
+
+        // 私聊 + 参与过 grp_1：全局 + 自己私聊 + grp_1
+        let backend = KeywordRecallBackend::new(store.clone())
+            .with_owner(Some(OwnerFilter::private("usr_me").with_groups(["grp_1"])));
+        let hits = backend.recall("rust", 10).await.unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "分层累加不对: {ids:?}");
+        assert!(ids.contains(&global.id.as_str()));
+        assert!(ids.contains(&mine.id.as_str()));
+        assert!(ids.contains(&my_group.id.as_str()));
+        assert!(!ids.contains(&other_group.id.as_str()), "看见了没参与的群");
+
+        // 群聊 grp_1：全局 + grp_1 + 自己的私聊（档位 2）
+        let backend = KeywordRecallBackend::new(store)
+            .with_owner(Some(OwnerFilter::in_group("grp_1").with_user("usr_me")));
+        let hits = backend.recall("rust", 10).await.unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "群聊可见集合: {ids:?}");
+        assert!(ids.contains(&mine.id.as_str()), "群聊里自己的私聊应可见（档位 2）");
+        assert!(!ids.contains(&other_group.id.as_str()));
+    }
+
+    /// `origin` 一路传到渲染出来的提示词里。
+    #[tokio::test]
+    async fn keyword_backend_carries_origin_into_prompt() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let m = Memory::new("A群讨论过部署方案", MemoryKind::Event)
+            .with_owner(Some(MemoryOwner::in_group("grp_1")))
+            .with_origin(Some(MemoryOrigin::qq().with_group_name("A群")));
+        store.upsert(&m).unwrap();
+        let store = Arc::new(store);
+
+        let backend = KeywordRecallBackend::new(store);
+        let r = Recaller::new(RecallConfig::default());
+        let rendered = r.recall_and_render(&backend, "部署").await;
+
+        assert!(rendered.contains("A群讨论过部署方案"), "{rendered}");
+        assert!(
+            rendered.contains("（这条来自：QQ 群「A群」）"),
+            "来源未注入提示词: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn keyword_backend_omits_origin_line_for_legacy_memories() {
+        // 老数据（没有 origin）渲染出来不该多一行 —— 与改造前逐字一致。
+        let store = store_with(&[("用户在写 Rust 内核", MemoryKind::Fact)]);
+        let backend = KeywordRecallBackend::new(store);
+        let r = Recaller::new(RecallConfig::default());
+        let rendered = r.recall_and_render(&backend, "Rust").await;
+        assert!(!rendered.contains("这条来自"), "老数据不该多出来源行: {rendered}");
+    }
+
+    #[test]
+    fn memory_converts_origin_to_display_string() {
+        let m = Memory::new("x", MemoryKind::Event)
+            .with_origin(Some(MemoryOrigin::qq().with_group_name("A群")));
+        let item: MemoryItem = m.into();
+        assert_eq!(
+            item.origin.as_deref(),
+            Some("QQ 群「A群」"),
+            "core 的 render_hint 外壳应被剥掉，只留内容"
+        );
+
+        // 只有平台、没有群名
+        let m = Memory::new("x", MemoryKind::Event).with_origin(Some(MemoryOrigin::qq()));
+        let item: MemoryItem = m.into();
+        assert_eq!(item.origin.as_deref(), Some("QQ"));
+
+        // 没有 origin
+        let m = Memory::new("x", MemoryKind::Event);
+        let item: MemoryItem = m.into();
+        assert!(item.origin.is_none());
     }
 }

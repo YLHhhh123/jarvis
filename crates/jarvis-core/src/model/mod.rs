@@ -8,7 +8,9 @@
 pub mod memory;
 pub mod persona;
 
-pub use memory::{Memory, MemoryKind};
+pub use memory::{
+    normalize_owner, Memory, MemoryKind, MemoryOrigin, MemoryOwner, OwnerScope,
+};
 pub use persona::{
     CorePersona, EvolvedTrait, CORE_CONFIDENCE, CORE_PERSONA_ID, MAX_TOTAL_TRAIT_CONFIDENCE,
     MAX_TRAITS, MAX_TRAIT_CONFIDENCE, MIN_CONFIDENCE,

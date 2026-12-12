@@ -28,7 +28,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::error::{CoreError, Result};
 use crate::model::memory::clamp_importance;
-use crate::model::{CorePersona, EvolvedTrait, Memory, MemoryKind};
+use crate::model::{CorePersona, EvolvedTrait, Memory, MemoryKind, OwnerScope};
 
 // ---------------------------------------------------------------------------
 // 能力自报
@@ -72,6 +72,254 @@ impl Default for BackendCapabilities {
 }
 
 // ---------------------------------------------------------------------------
+// 归属过滤（分层累加检索）
+// ---------------------------------------------------------------------------
+
+/// 当前场景：群聊还是私聊。决定「哪些归属的记忆可见」。
+///
+/// 两个变体不是「同一件事的两种参数」，而是**两套可见性规则**：
+///
+/// - [`OwnerContext::Private`]：①全局 ②自己的私聊记忆 ③自己参与过的群的记忆
+/// - [`OwnerContext::Group`]  ：①全局 ②**这一个**群的记忆
+///
+/// 差别在于群聊里看不到任何人的私聊记忆（包括自己的）——
+/// 「在群里说的话」与「私下说的话」是两种不同的承诺，
+/// 把它们混在一个上下文里，一次手滑就是把私聊内容念给全群听。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OwnerContext {
+    /// 私聊。
+    Private,
+    /// 群聊。
+    Group,
+}
+
+impl OwnerContext {
+    /// 是否私聊。
+    pub fn is_private(self) -> bool {
+        matches!(self, OwnerContext::Private)
+    }
+
+    /// 是否群聊。
+    pub fn is_group(self) -> bool {
+        matches!(self, OwnerContext::Group)
+    }
+}
+
+/// 检索时的归属过滤条件。
+///
+/// # 为什么 `groups` 由调用方填，而不是后端去查
+///
+/// 「这个用户参与过哪些群」不是存储层能回答的问题 —— 它是**消息历史**的
+/// 派生事实。让 `rank_memories` 去反查会把它从一个纯函数变成有 I/O 的东西，
+/// 两个后端「给出相同结果」这条契约立刻失效。
+///
+/// 所以：调用方（每轮对话一次，`IdentityBackend::groups_of_user`）把已知的
+/// 群列表填进来，`rank_memories` 只做纯匹配。代价写在
+/// `docs/MEMORY-OWNERSHIP.md` 里：**这个列表只可能不全，不可能越权** ——
+/// 空列表的后果是「少看到几条群记忆」，不是「看到不该看的」。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnerFilter {
+    /// 当前用户（内部 id，`identities.internal_id`）。
+    pub user: Option<String>,
+    /// 当前群（内部 id）。
+    pub group: Option<String>,
+    /// 当前场景是群聊还是私聊。
+    pub context: OwnerContext,
+    /// 该用户已知参与过的群（内部 id）。私聊场景下用来放宽群记忆的可见性。
+    ///
+    /// 群聊场景**不看这个字段**：群里只认 `group`。
+    pub groups: Vec<String>,
+}
+
+impl Default for OwnerContext {
+    fn default() -> Self {
+        // 缺省按私聊处理：私聊的可见集合是群聊的**超集之外的保守选择** ——
+        // 它能看到全局 + 自己的私聊，看不到任何群的记忆（`groups` 为空）。
+        // 反过来缺省成 Group 会让「没填 group」直接退化成只有全局，
+        // 那是一个更激进的降级，不该由 Default 替调用方决定。
+        OwnerContext::Private
+    }
+}
+
+impl OwnerFilter {
+    /// 私聊过滤。
+    pub fn private(user: impl Into<String>) -> Self {
+        Self {
+            user: Some(user.into()),
+            group: None,
+            context: OwnerContext::Private,
+            groups: Vec::new(),
+        }
+    }
+
+    /// 群聊过滤。
+    pub fn in_group(group: impl Into<String>) -> Self {
+        Self {
+            user: None,
+            group: Some(group.into()),
+            context: OwnerContext::Group,
+            groups: Vec::new(),
+        }
+    }
+
+    /// 链式补上「该用户参与过的群」。
+    pub fn with_groups<I, S>(mut self, groups: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.groups = groups
+            .into_iter()
+            .map(Into::into)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    /// 链式设当前用户（群聊场景可用来记录「谁在说话」）。
+    pub fn with_user(mut self, user: impl Into<String>) -> Self {
+        let u = user.into();
+        let u = u.trim();
+        self.user = if u.is_empty() {
+            None
+        } else {
+            Some(u.to_string())
+        };
+        self
+    }
+}
+
+/// 一条记忆在本次检索里命中的**档位**（tier）。档位同时决定可见性与排序优先级。
+///
+/// # 为什么是整数而不是浮点权重
+///
+/// 打分 `match_score` 是**整数**（命中词在正文 ×2 + 标题 ×1）。如果拿浮点
+/// 系数去乘它，就会出「1 词命中的私聊记忆（2 × 1.2 = 2.4）压过 3 词命中的
+/// 全局记忆（6 × 0.8 = 4.8）」这类结果 —— 不对，但更糟的是它**不可预测**：
+/// 两个浮点的相对大小取决于具体得分，调参时你无法用一句话说清规则。
+///
+/// 整数档位是**独立的排序键**，排在得分之后（见 [`rank_memories`]）。
+/// 相关性永远优先；只有在相关性打平时，才看「这条记忆离当前场景有多近」。
+/// 整数没有比较边界问题，测试里也能直接断言 `tier == 3`。
+///
+/// # 档位表
+///
+/// | 场景 | 层级 | 档位 |
+/// |---|---|---|
+/// | 私聊 | 本人私聊记忆 | 3 |
+/// | 群聊 | 本群记忆 | 3 |
+/// | 群聊 | 本人私聊记忆 | 2 |
+/// | 私聊 | 参与过的其他群记忆 | 2 |
+/// | 任意 | 全局记忆 | 1 |
+///
+/// 两条设计取舍：
+///
+/// 1. **「私聊的本人」与「群聊的本群」同档 3** —— 它们都是「当前这一场」的
+///    直接相关记忆。不该让「我在别处说过」压过「当前这一场」。
+/// 2. **全局给 1 而不是 0** —— 它是通用背景（人设、偏好），永远该在候选里，
+///    只是排最后。给它 0 的话，同分时会被**更老的**记忆靠 `created_at`
+///    挤掉（因为 0 档内部还要按时间比），而全局记忆恰恰是最不该被时间淘汰的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OwnerTier {
+    /// 全局：通用背景。档位 1。
+    Global = 1,
+    /// 次要相关：跨场景的个人记忆 / 非当前群的群记忆。档位 2。
+    Secondary = 2,
+    /// 当前场景的直接相关记忆。档位 3。
+    Current = 3,
+}
+
+impl OwnerTier {
+    /// 档位数值。排序直接用它，不做任何浮点换算。
+    pub fn rank(self) -> u8 {
+        match self {
+            OwnerTier::Global => 1,
+            OwnerTier::Secondary => 2,
+            OwnerTier::Current => 3,
+        }
+    }
+
+    /// 中文名，用于日志与诊断。
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            OwnerTier::Global => "全局",
+            OwnerTier::Secondary => "跨场景",
+            OwnerTier::Current => "当前场景",
+        }
+    }
+}
+
+impl OwnerFilter {
+    /// 判定一条记忆在本次检索里的档位。`None` = **不可见**。
+    ///
+    /// 这是**唯一**的可见性判定入口：两个后端都走它，
+    /// 「换个后端就能看到别人的私聊」这种事故在结构上不可能发生。
+    ///
+    /// 顺序上先判可见性再定档位：可见性只有「是/否」，
+    /// 档位只影响**排序**。把两者混在一个返回值里，
+    /// 一个 `Some(最低档)` 的手滑就会把不可见的记忆放进结果集。
+    pub fn tier_of(&self, memory: &Memory) -> Option<OwnerTier> {
+        let Some(owner) = &memory.owner else {
+            // 没有归属 = 全局。改造前写入的每一条记忆都走这里。
+            return Some(OwnerTier::Global);
+        };
+        match owner.scope {
+            OwnerScope::Global => Some(OwnerTier::Global),
+
+            // ---- 私聊记忆：只有本人看得见 ----
+            OwnerScope::Private => {
+                let theirs = owner.user.as_deref();
+                // 本人判定不放宽：`user` 为 `None` 或与当前用户不等，一律不可见。
+                // 这条 `if` 就是整份隐私保证的落点 —— 没有「否则当作可见」的分支。
+                let mine = matches!(
+                    (self.user.as_deref(), theirs),
+                    (Some(me), Some(theirs)) if me == theirs
+                );
+                if !mine {
+                    return None;
+                }
+                match self.context {
+                    // 私聊里，自己的私聊记忆是当前场景的直接相关记忆。
+                    OwnerContext::Private => Some(OwnerTier::Current),
+                    // 群聊里，自己的私聊记忆降一档：可参考，但不该抢当前这场的话头。
+                    OwnerContext::Group => Some(OwnerTier::Secondary),
+                }
+            }
+
+            // ---- 群记忆：本群成员可见 ----
+            OwnerScope::Group => {
+                let Some(their_group) = owner.group.as_deref() else {
+                    // 不该发生（`validate` 拦住了），但真出现了就**不放行**：
+                    // 一条 group 作用域却没有群 id 的记忆无法被任何过滤条件
+                    // 证明「属于当前场景」，默认可见等于把它升级成全局。
+                    return None;
+                };
+                match self.context {
+                    OwnerContext::Group => {
+                        if self.group.as_deref() == Some(their_group) {
+                            Some(OwnerTier::Current)
+                        } else {
+                            None
+                        }
+                    }
+                    OwnerContext::Private => {
+                        // 私聊里能看到「自己参与过的群」的记忆 —— 这就是
+                        // 分层累加的那一层。`groups` 为空时什么也看不到，
+                        // 代价是「少看见」，不是「看见不该看的」。
+                        if self.groups.iter().any(|g| g == their_group) {
+                            Some(OwnerTier::Secondary)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 检索请求
 // ---------------------------------------------------------------------------
 
@@ -98,10 +346,15 @@ pub struct SearchQuery {
     ///
     /// 默认 `false`：被取代的旧结论不该再被当成依据召回。
     pub include_superseded: bool,
+    /// 归属过滤。`None` = 不过滤（当前行为，向后兼容）。
+    ///
+    /// 这是**唯一**能改变「谁能看到哪些记忆」的字段。`None` 时
+    /// `rank_memories` 走与改造前逐字相同的路径（连排序键都不变）。
+    pub owner: Option<OwnerFilter>,
 }
 
 impl SearchQuery {
-    /// 新建一次检索。默认 20 条、不含被取代条目。
+    /// 新建一次检索。默认 20 条、不含被取代条目、**不过滤归属**。
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -109,6 +362,7 @@ impl SearchQuery {
             limit: 20,
             offset: 0,
             include_superseded: false,
+            owner: None,
         }
     }
 
@@ -133,6 +387,12 @@ impl SearchQuery {
     /// 是否把被取代的条目也纳入结果。
     pub fn with_superseded(mut self, include: bool) -> Self {
         self.include_superseded = include;
+        self
+    }
+
+    /// 按归属过滤。
+    pub fn with_owner(mut self, owner: Option<OwnerFilter>) -> Self {
+        self.owner = owner;
         self
     }
 
@@ -244,17 +504,40 @@ pub(crate) fn apply_decay(memory: &mut Memory, now_ms: i64, policy: &DecayPolicy
 ///
 /// 规则（顺序固定，任何改动都会让两个后端的结果分叉，务必同步改测试）：
 /// 1. 过滤：`include_superseded` 为假时丢掉被取代的条目；`kind` 不等则丢掉；
+///    `owner` 有值时丢掉**该过滤条件看不见**的条目（[`OwnerFilter::tier_of`]
+///    返回 `None`）；
 /// 2. 打分：命中的词每个在正文计 2 分、在标题计 1 分；
 ///    **所有**词都必须至少命中一处，否则整条丢弃；
-/// 3. 排序：得分降序 → `created_at` 降序 → `id` 升序（最后一级保证稳定，
-///    两条同分同时间的记录在不同后端上也排成同一顺序）；
+/// 3. 排序：**四级**，见下；
 /// 4. 翻页：先 `skip(offset)` 再 `take(limit)`。
 ///
-/// 空关键词表 ⇒ 全部分数为 0，于是退化成「按时间倒序的列举」。
+/// # 四级排序键
+///
+/// ```text
+/// ① match_score 降序   ← 相关性优先（原有逻辑，一字未改）
+/// ② tier 降序          ← 新增：归属档位（仅 query.owner 有值时生效）
+/// ③ created_at 降序    ← 原有
+/// ④ id 升序            ← 原有（稳定 tiebreak）
+/// ```
+///
+/// # 为什么 tier 排在得分之后
+///
+/// 反过来的话，一条「1 个词命中」的私聊记忆会压过「3 个词命中」的全局记忆 ——
+/// 用户问 A，系统拿一条只是碰巧含 A 的私房话去回答，而真正讲 A 的人设记忆
+/// 被挤到后面。**相关性是「这条说的是不是这件事」，身份是「这是谁说的」**，
+/// 前者错了整段回答就跑偏，后者错了只是排序不够贴心。
+///
+/// # 为什么 tier 不做 0
+///
+/// 全局记忆给 1。给 0 的话，同分同档时它会被**更老的**记忆靠 `created_at`
+/// 挤掉 —— 而全局记忆（人设、偏好）恰恰是最不该被时间淘汰的。
+///
+/// 空关键词表 ⇒ 全部分数为 0，于是退化成「按时间倒序的列举」；
+/// 带 `owner` 时则退化成「按档位 → 时间倒序的列举」，仍然稳定。
 pub(crate) fn rank_memories(items: Vec<Memory>, query: &SearchQuery) -> Vec<Memory> {
     let terms = query.normalized_terms();
 
-    let mut scored: Vec<(usize, Memory)> = Vec::with_capacity(items.len());
+    let mut scored: Vec<(usize, u8, Memory)> = Vec::with_capacity(items.len());
     for m in items {
         if !query.include_superseded && m.is_superseded() {
             continue;
@@ -264,23 +547,37 @@ pub(crate) fn rank_memories(items: Vec<Memory>, query: &SearchQuery) -> Vec<Memo
                 continue;
             }
         }
+        // 归属过滤：`None` 时不碰这条，行为与改造前逐字一致。
+        // 有过滤条件时，`tier_of` 返回 `None` 就是「看不见」，直接丢。
+        let tier = match &query.owner {
+            None => 0,
+            Some(f) => match f.tier_of(&m) {
+                Some(t) => t.rank(),
+                None => continue,
+            },
+        };
         match match_score(&m, &terms) {
-            Some(score) => scored.push((score, m)),
+            Some(score) => scored.push((score, tier, m)),
             None => continue,
         }
     }
 
     scored.sort_by(|a, b| {
+        // ① 相关性降序
         b.0.cmp(&a.0)
-            .then_with(|| b.1.created_at.cmp(&a.1.created_at))
-            .then_with(|| a.1.id.cmp(&b.1.id))
+            // ② 归属档位降序（`owner: None` 时两边都是 0，这一级恒等 —— 不改变原行为）
+            .then_with(|| b.1.cmp(&a.1))
+            // ③ 时间降序
+            .then_with(|| b.2.created_at.cmp(&a.2.created_at))
+            // ④ id 升序（稳定 tiebreak）
+            .then_with(|| a.2.id.cmp(&b.2.id))
     });
 
     scored
         .into_iter()
         .skip(query.offset)
         .take(query.limit)
-        .map(|(_, m)| m)
+        .map(|(_, _, m)| m)
         .collect()
 }
 

@@ -112,8 +112,8 @@ pub use memory::{
 pub use executor_stdio::StdioExecutor;
 pub use orchestrator::{
     looks_like_command, AudioInput, ExecutionTrace, FallbackPolicy, IntentDecision, Orchestrator,
-    OrchestratorConfig, Progress, TaskExecutor, TranscriptionInfo, TurnIdentity, TurnInput,
-    TurnOutcome, DEGRADED_REPLY,
+    OrchestratorConfig, Progress, RecallOwnerResolver, TaskExecutor, TranscriptionInfo, TurnIdentity,
+    TurnInput, TurnOutcome, DEGRADED_REPLY,
 };
 pub use session::{
     handle_team_turn_in_session, handle_team_turn_in_session_streaming,

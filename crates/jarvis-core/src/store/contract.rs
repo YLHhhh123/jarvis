@@ -26,9 +26,9 @@
 
 use std::sync::Arc;
 
-use crate::model::{Memory, MemoryKind};
+use crate::model::{Memory, MemoryKind, MemoryOrigin, MemoryOwner, OwnerScope};
 use crate::store::backend::{
-    decayed_importance, BackendCapabilities, DecayPolicy, MemoryBackend, PersonaBackend,
+    decayed_importance, BackendCapabilities, DecayPolicy, MemoryBackend, OwnerFilter, PersonaBackend,
     SearchQuery,
 };
 
@@ -58,6 +58,15 @@ pub fn memory_contract(make: &dyn Fn() -> Arc<dyn MemoryBackend>, name: &str) {
     search_with_zero_limit_is_empty(&make(), name);
     decay_follows_shared_formula(&make(), name);
     capabilities_are_self_consistent(&make(), name);
+    // 归属：写入 → 读回 → 检索的可见性/档位。两个后端都跑同一套断言，
+    // 所以「换个后端就能看到别人的私聊」在结构上不可能发生。
+    owner_roundtrips_through_storage(&make(), name);
+    owner_none_is_byte_identical_to_legacy(&make(), name);
+    owner_filter_hides_other_peoples_private(&make(), name);
+    owner_filter_is_layered_by_context(&make(), name);
+    owner_tier_never_overrides_relevance(&make(), name);
+    origin_roundtrips_and_is_absent_for_legacy(&make(), name);
+    owner_dirty_records_are_rejected(&make(), name);
 }
 
 fn empty_backend_is_well_behaved(b: &Arc<dyn MemoryBackend>, name: &str) {
@@ -327,6 +336,434 @@ fn capabilities_are_self_consistent(b: &Arc<dyn MemoryBackend>, name: &str) {
             "[{name}] 自报支持全文检索，却命不中正文中间的片段"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 归属契约（两个后端必须给出相同结论）
+// ---------------------------------------------------------------------------
+
+/// 归属三列写入 → 读回逐字段一致；`Some(Global)` 归一成 `None`。
+fn owner_roundtrips_through_storage(b: &Arc<dyn MemoryBackend>, name: &str) {
+    let private = Memory::new("A 的私房话", MemoryKind::Pref)
+        .with_owner(Some(MemoryOwner::private("usr_a")));
+    b.add(&private).unwrap();
+    let back = b.get(&private.id).unwrap().unwrap();
+    assert_eq!(back.owner, private.owner, "[{name}] private 归属应逐字读回");
+
+    let grouped = Memory::new("A 群的事", MemoryKind::Event)
+        .with_owner(Some(MemoryOwner::in_group("grp_1")));
+    b.add(&grouped).unwrap();
+    assert_eq!(b.get(&grouped.id).unwrap().unwrap().owner, grouped.owner, "[{name}] group 归属");
+
+    // 群 + 发言人：user 也带着，但 scope 是 group
+    let attributed = Memory::new("A 在群里说的话", MemoryKind::Event)
+        .with_owner(Some(MemoryOwner::group_by("grp_1", "usr_a")));
+    b.add(&attributed).unwrap();
+    let back = b.get(&attributed.id).unwrap().unwrap();
+    assert_eq!(back.owner.as_ref().unwrap().user.as_deref(), Some("usr_a"));
+    assert_eq!(back.owner.as_ref().unwrap().group.as_deref(), Some("grp_1"));
+    assert_eq!(back.owner.as_ref().unwrap().scope, OwnerScope::Group);
+
+    // `Some(Global)` 必须归一成 `None`（唯一规范形式）
+    let global = Memory::new("人设", MemoryKind::Fact)
+        .with_owner(Some(MemoryOwner::global()));
+    assert!(global.owner.is_none(), "with_owner(Global) 应归一成 None");
+    b.add(&global).unwrap();
+    assert!(
+        b.get(&global.id).unwrap().unwrap().owner.is_none(),
+        "[{name}] 全局记忆读回必须是 None，不能是 Some(Global)"
+    );
+}
+
+/// `owner: None` 的写入/检索与改造前**逐字一致**。
+///
+/// 这是「向后兼容」的机器可验证形式：不比对代码，比对**结果**。
+fn owner_none_is_byte_identical_to_legacy(b: &Arc<dyn MemoryBackend>, name: &str) {
+    // 一组覆盖过滤/打分/排序/翻页/软删除的查询，全部不带 owner。
+    let mut a = Memory::new("主板 X570", MemoryKind::Fact);
+    a.id = "legacy-a".into();
+    a.created_at = 1_000;
+    a.updated_at = 1_000;
+    // 标题也含关键词 → 正文 2 + 标题 1 = 3 分，才能压过只正文命中的 b。
+    // 若标题写成「硬件」，a 与 b 同分（都是 2），排序就只剩时间一级 ——
+    // 这个用例也就测不出「相关性优先」了。
+    a.title = "主板笔记".into();
+    let mut bm = Memory::new("主板", MemoryKind::Pref);
+    bm.id = "legacy-b".into();
+    bm.created_at = 5_000;
+    bm.updated_at = 5_000;
+    let mut dead = Memory::new("主板 旧结论", MemoryKind::Fact);
+    dead.id = "legacy-dead".into();
+    dead.created_at = 3_000;
+    dead.updated_at = 3_000;
+    dead.superseded_by = Some("legacy-b".into());
+    for m in [&a, &bm, &dead] {
+        b.add(m).unwrap();
+    }
+
+    let ids = |q: SearchQuery| -> Vec<String> {
+        b.search(&q).unwrap().into_iter().map(|m| m.id).collect()
+    };
+
+    // 这四条预期值与改造前的实现完全相同（改造前没有 owner 这个概念，
+    // 于是「按得分 → 时间 → id」三级的输出就是这四条）。
+    assert_eq!(
+        ids(SearchQuery::new("主板").with_limit(10)),
+        vec!["legacy-a", "legacy-b"],
+        "[{name}] 默认检索（排除软删除）结果变了"
+    );
+    assert_eq!(
+        ids(SearchQuery::new("主板").with_limit(10).with_superseded(true)),
+        vec!["legacy-a", "legacy-b", "legacy-dead"],
+        "[{name}] 含软删除的检索结果变了"
+    );
+    assert_eq!(
+        ids(SearchQuery::new("").with_limit(10)),
+        vec!["legacy-b", "legacy-a"],
+        "[{name}] 空关键词（时间倒序）结果变了"
+    );
+    assert_eq!(
+        ids(SearchQuery::new("").with_offset(1).with_limit(1)),
+        vec!["legacy-a"],
+        "[{name}] 翻页结果变了"
+    );
+    assert_eq!(
+        ids(SearchQuery::new("主板").with_kind(MemoryKind::Pref).with_limit(10)),
+        vec!["legacy-b"],
+        "[{name}] 类型过滤结果变了"
+    );
+
+    // 显式传 `owner: None` 与不传，必须一模一样（不是「差不多」）。
+    let with_explicit_none = ids(
+        SearchQuery::new("主板")
+            .with_limit(10)
+            .with_owner(None),
+    );
+    assert_eq!(
+        with_explicit_none,
+        vec!["legacy-a", "legacy-b"],
+        "[{name}] with_owner(None) 不该改变任何东西"
+    );
+
+    // `OwnerFilter::default()` 的语义是「私聊、没有用户、没有群」——
+    // 那会挡掉 private/group 记忆，但**不该**挡掉任何 owner:None 的：
+    // 它们全是全局。这条断言防止「过滤器一开就什么都不返回」。
+    let filtered = ids(
+        SearchQuery::new("主板")
+            .with_limit(10)
+            .with_owner(Some(OwnerFilter::default())),
+    );
+    assert_eq!(
+        filtered,
+        vec!["legacy-a", "legacy-b"],
+        "[{name}] 空过滤器仍应看见全部全局记忆"
+    );
+}
+
+/// **隐私边界**：A 的私聊记忆，B 一条都看不到。
+///
+/// 这是整个功能最重要的一条断言。写法刻意「贪心」——
+/// 把所有可能泄漏的查询形态都试一遍，而不是只试一条。
+fn owner_filter_hides_other_peoples_private(b: &Arc<dyn MemoryBackend>, name: &str) {
+    const A: &str = "usr_alice";
+    const B: &str = "usr_bob";
+
+    let a_private = Memory::new("A 的手机号是 138xxxx", MemoryKind::Fact)
+        .with_owner(Some(MemoryOwner::private(A)));
+    let b_private = Memory::new("B 的手机号是 139xxxx", MemoryKind::Fact)
+        .with_owner(Some(MemoryOwner::private(B)));
+    let shared = Memory::new("人设：说话简洁", MemoryKind::Pref);
+    for m in [&a_private, &b_private, &shared] {
+        b.add(m).unwrap();
+    }
+
+    let visible_to = |user: &str| -> Vec<String> {
+        b.search(
+            &SearchQuery::new("手机号")
+                .with_limit(10)
+                .with_superseded(true)
+                .with_owner(Some(OwnerFilter::private(user))),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect()
+    };
+
+    let b_sees = visible_to(B);
+    assert!(
+        !b_sees.contains(&a_private.id),
+        "[{name}] 隐私事故：B 看见了 A 的私聊记忆 {b_sees:?}"
+    );
+    assert_eq!(b_sees, vec![b_private.id.clone()], "[{name}] B 只该看见自己的");
+
+    let a_sees = visible_to(A);
+    assert!(!a_sees.contains(&b_private.id), "[{name}] A 看见了 B 的私聊");
+    assert_eq!(a_sees, vec![a_private.id.clone()]);
+
+    // 全局记忆对谁都可见 —— 包括「不知道是谁」的请求（`OwnerFilter::default()`）。
+    let anonymous = b
+        .search(
+            &SearchQuery::new("人设")
+                .with_limit(10)
+                .with_owner(Some(OwnerFilter::default())),
+        )
+        .unwrap();
+    assert_eq!(anonymous.len(), 1, "[{name}] 全局记忆不该被归属过滤挡掉");
+    assert_eq!(anonymous[0].id, shared.id);
+
+    // 群聊场景：**别人**的私聊记忆不可见。这是硬边界。
+    let in_group_other = b
+        .search(
+            &SearchQuery::new("手机号")
+                .with_limit(10)
+                .with_owner(Some(OwnerFilter::in_group("grp_x").with_user(A))),
+        )
+        .unwrap();
+    assert!(
+        in_group_other.iter().all(|m| m.id != b_private.id),
+        "[{name}] 群聊里看见了 B 的私聊记忆: {in_group_other:?}"
+    );
+
+    // 群聊场景下**自己的**私聊记忆是可见的（档位 2，见文档的取舍说明）。
+    // 这不是泄漏 —— 它是「同一个人」，但确实意味着在群里说话时
+    // 模型掌握着你的私房话。这条断言把该行为钉死，避免它被当成 bug 改掉，
+    // 或者反过来在没意识到的时候被放宽。
+    let in_group_self = b
+        .search(
+            &SearchQuery::new("手机号")
+                .with_limit(10)
+                .with_owner(Some(OwnerFilter::in_group("grp_x").with_user(A))),
+        )
+        .unwrap();
+    assert_eq!(
+        in_group_self.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec![a_private.id.as_str()],
+        "[{name}] 群聊里自己的私聊记忆应是可见的（档位 2）"
+    );
+
+    // 群聊里**没有** user（不知道谁在说话）时，一条私聊记忆都不该出现。
+    let in_group_anon = b
+        .search(
+            &SearchQuery::new("手机号")
+                .with_limit(10)
+                .with_owner(Some(OwnerFilter::in_group("grp_x"))),
+        )
+        .unwrap();
+    assert!(
+        in_group_anon.is_empty(),
+        "[{name}] 不知道说话人时不该放出任何私聊记忆: {in_group_anon:?}"
+    );
+
+    // 空文本（退化成列举）也不能泄漏 —— 过滤发生在打分之前，
+    // 但这条断言防止有人把过滤塞进 `match_score` 里而漏掉空查询分支。
+    let all_for_b = b
+        .search(
+            &SearchQuery::new("")
+                .with_limit(50)
+                .with_owner(Some(OwnerFilter::private(B))),
+        )
+        .unwrap();
+    assert!(
+        all_for_b.iter().all(|m| m.id != a_private.id),
+        "[{name}] 空关键词检索泄漏了 A 的私聊"
+    );
+}
+
+/// 分层累加：私聊 = 全局 + 本人私聊 + 参与过的群；群聊 = 全局 + 本群。
+fn owner_filter_is_layered_by_context(b: &Arc<dyn MemoryBackend>, name: &str) {
+    const ME: &str = "usr_me";
+    const OTHER: &str = "usr_other";
+
+    let global = Memory::new("通用事实 rust", MemoryKind::Fact);
+    let mine = Memory::new("我的私事 rust", MemoryKind::Fact)
+        .with_owner(Some(MemoryOwner::private(ME)));
+    let my_group_1 = Memory::new("群1 的事 rust", MemoryKind::Event)
+        .with_owner(Some(MemoryOwner::in_group("grp_1")));
+    let my_group_2 = Memory::new("群2 的事 rust", MemoryKind::Event)
+        .with_owner(Some(MemoryOwner::in_group("grp_2")));
+    let not_my_group = Memory::new("别人的群 rust", MemoryKind::Event)
+        .with_owner(Some(MemoryOwner::in_group("grp_9")));
+    let others_private = Memory::new("别人的私事 rust", MemoryKind::Fact)
+        .with_owner(Some(MemoryOwner::private(OTHER)));
+
+    for m in [&global, &my_group_1, &my_group_2, &not_my_group, &others_private] {
+        b.add(m).unwrap();
+    }
+    b.add(&mine).unwrap();
+
+    let ids = |f: OwnerFilter| -> Vec<String> {
+        b.search(&SearchQuery::new("rust").with_limit(20).with_owner(Some(f)))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect()
+    };
+
+    // 私聊：全局 + 我的私聊 + 我参与过的两个群；不含别人的群、不含别人的私聊。
+    let private = ids(OwnerFilter::private(ME).with_groups(["grp_1", "grp_2"]));
+    for expected in [&global.id, &mine.id, &my_group_1.id, &my_group_2.id] {
+        assert!(private.contains(expected), "[{name}] 私聊漏了 {expected}: {private:?}");
+    }
+    assert!(
+        !private.contains(&not_my_group.id),
+        "[{name}] 私聊看见了没参与的群: {private:?}"
+    );
+    assert!(
+        !private.contains(&others_private.id),
+        "[{name}] 私聊看见了别人的私聊: {private:?}"
+    );
+    assert_eq!(private.len(), 4);
+
+    // 群聊 grp_1：全局 + grp_1 的事 + **自己的**私聊记忆（档位 2）。
+    let group = ids(OwnerFilter::in_group("grp_1").with_user(ME));
+    assert_eq!(group.len(), 3, "[{name}] 群聊可见集合不对: {group:?}");
+    assert!(group.contains(&global.id));
+    assert!(group.contains(&my_group_1.id));
+    assert!(
+        group.contains(&mine.id),
+        "[{name}] 群聊里自己的私聊记忆是可见的（档位 2）"
+    );
+    assert!(!group.contains(&my_group_2.id), "[{name}] 群聊看见了别的群");
+    assert!(!group.contains(&others_private.id), "[{name}] 群聊看见了别人的私聊");
+
+    // 私聊但 `groups` 为空：只能看见全局 + 自己的私聊。
+    // 这是「参与关系没查到」时的**安全降级**：少看见，不是多看见。
+    let no_groups = ids(OwnerFilter::private(ME));
+    assert_eq!(no_groups.len(), 2, "[{name}] 空群列表应降级成 全局+私聊: {no_groups:?}");
+    assert!(no_groups.contains(&global.id) && no_groups.contains(&mine.id));
+}
+
+/// 档位**只**在得分打平时起作用；相关性永远优先。
+fn owner_tier_never_overrides_relevance(b: &Arc<dyn MemoryBackend>, name: &str) {
+    const ME: &str = "usr_me";
+
+    // 全局记忆：正文 + 标题都命中 → 3 分
+    let mut global = Memory::new("主板 X570", MemoryKind::Fact);
+    global.id = "t-global".into();
+    global.title = "主板".into();
+    global.created_at = 1_000;
+    global.updated_at = 1_000;
+
+    // 我的私聊记忆：只正文命中「主板」→ 2 分
+    let mut mine = Memory::new("记一下主板", MemoryKind::Fact)
+        .with_owner(Some(MemoryOwner::private(ME)));
+    mine.id = "t-mine".into();
+    mine.created_at = 9_000;
+    mine.updated_at = 9_000;
+
+    for m in [&global, &mine] {
+        b.add(m).unwrap();
+    }
+
+    let out = b
+        .search(
+            &SearchQuery::new("主板")
+                .with_limit(10)
+                .with_owner(Some(OwnerFilter::private(ME))),
+        )
+        .unwrap();
+    let ids: Vec<&str> = out.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["t-global", "t-mine"],
+        "[{name}] 档位压过了相关性：3 分的全局记忆被 2 分的私聊记忆挤到后面"
+    );
+
+    // 反过来：得分相同（都只正文命中）时，档位高的赢 —— 而且是**现在赢**，
+    // 即便全局记忆更新。这条是「档位真的生效」的正向证据。
+    let mut global2 = Memory::new("显卡", MemoryKind::Fact);
+    global2.id = "t-global2".into();
+    global2.created_at = 99_000;
+    global2.updated_at = 99_000;
+    let mut mine2 = Memory::new("显卡", MemoryKind::Fact)
+        .with_owner(Some(MemoryOwner::private(ME)));
+    mine2.id = "t-mine2".into();
+    mine2.created_at = 1_000;
+    mine2.updated_at = 1_000;
+    for m in [&global2, &mine2] {
+        b.add(m).unwrap();
+    }
+
+    let out = b
+        .search(
+            &SearchQuery::new("显卡")
+                .with_limit(10)
+                .with_owner(Some(OwnerFilter::private(ME))),
+        )
+        .unwrap();
+    let ids: Vec<&str> = out.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["t-mine2", "t-global2"],
+        "[{name}] 同分时高档位应赢（哪怕全局记忆更新）"
+    );
+}
+
+/// `origin` 写入 → 读回；老数据（没 origin）读回是 `None`。
+fn origin_roundtrips_and_is_absent_for_legacy(b: &Arc<dyn MemoryBackend>, name: &str) {
+    let with_origin = Memory::new("A 群提过的事", MemoryKind::Event)
+        .with_origin(Some(MemoryOrigin::qq().with_group_name("A群")));
+    b.add(&with_origin).unwrap();
+    let back = b.get(&with_origin.id).unwrap().unwrap();
+    assert_eq!(
+        back.origin.as_ref().and_then(|o| o.platform.as_deref()),
+        Some("qq"),
+        "[{name}] origin.platform"
+    );
+    assert_eq!(
+        back.origin.as_ref().and_then(|o| o.group_name.as_deref()),
+        Some("A群"),
+        "[{name}] origin.group_name"
+    );
+
+    // 空 origin 对象 = 不知道来源 = `None`（唯一规范形式）
+    let blank = Memory::new("x", MemoryKind::Fact)
+        .with_origin(Some(MemoryOrigin::default()));
+    assert!(blank.origin.is_none(), "空 origin 应归一成 None");
+    b.add(&blank).unwrap();
+    assert!(b.get(&blank.id).unwrap().unwrap().origin.is_none(), "[{name}] 空 origin 读回");
+
+    // 老数据：从来不设 origin
+    let legacy = Memory::new("老数据", MemoryKind::Fact);
+    b.add(&legacy).unwrap();
+    assert!(
+        b.get(&legacy.id).unwrap().unwrap().origin.is_none(),
+        "[{name}] 老数据 origin 必须是 None"
+    );
+}
+
+/// 归属自相矛盾的记录必须在写入时被拒（不是读出来再说）。
+fn owner_dirty_records_are_rejected(b: &Arc<dyn MemoryBackend>, name: &str) {
+    // private 但没有 user
+    let mut no_user = Memory::new("x", MemoryKind::Fact);
+    no_user.owner = Some(MemoryOwner {
+        user: None,
+        group: None,
+        scope: OwnerScope::Private,
+    });
+    assert!(b.add(&no_user).is_err(), "[{name}] private 缺 user 应被拒");
+
+    // group 但没有 group
+    let mut no_group = Memory::new("x", MemoryKind::Fact);
+    no_group.owner = Some(MemoryOwner {
+        user: Some("usr_a".into()),
+        group: None,
+        scope: OwnerScope::Group,
+    });
+    assert!(b.add(&no_group).is_err(), "[{name}] group 缺 group 应被拒");
+
+    // global 但挂了 id（自相矛盾）
+    let mut global_with_id = Memory::new("x", MemoryKind::Fact);
+    global_with_id.owner = Some(MemoryOwner {
+        user: Some("usr_a".into()),
+        group: None,
+        scope: OwnerScope::Global,
+    });
+    assert!(
+        b.add(&global_with_id).is_err(),
+        "[{name}] global 带 user 应被拒（那是未定义归属）"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -883,7 +1320,6 @@ mod tests {
     // -----------------------------------------------------------------
     // 人格后端契约：两个实现各跑一遍
     // -----------------------------------------------------------------
-
     #[test]
     fn sqlite_passes_persona_contract() {
         let dir = TempDir::new("persona-sqlite");

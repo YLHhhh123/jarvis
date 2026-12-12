@@ -25,10 +25,37 @@ use crate::model::{Memory, MemoryKind};
 use crate::store::{init_connection, sqlite_target};
 use crate::store::backend::{BackendCapabilities, MemoryBackend, SearchQuery};
 
-/// 记忆表结构。
+/// 记忆表结构（**最新版本**）。
 ///
 /// `tags` 存 JSON 数组文本而不是关联表：标签只用于过滤与展示，
 /// 不做跨条聚合查询，拆表只会让读写多两次 join。
+///
+/// # 与迁移的关系（改这个常量前必读）
+///
+/// 这里的 `CREATE TABLE IF NOT EXISTS` **只对新库生效**。老库已经有表了，
+/// 这一句会被跳过，新增的列不会出现。所以：
+///
+/// - 新列必须**同时**加到这里的 `CREATE TABLE` 与 [`MIGRATIONS`] 里的某一步；
+/// - `user_version` 是唯一的进度记录，别指望「跑一遍 DDL 看报不报错」。
+///
+/// # 为什么归属的索引**不在这里**
+///
+/// `CREATE INDEX ... ON memories(owner_user)` 在老库上会直接失败
+/// （列还不存在），而 `execute_batch(SCHEMA)` 是**先于**迁移跑的
+/// —— 这是实测炸出来的坑：老库连打开都失败。
+/// 所以归属相关的索引放在 [`migrate_v1_add_ownership`] 里，
+/// 那个位置保证「列刚被加上」。
+///
+/// 代价：**光跑 `SCHEMA` 得不到完整结构**（新库也要过一遍迁移才有索引）。
+/// 用一句话记住：`SCHEMA` 建表，`migrate` 补列与索引，两者都必须跑。
+///
+/// 三列（`owner_user` / `owner_group` / `owner_scope`）与两列
+/// （`origin_platform` / `origin_group_name`）刻意拆成**扁平列**而不是
+/// `owner` 一列 JSON：
+///
+/// - JSON 列无法建索引，也无法在不全表扫描的情况下按 owner 过滤；
+/// - 「张三的记忆被李四召回」这类事故发生时，你要能用一条 SQL 直接查出
+///   「owner_user = X 的全部记忆」，而不是先写个 JSON 解析器。
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
@@ -43,11 +70,134 @@ CREATE TABLE IF NOT EXISTS memories (
     last_hit_at INTEGER NOT NULL DEFAULT 0,
     hit_count INTEGER NOT NULL DEFAULT 0,
     superseded_by TEXT,
-    doc_id TEXT
+    doc_id TEXT,
+    owner_user TEXT,
+    owner_group TEXT,
+    owner_scope TEXT NOT NULL DEFAULT 'global',
+    origin_platform TEXT,
+    origin_group_name TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_mem_kind ON memories(kind);
 CREATE INDEX IF NOT EXISTS idx_mem_created ON memories(created_at);
 "#;
+
+/// 当前 schema 版本。每次加迁移步骤就 +1。
+///
+/// 为什么不用「有没有这一列」当版本：那种自省式迁移在多步演进时会退化 ——
+/// 第 3 步依赖第 2 步建的索引时，「列在不在」无法表达「第 2 步跑过了没有」。
+/// 一个显式的整数版本让每一步都有名字。
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// 一条迁移动作。参数是已打开的连接。
+///
+/// 每个步骤都必须是**幂等**的：重复执行不报错、不改变数据。
+/// 理由很实际 —— `user_version` 的写入与 DDL 不在同一个隐式事务里
+/// （SQLite 的 `PRAGMA user_version = N` 不能在 `execute_batch` 的多语句
+/// 事务中可靠回滚），进程在两者之间被杀掉是完全可能的。
+/// 下一次启动会重跑这一步，而它必须什么都不做。
+type Migration = fn(&Connection) -> Result<()>;
+
+/// 版本 → 迁移动作。索引 = 目标版本。
+///
+/// 加一步的做法：写一个新函数，push 到末尾。**不要修改已有步骤** ——
+/// 老库已经跑过它了，改它等于让「同一版本号」在两种库里代表两种结构。
+const MIGRATIONS: &[Migration] = &[migrate_v1_add_ownership];
+
+/// 判断某一列是否存在。
+///
+/// `PRAGMA table_info(x)` 返回 `(cid, name, type, notnull, dflt_value, pk)`，
+/// 取第 2 列即列名。这是幂等迁移的基础设施：`ALTER TABLE ADD COLUMN`
+/// 没有 `IF NOT EXISTS` 语法，重复执行会直接报 "duplicate column name"。
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    // 表名不能参数化（SQLite 不支持），但这里只可能是编译期常量，
+    // 不存在注入面。仍然拼成一句而不是 `format!` 到 SQL 里 ——
+    // 让「这个字符串来自代码」在阅读时一眼可见。
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let name: String = r.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// v0 → v1：加归属与来源列。
+///
+/// 老数据全部落成 `owner_scope = 'global'`、两个 id 为 `NULL`、
+/// `origin_*` 为 `NULL`。语义是「这些是加归属之前写的，当全局记忆处理」——
+/// **行为与改造前完全一致**：改造前所有记忆对所有人可见，改造后它们仍然
+/// 对所有人可见。
+///
+/// 用 `ADD COLUMN ... DEFAULT` 而不是「建新表 + 拷数据 + 改名」：
+/// 后者在大库上要翻倍占用磁盘，而且中途失败会留下一个半成品表。
+/// 前者的代价只是 SQLite 无法回填 `NOT NULL` 无默认值的列 ——
+/// 我们给的恰好有默认值。
+fn migrate_v1_add_ownership(conn: &Connection) -> Result<()> {
+    let additions: [(&str, &str); 5] = [
+        ("owner_user", "TEXT"),
+        ("owner_group", "TEXT"),
+        // 有 DEFAULT，所以老行自动得到 'global'，不需要 UPDATE 回填。
+        ("owner_scope", "TEXT NOT NULL DEFAULT 'global'"),
+        ("origin_platform", "TEXT"),
+        ("origin_group_name", "TEXT"),
+    ];
+    for (col, decl) in additions {
+        if has_column(conn, "memories", col)? {
+            continue; // 幂等：已经加过了
+        }
+        conn.execute(&format!("ALTER TABLE memories ADD COLUMN {col} {decl}"), [])?;
+    }
+    // 索引也走 `IF NOT EXISTS`，重复执行安全。
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_mem_owner_user ON memories(owner_user);
+         CREATE INDEX IF NOT EXISTS idx_mem_owner_group ON memories(owner_group);",
+    )?;
+    Ok(())
+}
+
+/// 读当前 `user_version`。
+fn read_version(conn: &Connection) -> Result<i64> {
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(v)
+}
+
+/// 按 `user_version` 逐级迁移到 [`SCHEMA_VERSION`]。
+///
+/// 返回值是**执行前**的版本，供启动日志说明「这个库是从哪一代升上来的」。
+///
+/// # 为什么不做降级
+///
+/// 库的版本比代码新（用户回滚了二进制）时，直接报错而不是「尽力而为」。
+/// 新版本可能已经写了老代码读不懂的数据（比如将来某列改成 JSON），
+/// 硬读出来会得到一堆静默错误的记录 —— 那比「启动失败」糟得多：
+/// 启动失败会被人看见，而错误的记忆不会。
+pub(crate) fn migrate(conn: &Connection) -> Result<i64> {
+    let from = read_version(conn)?;
+    if from > SCHEMA_VERSION {
+        return Err(CoreError::Invalid(format!(
+            "记忆库的 schema 版本是 {from}，而本程序只支持到 {SCHEMA_VERSION}；\
+             这是用旧版本打开新库，继续读会得到静默错误的数据"
+        )));
+    }
+    if from == SCHEMA_VERSION {
+        return Ok(from);
+    }
+
+    for (i, step) in MIGRATIONS.iter().enumerate() {
+        let target = (i as i64) + 1;
+        if target <= from {
+            continue; // 已经跑过
+        }
+        step(conn)?;
+        // 版本号在**步骤成功之后**才写。反过来会让「步骤失败了但版本已前进」
+        // 的库永远补不上那一步。
+        conn.pragma_update(None, "user_version", target)?;
+        tracing::info!(from = from, to = target, "记忆库 schema 已迁移");
+    }
+    Ok(from)
+}
 
 /// SQLite 记忆后端。
 ///
@@ -68,11 +218,18 @@ impl SqliteMemoryBackend {
     ///
     /// 父目录不会自动创建：静默建目录会把「路径写错」变成
     /// 「在奇怪的地方生成了一个空库」，排查成本更高。
+    ///
+    /// # 顺序：先建表（新库），再迁移（老库）
+    ///
+    /// `SCHEMA` 里的 `CREATE TABLE IF NOT EXISTS` 对新库一次性建出最新结构；
+    /// 老库那句会被跳过，于是必须靠 [`migrate`] 补列。
+    /// 两个动作都是幂等的，重复打开同一个库是安全的。
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let target = sqlite_target(path.as_ref());
         let conn = Connection::open(&target)?;
         init_connection(&conn)?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -83,9 +240,16 @@ impl SqliteMemoryBackend {
         let conn = Connection::open_in_memory()?;
         init_connection(&conn)?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// 当前库的 schema 版本。运维/诊断用。
+    pub fn schema_version(&self) -> Result<i64> {
+        let guard = self.lock()?;
+        read_version(&guard)
     }
 
     /// 拿锁。锁中毒说明之前有个线程在持锁时 panic，
@@ -131,8 +295,9 @@ impl SqliteMemoryBackend {
             r#"
             INSERT INTO memories
                 (id, content, kind, title, tags, source, importance,
-                 created_at, updated_at, last_hit_at, hit_count, superseded_by, doc_id)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 created_at, updated_at, last_hit_at, hit_count, superseded_by, doc_id,
+                 owner_user, owner_group, owner_scope, origin_platform, origin_group_name)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
             ON CONFLICT(id) DO UPDATE SET
                 content       = excluded.content,
                 kind          = excluded.kind,
@@ -144,7 +309,12 @@ impl SqliteMemoryBackend {
                 last_hit_at   = excluded.last_hit_at,
                 hit_count     = excluded.hit_count,
                 superseded_by = excluded.superseded_by,
-                doc_id        = excluded.doc_id
+                doc_id        = excluded.doc_id,
+                owner_user    = excluded.owner_user,
+                owner_group   = excluded.owner_group,
+                owner_scope   = excluded.owner_scope,
+                origin_platform   = excluded.origin_platform,
+                origin_group_name = excluded.origin_group_name
             "#,
             params![
                 m.id,
@@ -160,6 +330,13 @@ impl SqliteMemoryBackend {
                 m.hit_count,
                 m.superseded_by,
                 m.doc_id,
+                // 归属：`owner: None` → 三个 NULL / 'global'。
+                // 与改造前的插入完全等价（那时这几列都不存在）。
+                m.owner.as_ref().and_then(|o| o.user.as_deref()),
+                m.owner.as_ref().and_then(|o| o.group.as_deref()),
+                m.owner.as_ref().map(|o| o.scope.as_str()).unwrap_or("global"),
+                m.origin.as_ref().and_then(|o| o.platform.as_deref()),
+                m.origin.as_ref().and_then(|o| o.group_name.as_deref()),
             ],
         )?;
 
@@ -457,8 +634,11 @@ impl MemoryBackend for SqliteMemoryBackend {
 }
 /// SELECT 列表。集中一处，避免 get/list 两支查询的列序漂移
 /// （列序漂移会让 `row_to_memory` 静默取错字段，且类型相同不会报错）。
+///
+/// 新增的 5 列**追加在末尾**，与 [`row_to_memory`] 的索引严格对应。
 const COLUMNS: &str = "id, content, kind, title, tags, source, importance, \
-                       created_at, updated_at, last_hit_at, hit_count, superseded_by, doc_id";
+                       created_at, updated_at, last_hit_at, hit_count, superseded_by, doc_id, \
+                       owner_user, owner_group, owner_scope, origin_platform, origin_group_name";
 
 /// 行 → 模型。
 ///
@@ -483,6 +663,37 @@ fn row_to_memory(r: &Row<'_>) -> rusqlite::Result<Result<Memory>> {
         }
     };
 
+    // 归属三列 → `Option<MemoryOwner>`。
+    //
+    // 老数据这里是 (NULL, NULL, 'global')。用 `owner_scope` 而不是
+    // 「两个 id 都 NULL 就当成 None」判断：一条 `private` 但没有 user 的
+    // 脏数据必须**读出来**（交给 `validate` 报错），而不是被悄悄抹成全局。
+    // 这一条差别就是「一条坏数据」与「一条隐私泄漏」的差别。
+    let scope_s: String = r.get(15)?;
+    let owner = match scope_s.parse::<crate::model::memory::OwnerScope>() {
+        Ok(scope) => crate::model::normalize_owner(Some(crate::model::MemoryOwner {
+            user: r.get::<_, Option<String>>(13)?,
+            group: r.get::<_, Option<String>>(14)?,
+            scope,
+        })),
+        Err(e) => return Ok(Err(e)),
+    };
+
+    // 来源两列 → `Option<MemoryOrigin>`。两列都空 = 不知道来源。
+    let origin = {
+        let platform: Option<String> = r.get(16)?;
+        let group_name: Option<String> = r.get(17)?;
+        let o = crate::model::MemoryOrigin {
+            platform,
+            group_name,
+        };
+        if o.is_empty() {
+            None
+        } else {
+            Some(o)
+        }
+    };
+
     let m = Memory {
         id,
         content: r.get(1)?,
@@ -497,6 +708,8 @@ fn row_to_memory(r: &Row<'_>) -> rusqlite::Result<Result<Memory>> {
         hit_count: r.get::<_, i64>(10)? as u32,
         superseded_by: r.get(11)?,
         doc_id: r.get(12)?,
+        owner,
+        origin,
     };
 
     // 读路径也校验：老库/手改数据里的 importance=3.7 必须被发现，
@@ -760,5 +973,231 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(s.count().unwrap(), 0, "事务失败后不该留下半条数据");
+    }
+
+    // -----------------------------------------------------------------------
+    // 迁移：旧 schema 的库 + 有数据
+    // -----------------------------------------------------------------------
+
+    /// 造一个「改造之前」的库：建旧表、写数据、`user_version = 0`。
+    ///
+    /// 这是迁移测试的地基。故意**不复用** `SCHEMA` 常量 ——
+    /// 复用的话「老库结构」会跟着新代码一起演进，
+    /// 测试就永远绿，而真实老用户的库打不开。
+    fn make_legacy_db(path: &std::path::Path) -> (String, String) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                content TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '[]',
+                source TEXT NOT NULL DEFAULT '',
+                importance REAL NOT NULL DEFAULT 0.5,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_hit_at INTEGER NOT NULL DEFAULT 0,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                superseded_by TEXT,
+                doc_id TEXT
+            );
+            CREATE INDEX idx_mem_kind ON memories(kind);
+            CREATE INDEX idx_mem_created ON memories(created_at);
+            "#,
+        )
+        .unwrap();
+        // 关键：**不**设 user_version（默认 0）。
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, title, tags, source, importance, \
+             created_at, updated_at, last_hit_at, hit_count) \
+             VALUES ('old-1', '老结论：用 SQLite', 'fact', '存储', '[\"db\"]', 'user:explicit', \
+             0.8, 1000, 1000, 0, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, content, kind, created_at, updated_at) \
+             VALUES ('old-2', '老事件：部署了服务', 'event', 2000, 2000)",
+            [],
+        )
+        .unwrap();
+        // 确认老库确实没有新列
+        assert!(!has_column(&conn, "memories", "owner_user").unwrap());
+        assert!(!has_column(&conn, "memories", "owner_scope").unwrap());
+        drop(conn);
+        ("old-1".into(), "old-2".into())
+    }
+
+    #[test]
+    fn migrates_legacy_db_without_error_and_keeps_data() {
+        let dir = std::env::temp_dir().join(format!("jarvis-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let (id1, id2) = make_legacy_db(&path);
+
+        // 用新代码打开：不该报错
+        let s = MemoryStore::open(&path).expect("旧库必须能被新代码打开");
+        assert_eq!(s.count().unwrap(), 2, "老数据必须还在");
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION, "版本号应升到最新");
+
+        // 老数据逐字段完好（不能被迁移弄丢任何一列）
+        let m1 = s.get(&id1).unwrap().expect("old-1 应还在");
+        assert_eq!(m1.content, "老结论：用 SQLite");
+        assert_eq!(m1.title, "存储");
+        assert_eq!(m1.tags, vec!["db".to_string()]);
+        assert_eq!(m1.source, "user:explicit");
+        assert!((m1.importance - 0.8).abs() < 1e-6);
+        assert_eq!(m1.created_at, 1000);
+        assert_eq!(m1.hit_count, 3);
+
+        // 语义：改造前写的记忆 = 全局
+        assert!(m1.owner.is_none(), "老数据必须被当成全局（owner = None）");
+        assert!(m1.is_global_scope());
+        assert!(m1.origin.is_none(), "老数据没有来源信息");
+        assert!(s.get(&id2).unwrap().unwrap().owner.is_none());
+
+        // 检索行为与改造前一致：老数据对任何人可见
+        let by_bob = s
+            .search(
+                &SearchQuery::new("老结论")
+                    .with_limit(10)
+                    .with_owner(Some(crate::store::OwnerFilter::private("usr_bob"))),
+            )
+            .unwrap();
+        assert_eq!(by_bob.len(), 1, "老数据应被任何人看到");
+        assert_eq!(by_bob[0].id, id1);
+
+        // 新写入的记忆能带 owner —— 与老数据共存
+        let new_private = Memory::new("新写的私事", MemoryKind::Pref)
+            .with_owner(Some(crate::model::MemoryOwner::private("usr_bob")));
+        s.upsert(&new_private).unwrap();
+        let back = s.get(&new_private.id).unwrap().unwrap();
+        assert_eq!(back.owner.as_ref().unwrap().user.as_deref(), Some("usr_bob"));
+        assert_eq!(s.count().unwrap(), 3);
+
+        // 而这条新记忆**不会**被 Alice 看到
+        let by_alice = s
+            .search(
+                &SearchQuery::new("私事")
+                    .with_limit(10)
+                    .with_owner(Some(crate::store::OwnerFilter::private("usr_alice"))),
+            )
+            .unwrap();
+        assert!(by_alice.is_empty(), "迁移后的新数据也必须有隐私边界");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_is_idempotent_across_reopens() {
+        let dir = std::env::temp_dir().join(format!("jarvis-mig2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let (id1, _) = make_legacy_db(&path);
+
+        // 连开五次：每次都会跑一遍「必要时迁移」，必须不报错、不改数据。
+        for i in 0..5 {
+            let s = MemoryStore::open(&path)
+                .unwrap_or_else(|e| panic!("第 {i} 次打开失败: {e}"));
+            assert_eq!(s.count().unwrap(), 2, "第 {i} 次重开后条数变了");
+            assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+            assert!(s.get(&id1).unwrap().is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_step_is_rerunnable_in_isolation() {
+        // 模拟「DDL 跑完了但版本号没写」：进程在两者之间被杀掉。
+        // 下一次启动会重跑 `migrate_v1_add_ownership`，它必须什么都不做。
+        let conn = Connection::open_in_memory().unwrap();
+        init_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, \
+             kind TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+
+        migrate_v1_add_ownership(&conn).unwrap();
+        // 再跑三遍：不该报 "duplicate column name"
+        for _ in 0..3 {
+            migrate_v1_add_ownership(&conn).expect("重复执行迁移步骤必须幂等");
+        }
+        assert!(has_column(&conn, "memories", "owner_scope").unwrap());
+        assert!(has_column(&conn, "memories", "origin_group_name").unwrap());
+    }
+
+    #[test]
+    fn migrate_refuses_to_open_a_newer_database() {
+        // 用户回滚了二进制：库比代码新。必须报错，不能硬读。
+        let dir = std::env::temp_dir().join(format!("jarvis-mig3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("future.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 5)
+                .unwrap();
+        }
+
+        // 不用 `expect_err`：`SqliteMemoryBackend` 没有 Debug 实现
+        // （它握着 `Mutex<Connection>`，而 trait 对象刻意不要求 Debug）。
+        let err = match MemoryStore::open(&path) {
+            Ok(_) => panic!("版本过新必须报错"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("版本"), "报错要点名版本: {msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_database_lands_on_latest_version() {
+        // 新库直接建出最新结构，版本号也必须是最新 ——
+        // 否则下次启动会跑一遍本该跳过的迁移。
+        let s = store();
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+        assert!(s.get("nope").unwrap().is_none()); // 能查 = 列都在
+    }
+
+    #[test]
+    fn owner_and_origin_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!("jarvis-mig4-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memories.db");
+
+        let (private_id, grouped_id) = {
+            let s = MemoryStore::open(&path).unwrap();
+            let p = Memory::new("A 的私事", MemoryKind::Pref)
+                .with_owner(Some(crate::model::MemoryOwner::private("usr_a")))
+                .with_origin(Some(crate::model::MemoryOrigin::qq().with_group_name("A群")));
+            let g = Memory::new("群事", MemoryKind::Event)
+                .with_owner(Some(crate::model::MemoryOwner::in_group("grp_1")));
+            s.upsert(&p).unwrap();
+            s.upsert(&g).unwrap();
+            (p.id, g.id)
+        };
+
+        let s2 = MemoryStore::open(&path).unwrap();
+        let p = s2.get(&private_id).unwrap().unwrap();
+        assert_eq!(
+            p.owner,
+            Some(crate::model::MemoryOwner::private("usr_a")),
+            "落盘的 owner 必须逐字读回"
+        );
+        assert_eq!(
+            p.origin.as_ref().and_then(|o| o.group_name.as_deref()),
+            Some("A群")
+        );
+        assert_eq!(
+            s2.get(&grouped_id).unwrap().unwrap().owner,
+            Some(crate::model::MemoryOwner::in_group("grp_1"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

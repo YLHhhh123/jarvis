@@ -326,3 +326,72 @@ async fn python_host_clean_exit_marks_dead() {
         "单个钩子失败不该让整个宿主变死"
     );
 }
+
+// --------------------------------------------------------------------------- //
+// 静默拦截：跨语言的最后一段
+// --------------------------------------------------------------------------- //
+
+/// **Python 返回的 `silent: true` 必须被 Rust 解成 `silent: true`。**
+///
+/// # 为什么这条在跨语言测试里、而不在各自的单测里
+///
+/// 这个字段曾经在**宿主侧**被拍平：`host.py` 重建结论时写的是
+/// `Blocked(reason=result.reason)`，`silent` 在那里被丢掉。
+///
+/// 症状极其隐蔽：
+/// - 插件单测绿（它返回的对象确实带 `silent=True`）
+/// - 宿主单测绿（它确实产出了一帧 `blocked`）
+/// - 用户看到的是「（本轮已被拦下）」而不是**什么都看不到**
+///
+/// 三层各自的测试都对，错在层与层之间的翻译。只有真的起进程跑一遍才抓得到。
+#[tokio::test]
+async fn python_host_silent_block_survives_translation() {
+    let Some(host) = spawn_py_host().await else {
+        return;
+    };
+
+    // 示例插件（examples/echo/main.py）对含「静默」的请求返回
+    // `Blocked(silent=True)`。这个词是专门为这条测试加的。
+    let payload = serde_json::json!({
+        "stage": "decide",
+        "messages": [{"role": "user", "content": "这是静默测试"}],
+    });
+
+    match host.call_hook(HOOK_ON_LLM_REQUEST, payload).await {
+        Ok(HookOutcome::Blocked { reason, silent }) => {
+            assert!(!reason.is_empty(), "拦下要带原因");
+            assert!(
+                silent,
+                "Python 侧设了 silent=True，Rust 侧却解成 false —— \
+                 说明这个字段在某处（很可能 host.py 重建结论时）被拍平了"
+            );
+        }
+        Ok(other) => panic!("应当 Blocked，实际：{other:?}"),
+        Err(e) => panic!("钩子调用失败：{e}"),
+    }
+}
+
+/// **非静默的 `Blocked` 不能被误判成静默。**
+///
+/// 反向守卫。只有「正例能过」不够 —— 如果 `silent` 被恒置为 `true`
+/// （比如某处写成了 `silent: true` 而不是透传），那所有拦截都会变成
+/// 「用户什么都看不到」，比原缺陷更糟：用户会以为机器人坏了。
+#[tokio::test]
+async fn python_host_normal_block_is_not_silent() {
+    let Some(host) = spawn_py_host().await else {
+        return;
+    };
+
+    let payload = serde_json::json!({
+        "stage": "decide",
+        "messages": [{"role": "user", "content": "这里有禁词"}],
+    });
+
+    match host.call_hook(HOOK_ON_LLM_REQUEST, payload).await {
+        Ok(HookOutcome::Blocked { silent, .. }) => {
+            assert!(!silent, "普通 Blocked 不该是静默的");
+        }
+        Ok(other) => panic!("应当 Blocked，实际：{other:?}"),
+        Err(e) => panic!("钩子调用失败：{e}"),
+    }
+}

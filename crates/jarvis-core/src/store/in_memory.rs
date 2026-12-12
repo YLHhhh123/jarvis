@@ -87,18 +87,25 @@ impl MemoryBackend for InMemoryBackend {
     fn add(&self, memory: &Memory) -> Result<()> {
         // 与 SQLite 版一致：先校验，脏数据一律不入库。
         memory.validate()?;
+        // 归属也走同一个归一化：`Some(Global)` 抹成 `None`。
+        // 不这么做的话，两个后端读回同一条写入会得到不同的 `Memory`
+        // （`Some(Global)` vs `None`），`backends_agree` 立刻炸。
+        let mut memory = memory.clone();
+        memory.owner = crate::model::normalize_owner(memory.owner);
+        memory.origin = memory.origin.filter(|o| !o.is_empty());
+
         let mut guard = self.write()?;
         match guard.get_mut(&memory.id) {
             // 同 id 覆盖，但**保留原来的 created_at** ——
             // 这是那一整段「返老还童」讨论的落点，两个后端必须一致。
             Some(existing) => {
                 let created = existing.created_at;
-                let mut next = memory.clone();
+                let mut next = memory;
                 next.created_at = created;
                 *existing = next;
             }
             None => {
-                guard.insert(memory.id.clone(), memory.clone());
+                guard.insert(memory.id.clone(), memory);
             }
         }
         Ok(())

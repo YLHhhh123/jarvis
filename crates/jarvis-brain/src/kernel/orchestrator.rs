@@ -352,6 +352,21 @@ impl TurnInput {
     }
 }
 
+/// 归属解析钩子：`TurnIdentity` → 检索过滤条件。
+///
+/// 返回 `None` = 「这一轮没有可用的归属」→ 内核退回不过滤（改造前行为）。
+///
+/// # 为什么是 `Arc<dyn Fn>` 而不是泛型
+///
+/// `Orchestrator` 不是泛型的（它要能被 `Arc<Orchestrator>` 存进各种
+/// 插件上下文里）。一个泛型参数会把类型污染扩散到整条调用链。
+///
+/// # 为什么 `Send + Sync`
+///
+/// 每轮对话都可能在不同 task 上跑。
+pub type RecallOwnerResolver =
+    Arc<dyn Fn(&TurnIdentity) -> Option<jarvis_core::store::OwnerFilter> + Send + Sync>;
+
 /// 这一轮对话的身份上下文 —— 钩子做「按人 / 按群」判定所需的全部输入。
 ///
 /// # 为什么这些字段是 `Option<String>` 而不是 `String`
@@ -893,6 +908,21 @@ pub struct Orchestrator {
     /// 假后端。可选字段 + 两个入口，让「带记忆来」和「让我去取」都是显式选择。
     recall: Option<Arc<dyn RecallBackend>>,
     recaller: Recaller,
+    /// 归属解析钩子：把本轮的 [`TurnIdentity`] 翻成检索过滤条件。
+    ///
+    /// `None` = 不过滤（改造前的行为，也是「这个部署没接身份对照表」的
+    /// 正常形态）。`Some` 时返回 `None` 表示「这一轮没有可用的归属」——
+    /// 内核会退回不过滤，而不是凭空造一个空过滤器
+    /// （空过滤器会把所有私聊/群记忆都挡掉，那是个功能退化，
+    /// 不是安全加固）。
+    ///
+    /// 为什么做成闭包而不是直接存 `OwnerFilter`：
+    /// 过滤条件是**每轮**的（群聊看本群、私聊看自己的），而 orchestrator
+    /// 是跨轮复用的。存一个固定值等于「所有会话共享一个视角」。
+    ///
+    /// 为什么是 `Fn` 而不是 `async fn`：解析走对照表是一次同步的
+    /// SQLite 查询（毫秒级），做成异步只会让签名里多一层 `Box<dyn Future>`。
+    recall_owner: Option<RecallOwnerResolver>,
     /// 工具注册表。
     ///
     /// 默认空表 → 提示词里不放「可用工具」段，模型退回老的
@@ -1009,6 +1039,7 @@ impl Orchestrator {
             config,
             recall: None,
             recaller: Recaller::default(),
+            recall_owner: None,
             tools: crate::tools::ToolRegistry::new(),
             stats: crate::stats::Stats::new(),
             dispatcher: ToolDispatcher::new(),
@@ -1047,6 +1078,7 @@ impl Orchestrator {
             config,
             recall: None,
             recaller: Recaller::default(),
+            recall_owner: None,
             tools: crate::tools::ToolRegistry::new(),
             stats: crate::stats::Stats::new(),
             dispatcher: ToolDispatcher::new(),
@@ -1133,6 +1165,7 @@ impl Orchestrator {
             config,
             recall,
             recaller: Recaller::default(),
+            recall_owner: None,
             tools: tools_reg,
             stats: crate::stats::Stats::new(),
             dispatcher: tools_disp,
@@ -1207,6 +1240,19 @@ impl Orchestrator {
     /// 调整召回策略（条数上限、衰减半衰期等）。
     pub fn with_recall_config(mut self, config: RecallConfig) -> Self {
         self.recaller = Recaller::new(config);
+        self
+    }
+
+    /// 挂上归属解析钩子：把本轮的 [`TurnIdentity`] 翻成检索过滤条件。
+    ///
+    /// 不挂时行为与改造前逐字一致（不过滤）。挂上之后，每条召回都会
+    /// 带上「这一轮能看见什么」—— 这是隐私边界的**唯一**接线点。
+    ///
+    /// 钩子返回 `None` 表示「这一轮没有可用的归属」，内核退回不过滤。
+    /// 为什么允许这样：见字段文档 —— 造一个空过滤器会把所有私聊/群记忆
+    /// 都挡掉，那是功能退化而不是安全加固。
+    pub fn with_recall_owner(mut self, resolver: RecallOwnerResolver) -> Self {
+        self.recall_owner = Some(resolver);
         self
     }
 
@@ -2021,6 +2067,24 @@ impl Orchestrator {
     }
 
     /// 带身份信息的 [`Self::handle_turn_with_recall_and_items`]。
+    ///
+    /// # 归属过滤在这一层接上
+    ///
+    /// `ident` 里有 `sender_id` / `group_id` / `platform`，但它们都是**平台侧
+    /// 的 raw id**，不能直接当记忆的归属（见 `docs/MEMORY-OWNERSHIP.md`）。
+    /// 翻译成内部 id 需要对照表，而对照表在 `jarvis-core`、且属于部署形态
+    /// 的一部分（不是每个内核都接）。
+    ///
+    /// 所以分工是：
+    ///
+    /// - **内核**：把 `ident` 交给召回后端，由后者决定怎么解释；
+    ///   同时通过 [`Self::recall_owner`] 暴露一个可注入的过滤器，
+    ///   让装配层（`crates/jarvis/src/assemble.rs`）把对照表接上去。
+    /// - **装配层**：解析 `(platform, raw_id) → internal_id`，
+    ///   构造 `OwnerFilter`，装进 orchestrator。
+    ///
+    /// 没装（`recall_owner == None`）时行为与改造前逐字一致 ——
+    /// 这是「不让新功能成为启动前提」那条规矩的又一处落点。
     pub async fn handle_turn_with_recall_and_items_with_ident(
         &self,
         persona: &Persona,
@@ -2030,13 +2094,14 @@ impl Orchestrator {
     ) -> Result<TurnOutcome> {
         let mut memories = extra_items;
         if let Some(backend) = &self.recall {
-            // 走 `try_recall_ranked_owned` 而不是 `recall_ranked(backend.as_ref())`：
-            // 前者带 panic 隔离（召回后端是插件代码，且跑在每轮必经路径上）。
-            // 错误在这里就地收敛成空结果 —— 与 `recall_ranked` 原语义一致：
-            // 记忆是加分项，不该让用户这句话发不出去。
+            let owner = self.recall_owner.as_ref().map(|f| f(ident)).flatten();
+            // 走 `try_recall_ranked_owned_scoped` 而不是 `recall_ranked`：
+            // 它带 panic 隔离（召回后端是插件代码，且跑在每轮必经路径上）
+            // 并透传归属过滤。错误在这里就地收敛成空结果 —— 与
+            // `recall_ranked` 原语义一致：记忆是加分项，不该让用户这句话发不出去。
             let recalled = match self
                 .recaller
-                .try_recall_ranked_owned(backend.clone(), user_text.to_string())
+                .try_recall_ranked_owned_scoped(backend.clone(), user_text.to_string(), owner)
                 .await
             {
                 Ok(v) => v,
@@ -4900,6 +4965,148 @@ mod tests {
     /// 永远失败的召回后端。
     struct BrokenRecallBackend;
 
+    // -----------------------------------------------------------------------
+    // 归属：召回路径上的接线
+    // -----------------------------------------------------------------------
+
+    /// 记录最后一次收到的归属过滤条件的召回后端。
+    struct OwnerRecordingBackend {
+        seen: Mutex<Vec<Option<String>>>,
+        items: Vec<MemoryItem>,
+    }
+
+    impl OwnerRecordingBackend {
+        fn new(items: Vec<MemoryItem>) -> Arc<Self> {
+            Arc::new(Self {
+                seen: Mutex::new(Vec::new()),
+                items,
+            })
+        }
+
+        fn seen(&self) -> Vec<Option<String>> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RecallBackend for OwnerRecordingBackend {
+        async fn recall(&self, _query: &str, _limit: usize) -> Result<Vec<MemoryItem>> {
+            // 走这条说明是「无过滤」路径 —— 记成 None。
+            self.seen.lock().unwrap().push(None);
+            Ok(self.items.clone())
+        }
+
+        async fn recall_scoped(
+            &self,
+            _query: &str,
+            _limit: usize,
+            owner: Option<&jarvis_core::store::OwnerFilter>,
+        ) -> Result<Vec<MemoryItem>> {
+            self.seen.lock().unwrap().push(owner.map(|f| {
+                format!(
+                    "{}:{:?}/{:?}",
+                    if f.context.is_group() { "group" } else { "private" },
+                    f.user,
+                    f.group
+                )
+            }));
+            Ok(self.items.clone())
+        }
+
+        fn name(&self) -> &'static str {
+            "owner-recording"
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_identity_reaches_recall_as_owner_filter() {
+        let backend = OwnerRecordingBackend::new(vec![]);
+        let orch = Orchestrator::new(
+            llm_dead(),
+            MockExecutor::accepting_auto_done(),
+            config_with(FallbackPolicy::RuleBased, FallbackPolicy::RuleBased),
+        )
+        .with_recall_backend(backend.clone() as Arc<dyn RecallBackend>)
+        .with_recall_owner(Arc::new(|ident: &TurnIdentity| {
+            // 装配层在这里把 raw id 翻成内部 id。测试里直接加前缀。
+            let group = ident.group_id.as_ref().map(|g| format!("grp_{g}"));
+            let user = ident.sender_id.as_ref().map(|u| format!("usr_{u}"));
+            match (user, group) {
+                (u, Some(g)) => {
+                    let mut f = jarvis_core::store::OwnerFilter::in_group(g);
+                    f.user = u;
+                    Some(f)
+                }
+                (Some(u), None) => Some(jarvis_core::store::OwnerFilter::private(u)),
+                (None, None) => None,
+            }
+        }));
+
+        let ident = TurnIdentity::session("qq:1")
+            .with_sender("42")
+            .with_group("789");
+        let _ = orch
+            .handle_turn_with_recall_and_items_with_ident(&persona(), "任意", Vec::new(), &ident)
+            .await;
+
+        let seen = backend.seen();
+        assert_eq!(seen.len(), 1, "应只召回一次: {seen:?}");
+        assert_eq!(
+            seen[0].as_deref(),
+            Some("group:Some(\"usr_42\")/Some(\"grp_789\")"),
+            "群聊身份应变成「本群 + 发送人」的过滤条件: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_resolver_means_no_owner_filter() {
+        // 不挂钩子时，`recall_scoped` 收到的 owner 必须是 `None` ——
+        // 这就是「与改造前逐字一致」在接线层的证据。
+        let backend = OwnerRecordingBackend::new(vec![]);
+        let orch = Orchestrator::new(
+            llm_dead(),
+            MockExecutor::accepting_auto_done(),
+            config_with(FallbackPolicy::RuleBased, FallbackPolicy::RuleBased),
+        )
+        .with_recall_backend(backend.clone() as Arc<dyn RecallBackend>);
+
+        let ident = TurnIdentity::session("qq:1").with_sender("42");
+        let _ = orch
+            .handle_turn_with_recall_and_items_with_ident(&persona(), "任意", Vec::new(), &ident)
+            .await;
+
+        let seen = backend.seen();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].is_none(), "没挂钩子时不该有过滤条件: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn resolver_returning_none_falls_back_to_unfiltered() {
+        // 钩子存在但这一轮拿不到身份（比如 CLI 直连）：退回不过滤，
+        // 而不是造一个空过滤器（那会把所有私聊/群记忆都挡掉，
+        // 是功能退化而不是安全加固）。
+        let backend = OwnerRecordingBackend::new(vec![]);
+        let orch = Orchestrator::new(
+            llm_dead(),
+            MockExecutor::accepting_auto_done(),
+            config_with(FallbackPolicy::RuleBased, FallbackPolicy::RuleBased),
+        )
+        .with_recall_backend(backend.clone() as Arc<dyn RecallBackend>)
+        .with_recall_owner(Arc::new(|_i: &TurnIdentity| None));
+
+        let _ = orch
+            .handle_turn_with_recall_and_items_with_ident(
+                &persona(),
+                "任意",
+                Vec::new(),
+                &TurnIdentity::default(),
+            )
+            .await;
+
+        let seen = backend.seen();
+        assert!(seen[0].is_none(), "钩子返回 None 应退回不过滤: {seen:?}");
+    }
+
     #[async_trait::async_trait]
     impl RecallBackend for BrokenRecallBackend {
         async fn recall(&self, _query: &str, _limit: usize) -> Result<Vec<MemoryItem>> {
@@ -4908,8 +5115,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_turn_with_recall_queries_backend_with_user_text() {
-        let backend = FixedRecallBackend::new(vec![MemoryItem::new(
+    async fn handle_turn_with_recall_queries_backend_with_user_text() {        let backend = FixedRecallBackend::new(vec![MemoryItem::new(
             "m1",
             "用户在写 Rust 内核",
             "fact",

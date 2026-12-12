@@ -103,12 +103,15 @@ pub mod vector;
 pub use config::Config;
 pub use error::{CoreError, Result};
 pub use kb::{IngestOutcome, IngestRequest, KbService, SearchRequest};
-pub use model::{Memory, MemoryKind};
+pub use model::{
+    normalize_owner, Memory, MemoryKind, MemoryOrigin, MemoryOwner, OwnerScope,
+};
 pub use store::{
-    BackendCapabilities, InMemoryBackend, InMemoryKbBackend, InMemoryPersonaBackend, KbBackend,
-    KbChunk, KbDocument, KbHit, KbStats, MemoryBackend, MemoryStore, PersonaBackend, PersonaStore,
-    SearchQuery, SqliteKbBackend, SqliteMemoryBackend, SqlitePersonaBackend, StoreConfig,
-    StoreRegistry,
+    BackendCapabilities, Identity, IdentityAlias, IdentityKind, InMemoryBackend, InMemoryKbBackend,
+    InMemoryPersonaBackend, KbBackend, KbChunk, KbDocument, KbHit, KbStats, MemoryBackend,
+    MemoryStore, OwnerContext, OwnerFilter, OwnerTier, PersonaBackend, PersonaStore, SearchQuery,
+    SessionOwnership, SqliteIdentityBackend, SqliteKbBackend, SqliteMemoryBackend,
+    SqlitePersonaBackend, StoreConfig, StoreRegistry,
 };
 pub use vector::{EmbedConfig, Embedder, MemoryIndex, VectorIndex};
 

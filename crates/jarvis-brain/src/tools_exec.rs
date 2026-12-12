@@ -749,12 +749,37 @@ pub mod store_access {
     pub struct MemoryStoreAccess {
         store: Arc<MemoryStore>,
         keyword: KeywordRecallBackend,
+        /// 归属过滤。`None` = 不过滤（与改造前逐字一致）。
+        ///
+        /// 为什么放在这一层而不是 `remember` 的参数里：
+        /// 检索的可见范围是**会话的属性**（谁在哪儿说话），
+        /// 不是每次工具调用的参数 —— 模型不该有能力「这次检索放宽一点」。
+        /// 把它做成构造期配置，模型无论怎么填参数都改不了它。
+        owner: Option<jarvis_core::store::OwnerFilter>,
+        /// 写入时附加的归属。`None` = 写成全局。
+        ///
+        /// 与 `owner`（检索过滤）分开：过滤问「能看什么」，
+        /// 写入归属问「这条记在谁名下」。两者常常同时设置，
+        /// 但一个群聊里**读**的是本群、**写**的也是本群，
+        /// 而一条「用户明确要求记住的长期偏好」可能读得到却该写成全局。
+        write_owner: Option<jarvis_core::model::MemoryOwner>,
+        /// 写入时附加的来源展示信息。
+        write_origin: Option<jarvis_core::model::MemoryOrigin>,
+        /// 关键词扫描上限（0 = 用 limit）。存一份是为了重建后端时不丢设置。
+        scan_limit: usize,
     }
 
     impl MemoryStoreAccess {
         pub fn new(store: Arc<MemoryStore>) -> Self {
             let keyword = KeywordRecallBackend::new(store.clone());
-            Self { store, keyword }
+            Self {
+                store,
+                keyword,
+                owner: None,
+                write_owner: None,
+                write_origin: None,
+                scan_limit: 0,
+            }
         }
 
         /// 关键词扫描的候选上限。
@@ -762,11 +787,35 @@ pub mod store_access {
         /// `with_scan_limit` 是消费 `self` 的，没法从结构体字段里 move 出来，
         /// 所以这里用同一个 `store` 重建一份后端 —— 两行代码换掉一次
         /// `Option` + `mem::replace` 的绕路。
-        pub fn with_scan_limit(self, scan_limit: usize) -> Self {
-            Self {
-                keyword: KeywordRecallBackend::new(self.store.clone()).with_scan_limit(scan_limit),
-                store: self.store,
-            }
+        pub fn with_scan_limit(mut self, scan_limit: usize) -> Self {
+            self.scan_limit = scan_limit;
+            self.keyword = KeywordRecallBackend::new(self.store.clone())
+                .with_scan_limit(scan_limit)
+                .with_owner(self.owner.clone());
+            self
+        }
+
+        /// 按会话身份设置「读的可见范围」与「写的归属」。
+        ///
+        /// 一次设两个是刻意的：分开设最容易漏一个，而漏掉**读**的那次
+        /// 就是隐私事故，漏掉**写**的那次是「记忆写成了全局」——
+        /// 后者更隐蔽（要多一轮才发现，且已经无法回溯修正）。
+        ///
+        /// 顺手把 `origin` 也带上：它跟 owner 来自同一份身份上下文
+        /// （平台、群名），分开传只会让调用点写两遍。
+        pub fn with_session_identity(
+            mut self,
+            filter: Option<jarvis_core::store::OwnerFilter>,
+            write_owner: Option<jarvis_core::model::MemoryOwner>,
+            write_origin: Option<jarvis_core::model::MemoryOrigin>,
+        ) -> Self {
+            self.keyword = KeywordRecallBackend::new(self.store.clone())
+                .with_scan_limit(self.scan_limit)
+                .with_owner(filter.clone());
+            self.owner = filter;
+            self.write_owner = write_owner;
+            self.write_origin = write_origin;
+            self
         }
     }
 
@@ -801,9 +850,17 @@ pub mod store_access {
             let k: MemoryKind = kind
                 .parse()
                 .map_err(|e| BrainError::Config(format!("未知的记忆类型 `{kind}`：{e}")))?;
-            let m = Memory::new(content, k)
+            let mut m = Memory::new(content, k)
                 .with_importance(importance)
                 .with_source(source);
+            // 归属与来源：`None` 时**一个字段都不动**，
+            // 于是写出的 `Memory` 与改造前逐字相同。
+            if let Some(owner) = self.write_owner.clone() {
+                m = m.with_owner(Some(owner));
+            }
+            if let Some(origin) = self.write_origin.clone() {
+                m = m.with_origin(Some(origin));
+            }
             self.store
                 .upsert(&m)
                 .map_err(|e| BrainError::Config(format!("记忆库写入失败：{e}")))?;

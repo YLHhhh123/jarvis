@@ -42,6 +42,7 @@
 
 pub mod backend;
 pub mod contract;
+pub mod identity;
 pub mod in_memory;
 pub mod kb;
 pub mod kb_contract;
@@ -50,7 +51,12 @@ pub mod persona;
 
 pub use backend::{
     decayed_importance, BackendCapabilities, DecayPolicy, MemoryBackend, MemoryFactory,
-    PersonaBackend, PersonaFactory, SearchQuery, StoreConfig, StoreRegistry, DEFAULT_BACKEND,
+    OwnerContext, OwnerFilter, OwnerTier, PersonaBackend, PersonaFactory, SearchQuery, StoreConfig,
+    StoreRegistry, DEFAULT_BACKEND,
+};
+pub use identity::{
+    new_internal_id, Identity, IdentityAlias, IdentityKind, SessionOwnership,
+    SqliteIdentityBackend,
 };
 pub use in_memory::{InMemoryBackend, InMemoryPersonaBackend};
 pub use kb::{InMemoryKbBackend, KbBackend, KbChunk, KbDocument, KbHit, KbStats, SqliteKbBackend};

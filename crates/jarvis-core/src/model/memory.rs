@@ -87,6 +87,261 @@ impl FromStr for MemoryKind {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 归属
+// ---------------------------------------------------------------------------
+
+/// 记忆的作用域。决定**检索时怎么匹配**，也决定「谁能看到它」。
+///
+/// 三个变体对应三种真实场景，不是随手分的：
+///
+/// - `Global`  —— 人设、通用事实。任何人在任何场景都看得见。
+/// - `Private` —— 某人在私聊里说过的事。只在他自己的私聊里可见。
+/// - `Group`   —— 某个群里发生过的事。该群所有成员可见，私聊里只对
+///   参与过那个群的人可见（见 `OwnerContext`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerScope {
+    /// 全局：所有人可见。
+    Global,
+    /// 私聊个人：只在该用户的私聊里可见。
+    Private,
+    /// 群维度：该群所有成员可见。
+    Group,
+}
+
+impl OwnerScope {
+    /// 全部变体，顺序即 UI 展示顺序。
+    pub const ALL: [OwnerScope; 3] = [OwnerScope::Global, OwnerScope::Private, OwnerScope::Group];
+
+    /// 入库用的稳定字符串。**不要**改成随 serde 配置变化的形式，
+    /// 否则库里的 scope 会读不出来。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OwnerScope::Global => "global",
+            OwnerScope::Private => "private",
+            OwnerScope::Group => "group",
+        }
+    }
+
+    /// 中文展示名。给人看的，不进数据库。
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            OwnerScope::Global => "全局",
+            OwnerScope::Private => "私聊",
+            OwnerScope::Group => "群",
+        }
+    }
+
+    /// 是否全局。查询侧用它绕开「有没有 owner」的空判断。
+    pub fn is_global(self) -> bool {
+        matches!(self, OwnerScope::Global)
+    }
+}
+
+impl fmt::Display for OwnerScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OwnerScope {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "global" => Ok(OwnerScope::Global),
+            "private" => Ok(OwnerScope::Private),
+            "group" => Ok(OwnerScope::Group),
+            other => Err(CoreError::Invalid(format!("未知的 owner scope: {other}"))),
+        }
+    }
+}
+
+/// 一条记忆的归属。
+///
+/// # 为什么只存「内部 id」
+///
+/// `user` / `group` 是 `identities.internal_id`，**不是** QQ 号 / 群号。
+/// 原因见 `docs/MEMORY-OWNERSHIP.md`：raw id 会随改名、换平台、账号合并而漂移，
+/// 把它写进记忆就等于把「记忆属于谁」这件事绑死在一个会变的值上。
+/// 换了平台改一行对照表即可，几万条记忆一个字都不用动。
+///
+/// # `Global` 一定没有 id
+///
+/// 「全局记忆」再挂一个 user id 是自相矛盾的（那到底算不算私聊？）。
+/// 所以 [`normalize_owner`] 会把 `Some(Global)` 直接抹成 `None` ——
+/// `None` 与 `Some(Global)` 在语义上**完全等价**，只有一种规范形式入库。
+/// 这条规则让「读回来跟写进去一样」成为可断言的事实，而不是靠约定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryOwner {
+    /// 内部用户 id（`identities.internal_id`）。`None` = 不按人隔离。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// 内部群 id。`None` = 不在群维度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// 作用域。决定检索时怎么匹配。
+    pub scope: OwnerScope,
+}
+
+impl MemoryOwner {
+    /// 全局记忆的归属（会被 [`normalize_owner`] 抹成 `None`）。
+    pub fn global() -> Self {
+        Self {
+            user: None,
+            group: None,
+            scope: OwnerScope::Global,
+        }
+    }
+
+    /// 某人的私聊记忆。
+    pub fn private(user: impl Into<String>) -> Self {
+        Self {
+            user: Some(user.into()),
+            group: None,
+            scope: OwnerScope::Private,
+        }
+    }
+
+    /// 某个群的记忆。
+    pub fn in_group(group: impl Into<String>) -> Self {
+        Self {
+            user: None,
+            group: Some(group.into()),
+            scope: OwnerScope::Group,
+        }
+    }
+
+    /// 群 + 发言人（记录「谁在群里说的」，检索只按群匹配）。
+    pub fn group_by(group: impl Into<String>, user: impl Into<String>) -> Self {
+        Self {
+            user: Some(user.into()),
+            group: Some(group.into()),
+            scope: OwnerScope::Group,
+        }
+    }
+
+    /// 是否全局。
+    pub fn is_global(&self) -> bool {
+        self.scope.is_global()
+    }
+
+    /// id 两侧空白去掉；全空白视为「没有这个维度」。
+    ///
+    /// 不在这里做「Private 必须有 user」这类判断 —— 那是 `validate` 的事。
+    /// 归一化只负责**去掉表示噪声**，不负责**改变语义**：
+    /// 一个 map 里同时有「修数据」和「拒数据」两种动作，调用的地方迟早会漏一个。
+    pub fn cleaned(mut self) -> Self {
+        self.user = clean_ident(self.user);
+        self.group = clean_ident(self.group);
+        self
+    }
+}
+
+/// 去空白，全空白 → `None`。
+pub(crate) fn clean_ident(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// 把归属归一成**唯一规范形式**。
+///
+/// 规则只有一条：`None` 与 `Some(Global)` 等价，统一成 `None`。
+/// 其余变体只去空白。
+///
+/// 为什么不顺手把「Private 但没有 user」也抹成 `None`：
+/// 那会把一条「本来想藏起来」的记忆降级成**全局可见** ——
+/// 一个 bug 变成一次隐私事故。这种情况必须由 [`Memory::validate`] 报错拦住。
+pub fn normalize_owner(owner: Option<MemoryOwner>) -> Option<MemoryOwner> {
+    match owner {
+        None => None,
+        Some(o) if o.is_global() => None,
+        Some(o) => Some(o.cleaned()),
+    }
+}
+
+/// 一条记忆产生的**场景**，只用于给模型看「它怎么知道的」。
+///
+/// # 为什么只存展示名，不存 id
+///
+/// 模型需要的是「你在 A 群提过」，不是「你在群 789 里说过」——
+/// 一串数字对模型没有信息量，反而会被它原样复述给用户。
+/// 更实际的考虑：id 会进提示词，而提示词会进日志与第三方 API。
+/// 把群号写进去，等于让「脱敏」这件事从设计上就不可能做到。
+///
+/// 要追溯「哪条消息来自哪个群」，用 `Memory::source` 与 `identities` 对照表 ——
+/// 那是运维路径，不是提示词路径。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryOrigin {
+    /// 平台标识（`"qq"` / `"telegram"` / …）。给人看，不参与检索。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// 群/会话的**展示名**（`"A群"`），不是 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+}
+
+impl MemoryOrigin {
+    /// 空来源（等于「不知道」，调用方可以先造再填）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// QQ 平台。
+    pub fn qq() -> Self {
+        Self {
+            platform: Some("qq".into()),
+            group_name: None,
+        }
+    }
+
+    /// 链式设平台。
+    pub fn with_platform(mut self, platform: impl Into<String>) -> Self {
+        self.platform = clean_ident(Some(platform.into()));
+        self
+    }
+
+    /// 链式设群展示名。
+    pub fn with_group_name(mut self, name: impl Into<String>) -> Self {
+        self.group_name = clean_ident(Some(name.into()));
+        self
+    }
+
+    /// 两个字段都空 ⇒ 这个对象没有信息量。
+    pub fn is_empty(&self) -> bool {
+        self.platform.is_none() && self.group_name.is_none()
+    }
+
+    /// 渲染成提示词里的一行（不含换行）。
+    ///
+    /// 措辞刻意是「这条来自」而不是「来源」：前者是一句人话，
+    /// 模型更可能自然地用它组织回答；后者像字段名，模型会开始编格式。
+    ///
+    /// 平台名一律过 [`platform_label`]：`qq` → `QQ`。三个分支都要过，
+    /// 包括「只有平台没有群名」—— 那条最容易漏（第一版就漏了，
+    /// 测出来是提示词里写着 `（这条来自：qq）`）。
+    pub fn render_hint(&self) -> Option<String> {
+        match (self.platform.as_deref(), self.group_name.as_deref()) {
+            (None, None) => None,
+            (Some(p), None) => Some(format!("（这条来自：{}）", platform_label(p))),
+            (None, Some(g)) => Some(format!("（这条来自：{g}）")),
+            // 平台名 + 群名。「QQ 群「A群」」比「QQ/A群」更像中文。
+            (Some(p), Some(g)) => Some(format!("（这条来自：{} 群「{g}」）", platform_label(p))),
+        }
+    }
+}
+
+/// 平台 id → 展示名。未收录的平台原样返回。
+fn platform_label(p: &str) -> &str {
+    match p {
+        "qq" => "QQ",
+        "telegram" => "Telegram",
+        "wechat" | "weixin" => "微信",
+        "discord" => "Discord",
+        other => other,
+    }
+}
+
 /// 一条记忆。
 ///
 /// 字段全部 `pub`，因为它是跨 crate 的数据契约；
@@ -119,6 +374,28 @@ pub struct Memory {
     pub superseded_by: Option<String>,
     /// 向量库中的 id。`None` 表示尚未嵌入。
     pub doc_id: Option<String>,
+    /// 归属者。`None` = 全局共享（人设、通用知识）。
+    ///
+    /// # 为什么是可选的，且**排在最后**
+    ///
+    /// 1. 可选：改造之前写入的每一条记忆都没有归属，而它们的语义就是
+    ///    「全局」——用一个 `Option` 让「老数据」与「全局新数据」在类型上
+    ///    无法区分，正是我们要的效果（行为逐字一致）。
+    /// 2. 排最后：serde 的字段顺序会影响 JSON 字节，
+    ///    `skip_serializing_if` 保证 `None` 时整键不出现，
+    ///    于是老数据的序列化结果一个字节都没变。
+    ///
+    /// 规范形式由 [`normalize_owner`] 保证：`Some(Global)` 会被抹成 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<MemoryOwner>,
+    /// 这条记忆产生的场景，仅用于给模型看「它怎么知道的」。
+    /// `None` = 不知道（老数据）。
+    ///
+    /// 与 `owner` 分开而不是合并：`owner` 是**权限**，`origin` 是**叙述**。
+    /// 混在一起的话，「给记忆加一句来源说明」这个纯展示需求
+    /// 会变成一次权限层改动 —— 那是最不该被顺手改的地方。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MemoryOrigin>,
 }
 
 impl Memory {
@@ -148,6 +425,8 @@ impl Memory {
             hit_count: 0,
             superseded_by: None,
             doc_id: None,
+            owner: None,
+            origin: None,
         }
     }
 
@@ -188,6 +467,43 @@ impl Memory {
         self.updated_at = now_ms();
     }
 
+    /// 链式设置归属。走 [`normalize_owner`]，`Some(Global)` 会被抹成 `None`。
+    pub fn with_owner(mut self, owner: Option<MemoryOwner>) -> Self {
+        self.owner = normalize_owner(owner);
+        self
+    }
+
+    /// 链式设成「某人的私聊记忆」。
+    pub fn with_private_owner(mut self, user: impl Into<String>) -> Self {
+        self.owner = normalize_owner(Some(MemoryOwner::private(user)));
+        self
+    }
+
+    /// 链式设成「某个群的记忆」。
+    pub fn with_group_owner(mut self, group: impl Into<String>) -> Self {
+        self.owner = normalize_owner(Some(MemoryOwner::in_group(group)));
+        self
+    }
+
+    /// 链式设置来源场景。空对象（两个字段都空）会被抹成 `None` ——
+    /// 「来源是空对象」与「不知道来源」在展示上是同一件事，
+    /// 存两种形式只会让读侧多一个分支。
+    pub fn with_origin(mut self, origin: Option<MemoryOrigin>) -> Self {
+        self.origin = origin.filter(|o| !o.is_empty());
+        self
+    }
+
+    /// 是否全局可见（`owner == None` 或 `Some(Global)`）。
+    ///
+    /// 两种写法都算全局，因为 [`normalize_owner`] 只保证**写进库**的是规范形式；
+    /// 手工构造的结构体字面量绕过了构造函数，这里必须容错。
+    pub fn is_global_scope(&self) -> bool {
+        match &self.owner {
+            None => true,
+            Some(o) => o.is_global(),
+        }
+    }
+
     /// 是否已被取代（软删除）。
     pub fn is_superseded(&self) -> bool {
         self.superseded_by.is_some()
@@ -224,6 +540,37 @@ impl Memory {
         }
         if self.created_at <= 0 {
             return Err(CoreError::Invalid("created_at 必须是正的毫秒时间戳".into()));
+        }
+        // 归属的作用域必须与它带的 id 自洽。
+        //
+        // 这条校验是**隐私防线**，不是数据洁癖：一条 `Private` 却没有 user 的
+        // 记忆，在检索侧无法匹配到任何人，只能被当成「谁都不该看」。
+        // 但只要有哪条查询路径把「匹配不上」写成「不限制」（一个非常自然的
+        // 手滑），它立刻变成**全局可见**。所以宁可在写入时拒绝，
+        // 也不要让它进库。
+        if let Some(o) = &self.owner {
+            match o.scope {
+                OwnerScope::Global => {
+                    // 全局记忆不该挂 id：那会让「到底算不算私聊」变成未定义。
+                    if o.user.is_some() || o.group.is_some() {
+                        return Err(CoreError::Invalid(
+                            "global 作用域的记忆不该带 user/group（那会变成未定义归属）".into(),
+                        ));
+                    }
+                }
+                OwnerScope::Private => {
+                    if o.user.as_deref().unwrap_or("").is_empty() {
+                        return Err(CoreError::Invalid(
+                            "private 作用域的记忆必须有 user".into(),
+                        ));
+                    }
+                }
+                OwnerScope::Group => {
+                    if o.group.as_deref().unwrap_or("").is_empty() {
+                        return Err(CoreError::Invalid("group 作用域的记忆必须有 group".into()));
+                    }
+                }
+            }
         }
         Ok(())
     }

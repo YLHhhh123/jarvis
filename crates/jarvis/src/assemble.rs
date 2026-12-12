@@ -26,6 +26,10 @@ use anyhow::{Context, Result};
 
 use crate::config_file::AppConfig;
 use crate::persona_cmd::{self, PersonaState};
+// 身份对照表：把平台 raw id 翻成稳定内部 id（记忆归属的地基）。
+// 只在装配层引用 —— 内核（jarvis-brain）不认识它，那是有意的边界：
+// 「怎么解析身份」是部署形态，「谁能看到什么」才是内核的语义。
+use jarvis_core::store::IdentityKind;
 
 /// 装配完成的决策部运行时。
 ///
@@ -622,6 +626,45 @@ async fn assemble_inner(
         jarvis_core::MemoryStore::open(&cfg.memory.db_path).context("打开记忆库失败")?,
     );
 
+    // 5.0) 身份对照表：把平台侧 raw id 翻成稳定内部 id。
+    //
+    // # 为什么放在记忆库同一个文件旁边
+    //
+    // `SqliteIdentityBackend` 用 `<db_path 同目录>/identities.db`。
+    // 不塞进 `memory.db` 的理由：对照表是**部署级**资产
+    // （一个 QQ 号对应哪个内部 id，跨进程共享），而记忆库将来可能分片
+    // （一个用户一个分片时，对照表不能跟着分片走）。
+    //
+    // 打不开时**不失败**：身份层是记忆归属的增强，不是启动前提 ——
+    // 与「向量库不可用就退回关键词召回」同一条规矩。
+    // 降级行为是「记忆全部按全局处理」，与改造前一致。
+    let identity = {
+        let db_path = cfg.memory.db_path.clone();
+        let dir = db_path.parent().map(|p| p.to_path_buf());
+        let path = match dir {
+            Some(d) if !d.as_os_str().is_empty() => d.join("identities.db"),
+            _ => std::path::PathBuf::from("identities.db"),
+        };
+        match jarvis_core::SqliteIdentityBackend::open(&path) {
+            Ok(b) => {
+                tracing::info!(path = %path.display(), "身份对照表已就绪");
+                Some(Arc::new(b))
+            }
+            Err(e) => {
+                // 留痕但不中断：用户唯一会观察到的差别是「记忆不按人隔离」，
+                // 而那正好就是改造前的行为，不是功能损坏。
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "身份对照表打不开，记忆归属暂停（记忆按全局处理）"
+                );
+                None
+            }
+        }
+    };
+    // 捕获一份给 hook 用（下面 move 进闭包），避免把整个 identity 变量搬走。
+    let identity_for_hook = identity.clone();
+
     // 召回策略：这才是配置生效的地方。
     // 以前 `Orchestrator::new(...)` 之后没有 `.with_recall_config(...)`，
     // 召回器一直跑 `RecallConfig::default()`（8 / 168h），
@@ -915,13 +958,40 @@ async fn assemble_inner(
     // 会把它 move 进去，所以这里先克隆。
     let placeholder_for_team = Arc::clone(&placeholder);
 
-    let mut orch = Orchestrator::new(placeholder, exec.clone(), orch_cfg.clone())
+    // 注意这里是 `let orch` 而不是 `let mut orch`：下一节会用
+    // `let mut orch = if ... { orch.with_recall_owner(..) } else { orch }`
+    // 重新绑定，`mut` 属于那个新的绑定。
+    let orch = Orchestrator::new(placeholder, exec.clone(), orch_cfg.clone())
         .with_chat_provider(Arc::clone(&chat_provider))
         .with_recall_backend(recall_final.clone())
         // ↓ 这一行以前不存在，`[memory] top_k` / `half_life_hours` 因此全程无效。
         .with_recall_config(recall_cfg.clone())
         .with_tools(tools_final)
         .with_tool_dispatcher(dispatcher_final);
+
+    // 6.4) 记忆归属：把这一轮的平台 id 翻成内部 id，再变成检索过滤条件。
+    //
+    // # 为什么这里只做「翻译」，不做「决定」
+    //
+    // 决定谁能看到什么的是 `OwnerFilter::tier_of`（core 侧，两个后端共用）。
+    // 这里只负责把 `TurnIdentity` 的 raw id 喂给对照表。分工的理由：
+    // 翻译需要部署形态（对照表在哪、平台怎么标识），
+    // 而可见性规则是**语义**，不该随部署变化。
+    //
+    // # 解析失败时的行为
+    //
+    // `resolve` 失败（数据库抖动）→ `warn!` 并返回 `None`（不过滤）。
+    // 这一次选择偏向**可用性**：记忆是加分项，一次读库抖动不该让整轮
+    // 对话失去记忆。代价是「那一轮可能看到不该看的」——
+    // 而它同时是「看到全部」而不是「看到特定某个人的」，
+    // 因为 `None` 意味着不过滤，不是伪造一个身份。
+    // 换句话说，最坏情况退回**改造前**的可见性，不会更糟。
+    let mut orch = if let Some(identity) = identity_for_hook {
+        // `mut` 是必须的：下面 6.5 节会 `orch = orch.with_stt(...)` 重新赋值。
+        orch.with_recall_owner(make_owner_resolver(identity))
+    } else {
+        orch
+    };
 
     // 6.5) 语音转文字：挂给大脑，让它自己把音频转成文本。
     //
@@ -1285,6 +1355,119 @@ impl jarvis_brain::VectorSearch for SharedMemoryIndex {
     }
 }
 
+/// 构造归属解析钩子：`TurnIdentity` → `OwnerFilter`。
+///
+/// 抽成独立函数而不是内联闭包，是为了**能被测试直接调用** ——
+/// 内联的闭包只能通过「跑一整轮对话再看后端收到什么」来验证，
+/// 而那需要造 LLM 替身、执行部替身、人格……成本高到没人会写第二个用例。
+///
+/// # 职责边界
+///
+/// 这里只做**翻译**（raw id → 内部 id）与**组装**（决定 filter 的形状）。
+/// 真正决定「谁能看到什么」的是 `OwnerFilter::tier_of`（core 侧，
+/// 两个后端共用）。分工的理由：翻译需要部署形态（对照表在哪、
+/// 平台怎么标识），而可见性规则是语义，不该随部署变化。
+///
+/// # 解析失败时返回 `None`（不过滤）
+///
+/// 一次读库抖动不该让整轮对话失去记忆。最坏情况退回**改造前**的
+/// 可见性（看到全部），不会凭空多出「看到某个特定的人」——
+/// `None` 意味着不过滤，而不是伪造一个身份。
+fn make_owner_resolver(
+    identity: Arc<jarvis_core::SqliteIdentityBackend>,
+) -> jarvis_brain::RecallOwnerResolver {
+    Arc::new(move |ident: &jarvis_brain::TurnIdentity| {
+        // `platform` 缺省时用 "unknown"：对照表的唯一键含 platform，
+        // 用它兜底可以让「没报平台的适配器」被隔离到自己的命名空间，
+        // 而不是与 `qq` 那个真实命名空间混在一起。
+        let platform = ident.platform.as_deref().unwrap_or("unknown");
+
+        let user = ident
+            .sender_id
+            .as_deref()
+            .and_then(|raw| match identity.resolve(platform, raw, IdentityKind::User) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    tracing::warn!(
+                        platform, raw, error = %e,
+                        "发送方身份解析失败，本轮按「不过滤」处理"
+                    );
+                    None
+                }
+            });
+
+        let group = ident
+            .group_id
+            .as_deref()
+            .and_then(|raw| match identity.resolve(platform, raw, IdentityKind::Group) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    tracing::warn!(
+                        platform, raw, error = %e,
+                        "群身份解析失败，本轮按「不过滤」处理"
+                    );
+                    None
+                }
+            });
+
+        // 两个都没解析出来 = 完全没有身份 → 不过滤（改造前行为）。
+        if user.is_none() && group.is_none() {
+            return None;
+        }
+
+        // 「参与过哪些群」只在私聊场景用得上；群聊场景下刻意不取 ——
+        // 省一次查询，且「群聊只看本群」是硬规则，不该被 `groups` 放宽。
+        let groups = if group.is_none() {
+            user.as_deref()
+                .and_then(|u| match identity.groups_of_user(u) {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        // 查不到参与关系时**降级为空列表**而不是不过滤：
+                        // 空列表的后果是「少看到群记忆」，不过滤的后果是
+                        // 「看到没参与的群的记忆」。两个方向的代价差一个数量级。
+                        tracing::warn!(
+                            error = %e,
+                            "查询参与关系失败，本轮私聊只看全局 + 个人记忆"
+                        );
+                        None
+                    }
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // 群聊时记一次参与关系 —— 这是 `user_groups` 的**唯一**写入点。
+        // 放在这里而不是消息入口：入口有很多个（HTTP / stdio / 适配器），
+        // 而这条路径是它们共用的必经之路。
+        if let (Some(u), Some(g)) = (user.as_deref(), group.as_deref()) {
+            if let Err(e) = identity.note_participation(u, g) {
+                tracing::warn!(error = %e, "记录群参与关系失败（不影响本轮）");
+            }
+        }
+
+        // 来源标注：**只给平台，不给群**。
+        //
+        // # 为什么这里没有群名
+        //
+        // `TurnIdentity` 只有 `group_id`（raw 群号），没有群**展示名**。
+        // 而 `origin` 的契约是「只存展示名，不存 id」（见
+        // `docs/MEMORY-OWNERSHIP.md`）—— 把群号写进去会让提示词、
+        // 日志、第三方 API 里出现一串真实群号，脱敏从设计上就不可能。
+        //
+        // 所以这里**宁可不说**，等适配器把群名透传上来
+        // （`TurnIdentity` 加一个 `group_name` 字段）再接。
+        // 「（这条来自：QQ）」比「（这条来自：QQ 群 789）」好得多 ——
+        // 后者漏了 id，前者只是信息少。
+        let origin = ident
+            .platform
+            .as_deref()
+            .map(|p| jarvis_core::MemoryOrigin::new().with_platform(p));
+
+        jarvis_core::SessionOwnership::from_parts(user, group, groups, origin).filter
+    })
+}
+
 /// 尝试构造语义检索后端。
 ///
 /// # 为什么这里「失败不算错」
@@ -1499,8 +1682,173 @@ mod tests {
     // 下面两条用例分别守「值传下去了」与「默认值一致」。
     // -----------------------------------------------------------------------
 
+    // -----------------------------------------------------------------------
+    // 记忆归属：解析钩子
+    // -----------------------------------------------------------------------
+
+    use jarvis_brain::TurnIdentity;
+    use jarvis_core::store::{IdentityKind, SqliteIdentityBackend};
+
+    fn identity_db() -> Arc<SqliteIdentityBackend> {
+        Arc::new(SqliteIdentityBackend::open_in_memory().expect("内存身份库"))
+    }
+
+    #[test]
+    fn resolver_maps_group_chat_to_group_filter() {
+        let idb = identity_db();
+        let r = make_owner_resolver(idb.clone());
+
+        let f = r(&TurnIdentity::session("qq:1")
+            .with_sender("42")
+            .with_group("789")
+            .with_platform("qq"))
+        .expect("群聊必须给出过滤器");
+
+        assert!(f.context.is_group(), "群聊上下文");
+        assert!(
+            f.group.as_deref().unwrap().starts_with("grp_"),
+            "群 id 应是内部 id: {:?}",
+            f.group
+        );
+        assert!(f.user.as_deref().unwrap().starts_with("usr_"));
+        assert!(
+            f.groups.is_empty(),
+            "群聊不该把参与过的群塞进过滤器（那会放宽可见性）"
+        );
+    }
+
+    #[test]
+    fn resolver_maps_private_chat_to_private_filter() {
+        let idb = identity_db();
+        let r = make_owner_resolver(idb);
+
+        let f = r(&TurnIdentity::session("qq:1")
+            .with_sender("42")
+            .with_platform("qq"))
+        .expect("私聊必须给出过滤器");
+        assert!(f.context.is_private());
+        assert!(f.user.is_some());
+        assert!(f.group.is_none());
+    }
+
+    #[test]
+    fn resolver_without_identity_returns_none() {
+        // CLI / cron / 健康检查：从来没身份。
+        let r = make_owner_resolver(identity_db());
+        assert!(r(&TurnIdentity::default()).is_none(), "无身份应退回改造前行为");
+        // 只有 session_id（适配器常这么传）也算无身份
+        assert!(r(&TurnIdentity::session("qq:1")).is_none());
+    }
+
+    #[test]
+    fn resolver_is_stable_across_turns() {
+        // 同一个 QQ 号在两轮里必须解析到同一个内部 id，
+        // 否则「上一轮记住的事这一轮找不到」。
+        let idb = identity_db();
+        let r = make_owner_resolver(idb);
+        let ident = TurnIdentity::session("qq:1")
+            .with_sender("42")
+            .with_platform("qq");
+        let a = r(&ident).unwrap();
+        let b = r(&ident).unwrap();
+        assert_eq!(a.user, b.user, "同一 raw id 必须映射到同一内部 id");
+    }
+
+    #[test]
+    fn resolver_separates_users() {
+        let idb = identity_db();
+        let r = make_owner_resolver(idb);
+        let a = r(&TurnIdentity::session("qq:1")
+            .with_sender("111")
+            .with_platform("qq"))
+        .unwrap();
+        let b = r(&TurnIdentity::session("qq:2")
+            .with_sender("222")
+            .with_platform("qq"))
+        .unwrap();
+        assert_ne!(a.user, b.user, "两个人必须有不同的内部 id —— 否则就是隐私事故");
+    }
+
+    #[test]
+    fn resolver_records_group_participation() {
+        // `user_groups` 的唯一写入点在解析钩子里。跑两次群聊之后，
+        // 这个用户的参与列表必须包含那个群 —— 否则私聊场景永远看不到群记忆。
+        let idb = identity_db();
+        let r = make_owner_resolver(idb.clone());
+
+        let group_ident = TurnIdentity::session("qq:1")
+            .with_sender("42")
+            .with_group("789")
+            .with_platform("qq");
+        r(&group_ident).expect("群聊过滤器");
+
+        // 取出这个用户的内部 id（从私聊过滤器里拿）
+        let private = r(&TurnIdentity::session("qq:2")
+            .with_sender("42")
+            .with_platform("qq"))
+        .expect("私聊过滤器");
+        let user_internal = private.user.clone().unwrap();
+
+        let groups = idb.groups_of_user(&user_internal).unwrap();
+        assert_eq!(groups.len(), 1, "群聊之后应记下一次参与: {groups:?}");
+        assert!(groups[0].starts_with("grp_"));
+
+        // 再走一次私聊：参与过的群应出现在 `groups` 里
+        let again = r(&TurnIdentity::session("qq:2")
+            .with_sender("42")
+            .with_platform("qq"))
+        .unwrap();
+        assert_eq!(again.groups, groups, "私聊过滤器应带上参与过的群");
+    }
+
+    #[test]
+    fn resolver_defaults_platform_to_unknown() {
+        // 没报平台的适配器：进 "unknown" 命名空间，不与 qq 混在一起。
+        let idb = identity_db();
+        let r = make_owner_resolver(idb.clone());
+        let f = r(&TurnIdentity::session("x").with_sender("999")).unwrap();
+        let internal = f.user.unwrap();
+
+        // 同一 raw id 在 qq 命名空间下应是**另一个**身份
+        let as_qq = r(&TurnIdentity::session("y")
+            .with_sender("999")
+            .with_platform("qq"))
+        .unwrap()
+        .user
+        .unwrap();
+        assert_ne!(
+            internal, as_qq,
+            "缺平台时不该与 qq 命名空间混用（会撞成同一个人）"
+        );
+    }
+
+    #[test]
+    fn resolver_cross_platform_binding_shares_identity() {
+        // 大小号绑定铺路：把 telegram 的 raw id 绑到 qq 那个内部 id 上，
+        // 此后两个平台解析出同一个身份，记忆天然共享。
+        let idb = identity_db();
+        let r = make_owner_resolver(idb.clone());
+
+        let qq = r(&TurnIdentity::session("q")
+            .with_sender("42")
+            .with_platform("qq"))
+        .unwrap()
+        .user
+        .unwrap();
+
+        idb.bind_to("telegram", "98765", IdentityKind::User, &qq)
+            .expect("绑定");
+
+        let tg = r(&TurnIdentity::session("t")
+            .with_sender("98765")
+            .with_platform("telegram"))
+        .unwrap()
+        .user
+        .unwrap();
+        assert_eq!(tg, qq, "绑定后跨平台应共享同一个内部 id");
+    }
+
     /// 造一个最小可用的 `Orchestrator`，只为了读它的 `recaller()`。
-    ///
     /// 不联网：`LlmClient::new` 只在构造时校验字符串，不发请求；
     /// 执行部用 `NoopExecutor` 替身，避免起子进程。
     fn orch_with_recall(cfg: &AppConfig) -> jarvis_brain::Orchestrator {
