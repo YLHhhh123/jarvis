@@ -17,3 +17,10 @@ uuid.workspace = true
 # 只为一个用途：ExecBackend 是 async trait。std 的 async fn in trait
 # 无法装进 `Arc<dyn ExecBackend>`（非 dyn 兼容），必须装箱返回。
 async-trait = "0.1"
+
+[dev-dependencies]
+# 跨语言的端到端测试（`tests/py_adapter_e2e.rs`）要扮演「决策部 + 执行部」，
+# 所以它需要一个真实的 HTTP 客户端去打假适配器。
+# 用 workspace 里已有的 reqwest：不额外拉一棵依赖树，版本与内核侧一致。
+reqwest = { workspace = true }
+tokio = { workspace = true }

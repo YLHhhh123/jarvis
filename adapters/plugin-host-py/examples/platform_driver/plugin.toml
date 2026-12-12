@@ -1,0 +1,5 @@
+id = "platform-driver"
+main = "main.py"
+version = "0.1.0"
+description = "端到端驱动：在工具里调一次平台动作，把结果原样返回"
+capabilities = ["tools"]

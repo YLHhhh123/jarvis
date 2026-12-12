@@ -96,6 +96,7 @@ class AdapterRegistrar:
         display_name: str = "",
         platform: str = "",
         active_sessions: Callable[[], int] | None = None,
+        actions: Callable[[str], list[str]] | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
         retry_sleep: Callable[[float], Awaitable[None]] | None = None,
         clock: Callable[[], float] | None = None,
@@ -137,6 +138,14 @@ class AdapterRegistrar:
         self._display_name = display_name
         self._platform = platform
         self._active_sessions = active_sessions
+        #: 取「某个插件支持哪些平台动作」的回调。``None`` = 一个都不报。
+        #:
+        #: # 为什么不直接用 plugin 对象上的属性
+        #
+        # 动作表由 ``actions.PlatformActionHandler`` 算出来（它知道哪些动作
+        # 是框架派生的、哪些是平台额外提供的）。注册器只负责「把这个列表
+        # 原样报上去」，不该复制那份推导逻辑。
+        self._actions = actions
         self._sleep = sleep or asyncio.sleep
         self._retry_sleep = retry_sleep or asyncio.sleep
         self._clock = clock or time.monotonic
@@ -285,6 +294,11 @@ class AdapterRegistrar:
             "voice_input": True,
             "voice_output": bool(plugin.supports_voice),
             "active_sessions": self._active_sessions() if self._active_sessions else 0,
+            # 这个适配器支持哪些平台动作（platform_api.CATALOG 里的键）。
+            #
+            # 空数组 = 老适配器 / 没开动作端点，执行部永远不会选中它 ——
+            # 那正是「向后兼容」的落点：老适配器的行为一字不变。
+            "actions": list(self._actions(plugin.name)) if self._actions else [],
         }
 
     async def _register_all(self, *, initial: bool) -> None:

@@ -220,6 +220,19 @@ pub struct MemorySection {
     /// 用小时而不是天：调参时想要的粒度是「半天还是三天」，
     /// 而不是「0.5 天还是 3 天」——后者容易在 TOML 里写成 0.5 再被手滑改成 0。
     pub half_life_hours: f64,
+    /// 压缩链（`Full → Summary → Kernel` + Kernel 合并）。
+    ///
+    /// # 为什么默认**关闭**
+    ///
+    /// 压缩要调 LLM —— 那意味着**成本**与**延迟**，而这两件事不该由
+    /// 升级动作替用户决定。设为默认 `false` 时：
+    ///
+    /// - 不起后台定时器（零足迹）；
+    /// - `resolution` 列仍然存在且全部是 `Full`；
+    /// - 行为与改造前逐字一致（`Full` 永不真删，所以一条都不会被删）。
+    ///
+    /// 打开它要显式写 `[memory.compress] enabled = true`。
+    pub compress: CompressSection,
 }
 
 impl Default for MemorySection {
@@ -230,6 +243,103 @@ impl Default for MemorySection {
             top_k: 8,
             // 168 小时 = 7 天：一周前的偏好还该被想起来，一月前的临时结论不该再干扰。
             half_life_hours: 168.0,
+            // 默认关闭：压缩要花 LLM 的钱，那件事该由用户决定。
+            compress: CompressSection::default(),
+        }
+    }
+}
+
+/// 记忆压缩配置（`[memory.compress]`）。
+///
+/// # 为什么单开一节而不是平铺进 `[memory]`
+///
+/// `[memory]` 的四个字段（`db_path` / `index_path` / `top_k` /
+/// `half_life_hours`）都是**读路径**参数 —— 它们决定「召回到什么」。
+/// 而压缩是**写路径**的后台维护，它要调 LLM、要花时间、要改数据。
+///
+/// 混在一起会让「我只想改召回条数」的运维在保存配置时不小心
+/// 打开压缩（因为那一节里有个 `enabled`）。分节之后，
+/// 「压缩是另一件事」在配置文件里一眼可见。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CompressSection {
+    /// 是否启用压缩链。**默认 `false`。**
+    ///
+    /// `false` 时：不起后台定时器、不调任何 LLM、库里的
+    /// `resolution` 全部保持 `Full`（于是没有一条记忆会被物理删除）。
+    pub enabled: bool,
+    /// 单轮最多处理多少条。默认 20。
+    ///
+    /// 每一条是一次 LLM 往返，所以这个数字直接决定「一轮花多久」。
+    /// 20 条 × 几百毫秒 ≈ 几秒 —— 在空闲窗口里可以接受；
+    /// 调大到几百会让一轮跑几分钟，期间配置热重载会等不到。
+    pub batch_size: usize,
+    /// 压缩结果最多占原文的比例。默认 0.8。
+    ///
+    /// 调高（比如 0.95）= 放宽「必须明显更短」的要求，会让更多
+    /// 保守的摘要通过；调低 = 要求更狠的压缩，但可能大量失败。
+    pub max_ratio: f32,
+    /// 是否检查「关键信息没丢」（否定词 / 数字 / 专有名词）。默认 `true`。
+    ///
+    /// **关掉它等于放弃「否定词不丢」这条保证。** 只有在
+    /// 「压缩器有语义改写能力、字面比对误报太多」时才该关。
+    pub check_key_tokens: bool,
+    /// 同 owner 攒多少条 `Kernel` 才合并。默认 3。
+    pub merge_threshold: usize,
+    /// 一条 `Full` 多久没用才压成 `Summary`（天）。默认 60。
+    pub summary_after_idle_days: u32,
+    /// 一条 `Summary` 多久没用才压成 `Kernel`（天）。默认 120。
+    pub kernel_after_idle_days: u32,
+    /// 两轮压缩之间至少隔多久（小时）。默认 1（= 3600 秒）。
+    ///
+    /// 用小时而不是毫秒：运维调这个参数时想的是「一小时一次还是
+    /// 一天一次」，而不是「3600000」。
+    pub min_interval_hours: f64,
+}
+
+impl Default for CompressSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            batch_size: 20,
+            max_ratio: 0.8,
+            check_key_tokens: true,
+            merge_threshold: 3,
+            summary_after_idle_days: 60,
+            kernel_after_idle_days: 120,
+            min_interval_hours: 1.0,
+        }
+    }
+}
+
+impl CompressSection {
+    /// 转成 core 的 `CompressionConfig`。
+    ///
+    /// # 为什么这个转换要在这里（而不是让 core 读 TOML）
+    ///
+    /// core 不认识 TOML —— 那是「部署形态」的选择（见 `jarvis-core`
+    /// 的 `config.rs` 注释）。所以单位换算（小时 → 毫秒）
+    /// 与默认值兜底都在这一层做。
+    pub fn to_config(&self) -> jarvis_core::store::life::CompressionConfig {
+        jarvis_core::store::life::CompressionConfig {
+            batch_size: self.batch_size.max(1),
+            // 夹进 (0,1]：0 会让所有压缩都失败（任何结果都比 0 长），
+            // 而 >1 等于关掉「必须更短」这条检查。
+            max_ratio: if self.max_ratio > 0.0 && self.max_ratio <= 1.0 {
+                self.max_ratio
+            } else {
+                0.8
+            },
+            check_key_tokens: self.check_key_tokens,
+            merge_threshold: self.merge_threshold.max(2),
+            summary_after_idle_days: self.summary_after_idle_days,
+            kernel_after_idle_days: self.kernel_after_idle_days,
+            min_interval_ms: {
+                let ms = (self.min_interval_hours.max(0.0) * 3_600_000.0) as i64;
+                // 下限 1 分钟：0 或负数会让「同一时刻跑两次」不再被挡住，
+                // 那是幂等保护的核心，不该被一个手滑的配置关掉。
+                ms.max(60_000)
+            },
         }
     }
 }

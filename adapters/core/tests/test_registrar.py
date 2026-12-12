@@ -65,6 +65,45 @@ class FakeSleep:
         self._q.put_nowait(None)
 
 
+class TestRegistrarActions:
+    """注册时上报的 ``actions`` 字段。"""
+
+    async def test_payload_has_actions_when_callback_given(self):
+        async with MockJarvis() as server:
+            server.on("/v1/adapter/register", (200, {"ok": True}))
+            plugin = RecordingPlugin()
+            reg = AdapterRegistrar(
+                _client(server),
+                actions=lambda _name: ["message.send_text", "session.context"],
+                sleep=FastSleep(),
+                retry_sleep=FastSleep(),
+            )
+            reg.attach([plugin])
+            await reg.start()
+            try:
+                posts = _posts(server, "/v1/adapter/register")
+                assert posts, "应当至少发过一次注册"
+                payload = json.loads(posts[0]["body"])
+                assert payload["actions"] == ["message.send_text", "session.context"]
+            finally:
+                await reg.stop()
+
+    async def test_payload_has_empty_actions_without_callback(self):
+        """**向后兼容**：不传回调 → 空数组 → 执行部永远不会选中它。"""
+        async with MockJarvis() as server:
+            server.on("/v1/adapter/register", (200, {"ok": True}))
+            reg = AdapterRegistrar(
+                _client(server), sleep=FastSleep(), retry_sleep=FastSleep()
+            )
+            reg.attach([RecordingPlugin()])
+            await reg.start()
+            try:
+                payload = json.loads(_posts(server, "/v1/adapter/register")[0]["body"])
+                assert payload["actions"] == []
+            finally:
+                await reg.stop()
+
+
 class FastSleep:
     """**不阻塞**的假 sleep，只记账。
 

@@ -150,6 +150,25 @@ pub trait ExecBackend: Send + Sync {
     ) -> Result<ExecResult> {
         self.execute(task, sink, cancel).await
     }
+
+    /// 把 `Arc<dyn ExecBackend>` 取成具体的适配器后端。
+    ///
+    /// # 为什么需要这个「向下转型」
+    ///
+    /// 平台动作走的是 `Frame::PlatformCall` 分支，它**不是任务**：没有
+    /// `TaskRequest`、不该压进 `ProcessTable`、失败不该变成 `ProtoError`。
+    /// 所以协议层需要一个「直接调 `call_action`」的入口，而注册表里存的是
+    /// `dyn ExecBackend`。
+    ///
+    /// # 为什么不用 `Any` downcast
+    ///
+    /// `Any` 要求 `'static` 且把「这个 trait 能不能转成那个类型」变成运行期
+    /// 的隐式猜测（转错了只会得到 `None`，看不出是设计问题还是 bug）。
+    /// 写成一个显式方法，返回类型由编译器检查，**且默认实现是 `None`** ——
+    /// 其他后端不需要为此改一行。
+    fn as_adapter(&self) -> Option<&crate::builtin::adapter::AdapterBackend> {
+        None
+    }
 }
 
 /// 后端承诺的能力。

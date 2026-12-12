@@ -162,8 +162,6 @@ pub struct Deps {
     pub cron_slot: crate::cron::CronSlot,
     /// 知识库状态（`[knowledge] enabled`）。
     ///
-    /// # 为什么在 `Deps` 而不是 `AppState`
-    ///
     /// 它是**启动期定死的只读依赖**：装配时把 SQLite 连接、嵌入客户端、
     /// 分块参数一次定好，之后全进程只读。与 `orch` / `persona` 同性质，
     /// 而 `AppState` 装的是「每进程一份的可变外壳」（会话表、适配器表）。
@@ -174,6 +172,22 @@ pub struct Deps {
     /// 指向同一个 `.db`，SQLite 的跨连接写锁会让上传偶发
     /// `database is locked` —— 而那种错误在生产里几乎无法复现。
     pub kb: crate::kb_state::KbState,
+    /// 记忆压缩器。`None` = 未启用（见 `assemble::Assembled::compressor`）。
+    ///
+    /// # 为什么在 `Deps` 而不是 `AppState`
+    ///
+    /// 它与 `kb` 同性质：**启动期装配、之后就只读**。压缩器内部的
+    /// `guard` / `last_report` 是可变的，但它们由 `compress_cron` 的
+    /// `CompressorState` 承载（那个是 `Arc`，与 `cron_slot` 同一形态）。
+    ///
+    /// 放 `Deps` 让「入口能不能起定时器」只取决于一处 ——
+    /// 而放 `AppState` 会让 REPL 入口也要构造一份（它不需要）。
+    pub compressor: Option<std::sync::Arc<crate::compress_cron::Compressor>>,
+    /// 压缩器状态（空闲信号 + 闸门 + 最近报告）。
+    ///
+    /// 即使 `compressor` 是 `None` 也存在 —— 入口要往里写「最近请求
+    /// 时间」与「活跃轮数」，而那两个信号在不压缩时也该被记录。
+    pub compressor_state: std::sync::Arc<crate::compress_cron::CompressorState>,
 }
 
 impl Deps {
@@ -205,6 +219,8 @@ impl Deps {
             // brain 之后插上（见 `cron::CronSlot` 的文档）。
             cron_slot: a.cron_slot,
             kb: a.kb,
+            compressor: a.compressor,
+            compressor_state: a.compressor_state,
         }
     }
 }
@@ -861,6 +877,21 @@ pub(crate) async fn run_turn_streaming_with_ident(
     let enabled: Vec<String> = plugins.filter_enabled(plugins.all_ids());
     deps.active_turns.begin(&turn_id, enabled);
 
+    // 喂空闲信号给记忆压缩定时器：这一轮开始了，所以「现在不空闲」。
+    //
+    // # 为什么是两处（开始 + 结束）而不是只在开始时
+    //
+    // 压缩的判据是 `active_turns == 0` **且** 静默窗口已过。只写开始
+    // 会让 `last_request_at` 停在这一轮的开头 —— 而那一轮可能跑几分钟
+    // （LLM 慢），压缩会在它跑到一半时「看到静默够了」并开跑。
+    // 结束时再记一次把窗口往后推，两个信号合起来才是「真的没人用」。
+    //
+    // 轮数用 `active_turns.len()` 读回来（而不是自己维护计数）：
+    // 那一份是**权威**（卸载保护也在用它），自己再数一遍迟早对不上。
+    deps.compressor_state.note_request(now_ms());
+    deps.compressor_state
+        .set_active_turns(deps.active_turns.len());
+
     // 注销用**独立函数**做，不依赖 RAII 的 drop 时机。
     //
     // # 为什么不用守卫对象
@@ -1018,6 +1049,20 @@ pub(crate) async fn run_turn_streaming_with_ident(
 
     // 手动注销（不用 RAII —— 见上面关于 drop 时机的说明）。
     deps.active_turns.end(&turn_id);
+
+    // 这一轮结束了：再喂一次空闲信号。
+    //
+    // # 为什么结束时要再写一次 `note_request`
+    //
+    // 一轮可能跑几分钟。只在开始时写的话，`last_request_at` 会停留在
+    // 那一轮的开头 —— 于是「跑了 6 分钟的一轮」在第 5 分钟就满足了
+    // 「静默 5 分钟」，压缩会在它还在跑时开跑（抢写锁）。
+    // 结束时把窗口往后推，才真的是「这一轮结束之后又静默了 N 分钟」。
+    //
+    // 轮数读 `active_turns.len()`（权威值），不自己维护计数。
+    deps.compressor_state.note_request(now_ms());
+    deps.compressor_state
+        .set_active_turns(deps.active_turns.len());
 
     result
 }
@@ -1739,6 +1784,20 @@ struct AdapterRegisterRequest {
     voice_output: bool,
     #[serde(default)]
     active_sessions: usize,
+    /// 这个适配器支持的动作名（`platform_api.CATALOG` 的键）。
+    ///
+    /// # 为什么是 `#[serde(default)]`
+    ///
+    /// 老适配器不填 → 空数组 → 它不被任何平台动作选中。
+    /// **行为与改造前一字不差**，这是整条链的向后兼容落点。
+    #[serde(default)]
+    actions: Vec<String>,
+    /// 动作端点的基地址（如 `http://127.0.0.1:8788`）。
+    ///
+    /// 与 `actions` 一起用：没有地址就等于「支持动作但没有入口」，
+    /// 执行部会连不上。两个都空（老适配器）时什么都不会发生。
+    #[serde(default)]
+    base_url: String,
 }
 
 /// 一条已上线适配器的信息。
@@ -1800,6 +1859,8 @@ async fn handle_adapter_register(
     } else {
         req.display_name.trim().to_string()
     };
+    // 预先 trim，供后面「推给执行部」用（`req` 在那之后已被部分 move）。
+    let req_base_url_trimmed = req.base_url.trim().trim_end_matches('/').to_string();
 
     let mut reg = crate::adapter_registry::AdapterRegistration::new(
         req.id.trim(),
@@ -1810,14 +1871,49 @@ async fn handle_adapter_register(
     reg.voice_input = req.voice_input;
     reg.voice_output = req.voice_output;
     reg.active_sessions = req.active_sessions;
+    reg.actions = req.actions
+        .iter()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
 
     let saved = st.adapters.register(reg);
     tracing::debug!(
         adapter = %saved.id,
         platform = %saved.platform,
         sessions = saved.active_sessions,
+        actions = saved.actions.len(),
         "适配器心跳"
     );
+
+    // ---- 推给执行部 ----
+    //
+    // # 为什么在这里（而不是等动作来时再查）
+    //
+    // 执行部是另一个进程，它一开始对适配器一无所知。推送时机选在**每次心跳**
+    // 而不是「首次注册」：心跳是覆盖写，顺带刷新执行部那边的 `last_seen_ms`；
+    // 少推一次会让执行部的 90 秒 TTL 到点后把活着的适配器判死。
+    //
+    // 失败只 warn：注册本身已经成功（适配器能收消息），推不动只是「平台动作
+    // 暂时不可用」，不该让适配器收到一个失败响应 —— 那会让它以为没注册上。
+    if !saved.actions.is_empty() && !req_base_url_trimmed.is_empty() {
+        if let Some(exec) = st.deps.exec.clone() {
+            let upsert = jarvis_proto::AdapterUpsert {
+                id: saved.id.clone(),
+                platform: saved.platform.clone(),
+                base_url: req_base_url_trimmed,
+                actions: saved.actions.clone(),
+            };
+            tokio::spawn(async move {
+                match exec.adapter_upsert(upsert).await {
+                    Ok(()) => tracing::debug!("适配器已推送给执行部"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "适配器推送给执行部失败（平台动作暂不可用）");
+                    }
+                }
+            });
+        }
+    }
 
     Json(AdapterInfoResponse {
         ok: true,
@@ -2115,6 +2211,8 @@ pub(crate) mod tests {
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,
+            compressor: None,
+            compressor_state: std::sync::Arc::new(crate::compress_cron::CompressorState::new()),
         })
     }
 
@@ -2741,6 +2839,8 @@ pub(crate) mod tests {
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,
+            compressor: None,
+            compressor_state: std::sync::Arc::new(crate::compress_cron::CompressorState::new()),
         })
     }
 
@@ -2925,6 +3025,8 @@ pub(crate) mod tests {
             plugin_health: base.plugin_health.clone(),
             cron_slot: base.cron_slot.clone(),
             kb: base.kb.clone(),
+            compressor: None,
+            compressor_state: std::sync::Arc::new(crate::compress_cron::CompressorState::new()),
         })
     }
 
@@ -3058,6 +3160,8 @@ pub(crate) mod tests {
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,
+            compressor: None,
+            compressor_state: std::sync::Arc::new(crate::compress_cron::CompressorState::new()),
         })
     }
 
@@ -4199,6 +4303,8 @@ pub(crate) mod tests {
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,
+            compressor: None,
+            compressor_state: std::sync::Arc::new(crate::compress_cron::CompressorState::new()),
         };
 
         let state = Arc::new(crate::config_api::ReloadableState::new(cfg));

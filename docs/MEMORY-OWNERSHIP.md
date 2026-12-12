@@ -1,13 +1,17 @@
-# 记忆归属（Owner）、混合维度、群聊隐私决议与四态生命周期
+# 记忆归属（Owner）、混合维度、群聊隐私决议、四态生命周期与压缩链
 
 这份文档解释记忆库的**归属模型**：谁写的记忆归谁、检索时谁能看到什么、
-**在群里能不能说出口**，以及记忆怎么老去。
-改动 `crates/jarvis-core/src/store/{identity,memory,backend,settings,life}.rs`
-或 `crates/jarvis-brain/src/memory/privacy.rs` 之前请先读完。
+**在群里能不能说出口**，记忆怎么老去，以及**怎么被压缩到只剩一句话、
+什么时候才真的可以删**。
+改动 `crates/jarvis-core/src/store/{identity,memory,backend,settings,life}.rs`、
+`crates/jarvis-brain/src/memory/{privacy,compress}.rs`
+或 `crates/jarvis/src/compress_cron.rs` 之前请先读完。
 
 ---
 
-## 0. 这一版改了什么（v1 → v2）
+## 0. 这一版改了什么
+
+### v1 → v2
 
 | 维度 | v1 | v2 |
 |---|---|---|
@@ -17,9 +21,25 @@
 | 生命周期 | 无（全部永远 Active） | 四态 `Active/Silent/Disabled/已删除`，cron 驱动 |
 | 用户级设置 | 无 | `user_settings`（`recall_fail_mode`） |
 
+### v2 → v3（本次）
+
+| 维度 | v2 | v3 |
+|---|---|---|
+| 文本分辨率 | 不存在（所有记忆都是「原文」，但**没有字段记录这件事**） | `memories.resolution`：`full` / `summary` / `kernel` |
+| 物理删除 | **永不发生**（`resolution_of` 恒返回 `Full`，把所有记录都拦住了） | 只有 `summary` / `kernel` 可以被删（`Disabled` 满 120 天） |
+| 原文保护 | 靠「一条都不删」实现 | 靠 `memory_originals` 表：原文正文逐字归档，**永不被覆盖** |
+| 库的增长 | 只增不减 | 空闲时压缩 + 合并，**行数与字节都下降** |
+
 **`OwnerScope` 已废弃**，只剩两个用途：迁移时读 v1 的 `owner_scope` 列
 （`OwnerScope::to_owner`），以及 `row_to_memory` 在 `owner_groups` 为空时
 的降级兜底。生产代码不该再出现 `match scope`。
+
+**`Resolution` 搬到了 `model::memory`**。上一轮它住在 `store::life`，
+因为「原文不能被标成 Summary 然后删掉」这条规则要求 `Memory` 上没有
+可伪造的分辨率字段。现在 `resolution` 是真的一列，于是它必须和
+`kind` / `state` 一样待在模型层 —— 否则「从库里读出来的」与
+「life 里算出来的」会分叉。`store::life::Resolution` 保留为**路径别名**
+（同一个类型，不是新类型），所以旧代码一行都不用改。
 
 ---
 
@@ -848,28 +868,306 @@ cron 晚一小时跑没关系，忙碌时跑会占写锁、拖慢对话。
 `last_request_at == 0`（刚启动，从未有请求）**算空闲** ——
 那正是最适合跑维护的时刻。
 
-### 简化（LLM 压缩）走 trait
+---
 
-```
-Full → Summary → Kernel
+## 9.5 压缩链：`Resolution` 三档、LLM 压缩、合并与删除分级
+
+> 这一节是 v3 新增的。它接着第 9 节的「四态生命周期」往下讲：
+> 四态把记忆降到 `Disabled`，但**物理删除从来没发生过** ——
+> 因为 `resolution_of` 恒返回 `Full`，而「原文永不真删」把所有记录
+> 都拦住了。压缩链补上了最后那一块。
+
+### 三档的语义与转换条件
+
+| 档位 | 是什么 | 转过去的条件 | 能不能真删 |
+|---|---|---|---|
+| `Full`（原文） | 逐字保留 | 默认（所有新记忆、所有老数据） | **永不** |
+| `Summary`（摘要） | LLM 压出来，保留「谁、什么、关键约束」 | `Full` 且空闲 ≥ 60 天 | 可以（`Disabled` + `allow_delete` + 满 120 天） |
+| `Kernel`（内核） | 一句话甚至几个关键词 | `Summary` 且空闲 ≥ 120 天 | 可以（同上） |
+
+```text
+                   空闲 60 天                 空闲 120 天
+   Full ──────────────────────► Summary ──────────────────────► Kernel
+     │                             │                              │
+     └──── 永不真删 ───────────────┴──── 满 120 天 + allow_delete ─┴──► 物理删除
 ```
 
-记忆层不依赖 LLM，所以：
+「空闲」的口径与生命周期**同一份**（`last_used_at` 为 0 时用
+`created_at`）。两处口径不同会让「生命周期说它 61 天没用了、
+压缩器说它 0 天」这种矛盾出现，而那两个判断都写在同一张表的同一行上。
+
+**不压的五种情况**（`compression_plan_for`）：
+
+| 情况 | 为什么不压 |
+|---|---|
+| `state == Disabled` | 用户明确说别动了，压它是白烧 token |
+| `resolution == Kernel` | 已经到底了 |
+| `superseded_by` 非空 | 它是历史记录，压它会产生「历史的历史」 |
+| `content` < 30 字（`Full` 档） | 没有叙述可压，「不吃香菜」→「香菜：不吃」是纯亏一次往返 |
+| `content` < 8 字（`Summary` 档） | 摘要本来就短，再压没收益 |
+
+**两档的长度门槛不同**，这一条是被测试抓出来的：一开始两档都用 30 字，
+结果「16 字的摘要」永远进不了 `Kernel` 档，而**那正是这一档最典型的
+输入形态**（压过一次之后剩下十来字）。
+
+### 压缩提示词：保什么、丢什么
+
+`crates/jarvis-brain/src/memory/compress.rs` 里有三条提示词
+（`SUMMARY_SYSTEM_PROMPT` / `KERNEL_SYSTEM_PROMPT` / `MERGE_SYSTEM_PROMPT`）。
+
+**`Full → Summary` 保「谁、什么、关键约束」**：
+
+```text
+原文：我之前跟你说过我对花生过敏，小学三年级的时候在学校食堂吃过一次
+      花生酱三明治，结果全身起疹子差点送医院，从那以后就再也不敢碰了
+摘要：对花生严重过敏（曾因误食险些送医）
+```
+
+丢掉的：时间场景（小学三年级 / 学校食堂）、情绪（再也不敢碰了，
+它隐含在「严重」里）、重复表述。
+保住的：过敏原（花生）、程度（严重）、后果（险些送医）。
+
+**`Summary → Kernel` 只剩核心事实**：
+
+```text
+内核：花生过敏（严重）
+```
+
+连「曾因误食险些送医」都丢了 —— 这一档的用途是「让模型知道这个事实
+存在」，不是「让它复述细节」。
+
+**四类绝对不能丢的信息**（提示词里写成硬约束，不是「尽量」）：
+
+| 类别 | 例子 | 丢了会怎样 |
+|---|---|---|
+| 否定词 | 不、没、别、无、未、禁 | **语义反转**：「不吃辣」→「吃辣」 |
+| 程度词 | 严重、轻微、偶尔、经常、绝不 | 风险被低估：「严重过敏」→「过敏」 |
+| 数字 | 0.5mg、3 次、2024 年、X570 | 剂量/日期/次数全部失真 |
+| 专有名词 | 花生、青霉素、张三、5600X | 事实主语消失，摘要变成废话 |
+
+提示词还把「只输出摘要本身，不要前言」写死 —— 模型加一句
+「好的，这是压缩结果：」会让压缩率不达标，白浪费一次往返。
+
+### 「关键信息没丢」怎么验证
+
+**两层闸，一层是提示词，一层是纯函数。**
+
+纯函数是 `store::life::key_tokens(text) -> KeyTokens`：从原文里按四类
+提取 token，压缩结果必须**全部包含**它们（子串匹配）。
 
 ```rust
-// jarvis-core::store::life
-#[async_trait]
-pub trait MemorySimplifier: Send + Sync {
-    async fn simplify(&self, memory: &Memory, target: Resolution) -> Result<String>;
-}
+let tokens = key_tokens("我对花生过敏，从来不吃花生酱");
+tokens.negations    // ["不", "不"]（去重后 ["不"]）
+tokens.numbers      // []
+tokens.proper_nouns // ["花生酱"]（后缀法抓到的三元词）
+
+tokens.missing_from("对花生过敏，可以吃花生酱");
+// → MissingTokens { negations: ["不"], .. }  ← is_fatal() == true
 ```
 
-默认实现 `NoopSimplifier` 返回原文 —— 「这个部署不做简化」是正常状态，
-让调用方每轮处理一个「已知不会成功」的错误是不必要的。
+`MissingTokens::is_fatal()` 只对**否定词**与**数字**返回 true：
+这两类让摘要与原文**说反话**或**剂量失真**。程度词与专有名词的丢失是
+信息衰减，同样算「缺」，但分级不同。
 
-**原文留在 `superseded_by` 链里，不删。** 简化产出的是**新的一条记忆**，
-原文被 `mark_superseded` 指向它。这是「`Full` 永不真删」的另一半：
-连简化都不销毁它。
+**一个真实例子**（`llm_output_that_drops_negation_is_rejected_by_core_checks`）：
+
+```text
+原文：我对花生过敏，从来不吃花生酱，也不敢碰花生油
+模型吐出：对花生过敏，可以吃花生酱        ← 看起来很像摘要
+core 判：Skipped { reason: "关键信息丢失：否定词[\"不\"]" }
+记忆状态：保持 Full，一个字节都没动
+```
+
+这条测试是**整个特性最重要的一条**：它证明「模型返回了一段读起来
+合理但语义反转的文本」时，系统不会把它当事实存进去。
+
+**已知缺口（如实说）**：`key_tokens` 是**词表 + 字符类**的纯函数，
+不是 NER。它抓不到：
+
+- 「花生」这种不含后缀的食物名（`素酶醇胺酸碱林芬唑` 都不匹配）；
+- 语义改写（「花生」→「坚果」）；
+- 「布洛芬」这类不在后缀表里的药名（`芬` 在表里，所以这个其实抓得到）。
+
+这些只能靠**提示词**守住，而提示词不是硬保证。所以默认实现
+（`RuleBasedDecider` 那个位置的角色）是 `NoopSimplifier` ——
+**没有 LLM 就不压缩**，而不是用一个猜的压缩器。
+
+### 原文保留策略：选了「原地压缩 + 归档表」，为什么
+
+规格给了两条路，这里选 **(B)**：
+
+| | (A) 新记录 + `superseded_by` 链 | (B) 原地改 + `memory_originals` 归档 ← **选这个** |
+|---|---|---|
+| 原文记录 | 留在 `memories` 里，`state = Disabled` | 正文搬进 `memory_originals` |
+| 记忆 id | **变**（新记录的 id） | **不变** |
+| 行数 | 每条记忆的每个版本都占一行 | 一行 |
+| `doc_id` | 每次压缩要重嵌 + 改写 | 只需重嵌（id 不变） |
+| `recall_log` | 历史行指向已 Disabled 的旧记录，统计要跨链求和 | 连续 |
+
+**三条理由**：
+
+1. **`memory_id` 的稳定性比「记录条的完整性」更重要**。
+   `Memory.doc_id`（向量库 id）、`recall_log.memory_id`、
+   `memory_originals.memory_id`、以及人格侧的 `evidence` 都指向
+   **记忆 id**。走 (A) 的话每次压缩都要重写 `doc_id`（= 一次 embedding
+   调用），且历史 `recall_log` 行的 `memory_id` 会指向一条已停用的记录
+   —— 「这条记忆被召回了几次」从此要跨链求和才算得出来。
+
+2. **「一条原文 + 它的一串摘要」在 (A) 里长得像一堆独立记忆**。
+   `search` 是 O(n) 全表扫，而 (A) 让每个版本都成为一个扫描对象 ——
+   压缩本该**减少**库的体积，结果行数翻了倍（只是被 `state=Disabled`
+   过滤掉）。`memory_originals` 不参与检索路径（没有 content 索引），
+   所以它对召回零影响。
+
+3. **`superseded_by` 的语义会被污染**。它现在的意思是「这条结论被那条
+   更新的结论取代了」（知识演化：旧结论错了 / 过时了）。拿它表达
+   「这是同一条记忆的压缩版本」会让「这条记忆是否已被取代」这个判断
+   在检索侧产生歧义 —— 而那条判断决定它**要不要进候选集**。
+
+**代价（如实说）**：(B) 丢掉了「同一条记忆的历史版本并存」。
+两次压缩之后，`memory_originals` 里仍然是**最初那份原文**
+（`ON CONFLICT DO NOTHING` 保证不被覆盖），但「中间那代 `Summary` 的
+文本」永久丢失。这个取舍可接受：中间代的价值在于「它能被读」，
+而它被读的时刻正是被压缩的时刻。
+
+**`memory_originals` 的三个性质**：
+
+- **幂等**：`memory_id` 是主键，`ON CONFLICT DO NOTHING`；
+- **永不覆盖**：同一条原文被压两次（`Full→Summary→Kernel`）时，
+  档案里仍然是第一份；
+- **只在压缩成功后写**：压缩失败时**不归档**（一张没有对应压缩记录的
+  档案行是纯垃圾，且会让「这条记忆压过没有」变得不可判定）。
+
+### 合并规则
+
+**同 owner 有 ≥ 3 条 `Kernel` 时合并成一条。**
+
+```text
+Kernel：花生过敏（严重）
+Kernel：不吃香菜
+Kernel：喜欢甜食
+        ↓
+Kernel：饮食：花生严重过敏；不吃香菜；喜欢甜食
+```
+
+**为什么按 owner 分组，不是按内容相似度**：合并的前提是「这些记忆在讲
+同一个人的事」。把张三的「花生过敏」与李四的「不吃香菜」合进一条会让
+归属变得无法表达 —— 而归属是**权限**。权限不能靠「内容里提到了谁」推导。
+
+**分组的键是完整的 `MemoryOwner`**（含 `groups` 列表），不是只比 `user`：
+「张三私聊」与「张三在 A 群」的可见范围不同，合并会让范围悄悄改变。
+这条由 `group_by_owner_treats_different_group_sets_as_different` 钉住。
+
+**合并也走 LLM**（`MemorySimplifier::merge`），但**标准比压缩更严**：
+
+| | 压缩 | 合并 |
+|---|---|---|
+| 目的 | **丢**信息（保留关键） | **组织**信息（一条都不丢） |
+| 校验 | 比例 ≤ 80% + token 检查 | 每条 Kernel 的 token **全部**要在新文本里 |
+| 长度上限 | 原文的 80% | 各条之和 + 每条 2 字（分隔符与前缀的预算） |
+
+**合并后旧记录被删**（不是 `Disabled`）—— 这是全库**唯一**一个不等
+120 天就物理删除的地方。理由：合并结果**逐字包含**了每一条的关键信息
+（已经校验过），留下的那几条是纯重复。这条路径**不碰 `Full`**
+（`should_merge` 要求全部是 `Kernel`），所以「原文永不真删」不受影响。
+
+一次合并只取前 `merge_threshold`（3）条 —— 一次吞 20 条会让结果变成
+一锅粥，而「每条事实都在」的校验几乎必然失败。
+
+### 调度：独立定时器，不是 cron job
+
+规格给了两条路，这里选**独立定时器**（`crates/jarvis/src/compress_cron.rs`）。
+
+**三条理由**：
+
+1. **cron 的调度单位是「日历」，「空闲」不是日历事件**。
+   `cron::Schedule` 的全部能力是「每天 9 点 / 每 30 分钟 / 每周一」。
+   而压缩要的条件是「**现在没人在用**」—— 与几点钟无关。把空闲检测
+   塞进 cron 的 `prompt` 里意味着：任务「跑了」但什么都没做（统计失真）、
+   空闲窗口落在两次 tick 之间被浪费、每轮都打日志。
+
+2. **cron job 的执行语义是「把 prompt 交给决策部」**。一个内置 cron job
+   会走 `handle_turn` —— 一次 LLM 对话（模型可能决定「不需要压缩」）、
+   一个独立会话（会写 `recall_log`）、一次完整编排（人格/工具表/召回）。
+   而压缩要的只是「调 N 次 `simplify`」。
+
+3. **cron job 是用户可见、可编辑的**。用户能在 `/v1/cron` 里删掉任何任务。
+   删掉「记忆压缩」不会报错，只会让库慢慢涨 —— 那是**静默失效**。
+   独立定时器由 `[memory.compress] enabled` 控制，删不掉。
+
+**空闲检测（三个可观测信号，与 `IdleGate` 同一套）**：
+
+```text
+空闲 = active_turns == 0
+      AND 最近 N 分钟无新请求（默认 5 分钟）
+      AND（可选）适配器空闲时长 > 阈值（默认 10 分钟）
+```
+
+「凌晨 3 点跑」看起来自然，但深夜也可能有人在用 —— 那是**假设**而不是
+**观测**。三个条件都偏向「不动」：误判的代价只是压缩晚一小时跑。
+
+信号由入口写（`run_turn` 开始时与结束时各一次）。**结束时也要写**：
+一轮可能跑几分钟，只在开始时写会让压缩在它跑到一半时「看到静默够了」。
+
+**三层幂等**（`apply_decay` 的教训）：
+
+| 层 | 机制 | 挡住什么 |
+|---|---|---|
+| 1 | `compression_gate` 探测（忙 / 间隔 / 正在跑） | 绝大多数不该跑的时刻 |
+| 2 | `CompressionGuard::try_begin` 拿票（原子 CAS） | 「探测通过但两个 tick 同时进来」的竞态 |
+| 3 | 数据层（压过的记录 `resolution` 变了） | 前两层都漏掉时的重复处理 |
+
+第 2 层的票是 **RAII**（drop 时清 `running`）：`begin()` 之后忘了 `end()`
+会让压缩**永久卡死**，而那种故障在日志里只表现为「压缩不再跑了」。
+`compression_guard_releases_on_panic` 钉住了「panic 也释放」。
+
+**热重载**：循环里每轮读一次 `[memory.compress] enabled`。页面上关掉
+立刻生效（循环不退出 —— 退出了就再也开不回来）。
+
+**默认关闭**（`[memory.compress] enabled = false`）。压缩要调 LLM ——
+那是**成本**与**延迟**，不该由升级动作替用户决定。关闭时：不起定时器、
+不调 LLM、`resolution` 全保持 `Full`、没有一条记忆会被删 ——
+**行为与改造前逐字一致**。
+
+### 配置
+
+```toml
+[memory.compress]
+enabled = false                 # 默认关
+batch_size = 20                 # 单轮最多处理多少条
+max_ratio = 0.8                 # 压缩结果最多占原文的比例
+check_key_tokens = true         # 关键信息检查（关掉 = 放弃「否定词不丢」）
+merge_threshold = 3             # 攒够几条 Kernel 才合并
+summary_after_idle_days = 60    # Full → Summary 的空闲门槛
+kernel_after_idle_days = 120    # Summary → Kernel 的空闲门槛
+min_interval_hours = 1.0        # 两轮压缩的最小间隔
+```
+
+### 压缩链的代价（如实说）
+
+**LLM 延迟与成本**：
+- 一次压缩 = 一次 LLM 往返（几百毫秒）。`batch_size = 20` 时一轮
+  ≈ 几秒到十几秒 —— 只在空闲窗口里跑，所以对话看不到这个延迟。
+- 成本是「每条候选记忆一次请求」。一个万级库、全部 `Full` 且全部空闲
+  60 天以上时，首轮会花 20 条 × 每条约 300 字 ≈ 6000 字输入。
+  这个数字与 `batch_size` 成正比。
+- 用**主对话的 LLM 客户端**，所以压缩会占主模型的额度。
+  真要省的话该配一个便宜模型 —— 那是「加一个新配置节」的事。
+
+**压缩本身可能出错**：三层防线，但**不是零风险**：
+1. 提示词（硬约束）—— 不是硬保证，模型可以违反；
+2. `compression_is_sane`（比例 + token 检查）—— 抓得住「丢否定词」，
+   抓不住「语义改写」（花生→坚果）；
+3. 人看 —— `memory_originals` 里的原文永远可回溯。
+
+**最坏情况**：一条摘要通过了所有检查但语义有微妙的偏移。
+后果是模型基于它做出略微错误的判断 —— 而不是「记忆被删了」
+（原文在档案里）或「记忆变成垃圾」（垃圾会被比例/token 检查拦住）。
+
+**`recall_log` 的连带影响**：压缩不删记录，所以 `recall_log` 的行
+继续有效（`memory_id` 不变）。但合并**会**删 Kernel —— 那些 Kernel 的
+`recall_log` 行成为孤儿。它们不影响正确性（没有任何查询按已删 id 取值），
+但 `prune_recall_log` 之外的清理是部署的事。
 
 ---
 
@@ -885,8 +1183,22 @@ pub trait MemorySimplifier: Send + Sync {
 | 无 origin 时渲染字节相同 | 少一个 `if` 分支就少一行 | `render_without_origin_is_byte_identical_to_legacy` |
 | 非 Active 默认不进结果 | `rank_memories` 的 `include_inactive` 分支；老数据全是 `Active`，该分支恒不触发 | `lifecycle_state_filters_recall` |
 
-`owner_none_is_byte_identical_to_legacy` 与
-`v1_migration_preserves_visibility_behavior` 是最重要的两条：
+v3 追加：
+
+| 要求 | 保证方式 | 测试 |
+|---|---|---|
+| v2 库升级后老数据全 `Full` | 列默认值 `'full'`（SQLite 按 schema 默认值回答老行，不重写页面） | `migrates_v2_to_v3_landing_every_legacy_row_on_full` |
+| 迁移**不改坏**其他字段 | 迁移只做 `ADD COLUMN` + `CREATE TABLE/INDEX IF NOT EXISTS`，没有任何 `UPDATE` | 同上（逐字段断言 owner / state） |
+| v3 迁移幂等 | `has_column` + `IF NOT EXISTS` | `v3_migration_is_idempotent`（五次重开）/ `v3_migration_step_is_rerunnable_in_isolation` |
+| 不设 `resolution` 时**检索行为**逐字一致 | 七组查询在「v2 迁上来的数据」与「不调 `with_resolution` 的新数据」上对比精确 id 序列 | `v3_migration_preserves_recall_behavior` |
+| `Full` 的一批行为不变（不可删） | 四态 × 六档时间的 24 种组合，全部断言不可删 | `legacy_full_records_are_never_deletable` |
+| 两个后端对 `resolution` / 归档**答案相同** | 契约测试 | `resolution_roundtrips_and_degrades_to_full`（经 `sqlite_passes_contract` / `in_memory_passes_contract`） |
+| 未知 / NULL 分辨率降级成 `Full`（保守侧） | `row_to_memory` 的兜底 + 列默认值 | `unknown_resolution_degrades_to_full` |
+| 压缩默认关闭 → 零足迹 | `[memory.compress] enabled = false` 时装配期不构造压缩器、入口不起定时器 | `disabled_flag_makes_tick_a_noop` + `Compressor::spawn` 的 `None` 分支 |
+
+`owner_none_is_byte_identical_to_legacy`、
+`v1_migration_preserves_visibility_behavior` 与
+`v3_migration_preserves_recall_behavior` 是最重要的三条：
 它们不比对代码，比对**结果** —— 七组不同形态的查询（过滤、软删除、
 空关键词、翻页、类型过滤、各归属分支、含非活跃）各断言一次
 **精确的 id 序列**。
@@ -921,6 +1233,23 @@ pub trait MemorySimplifier: Send + Sync {
 2. 「被 omit 的不在上下文里」由 `omitted_memory_is_not_in_context` 钉住，
    它必须仍然绿
 3. 动 fail_mode 语义时同步改 `FailMode::on_failure` —— 那是唯一映射点
+
+改压缩链时：
+
+1. **「`Full` 永不真删」只有一个实现点**：`resolution_of` 与
+   `LifecycleConfig::allows_physical_delete`。别在别处加第二个
+   `if resolution == Full` 判断 —— 漏改一处就是一次不可逆的删除。
+2. 提示词改动要同时改 `SUMMARY_SYSTEM_PROMPT` 里的
+   「四类不能丢」清单，并且**跑 `sane_rejects_summary_that_dropped_the_negation`**
+   —— 它是「丢否定词会被拒」的唯一保证。
+3. 调 `max_ratio` / `check_key_tokens` 之前先读
+   `token_check_can_be_disabled_but_that_is_a_conscious_tradeoff`：
+   关掉检查是**有后果的**，那条测试把这个后果钉住了。
+4. 改 `CompressionGuard` 时保持 RAII 形态 —— `begin()` / `end()` 分离会
+   引入「忘了 end 就永久卡死」的故障模式（
+   `compression_guard_releases_on_panic` 守着这一条）。
+5. 合并路径**不许碰 `Full`**：`should_merge` 要求全部是 `Kernel`。
+   放宽这一条会让一条原文被当成合并素材删掉。
 
 ---
 
@@ -966,4 +1295,11 @@ pub trait MemorySimplifier: Send + Sync {
 增长速度是「每次召回 × 命中条数」。`prune_recall_log(before_ms)`
 清旧行，但**谁调它、多久调一次**是部署的事 —— 没人调的话它会长到
 比记忆表大一个量级。生命周期只需要最近 90 天的数据。
+
+### 压缩链自己的代价
+
+见 [9.5 节的「压缩链的代价」](#压缩链的代价如实说)：LLM 延迟与成本、
+「压缩本身可能出错」的三层防线与最坏情况、以及 `memory_originals`
+里正文的磁盘占用（它永不收缩 —— 归档的原文没有删除路径，
+因为删它就等于删原文）。
 

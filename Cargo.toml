@@ -45,6 +45,10 @@ chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
 # `bytes_stream()` 的 `StreamExt::next()`。
 futures-util = "0.3"
+# `async fn` 在 trait 里（`MemorySimplifier` / `MemoryAccess`）需要 dyn 兼容。
+# 提到 workspace 级是因为 jarvis-core 的 `store::life` 也要用它 ——
+# 「简化走 trait」这条约束要求 core 能声明一个 async trait 而不拉起 LLM 客户端。
+async-trait = "0.1"
 sha2 = "0.10"
 
 [profile.release]

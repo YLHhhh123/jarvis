@@ -864,6 +864,7 @@ dependencies = [
 name = "jarvis-core"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "jarvis-cvec",
  "jarvis-proto",
@@ -891,6 +892,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "jarvis-proto",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror",

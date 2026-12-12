@@ -143,6 +143,21 @@ pub struct Assembled {
     /// `SqliteKbBackend` 内部是 `Mutex<Connection>`，开两份指向同一个
     /// `.db` 会让上传偶发 `database is locked`（SQLite 的写锁跨连接）。
     pub kb: crate::kb_state::KbState,
+    /// 记忆压缩器。`None` = 未启用（`[memory.compress] enabled = false`，
+    /// 或没有 LLM 客户端所以压不了）。
+    ///
+    /// # 为什么是 `Option` 而不是「总是给一个 NoopSimplifier」
+    ///
+    /// 与 `team` 同一条理由：一个「配了但什么都不做」的压缩器会在
+    /// 日志里留下「定时器已启动、每轮无改动」的噪音，而它其实
+    /// 一次都不会成功（没有 LLM）。`None` 让类型说出真相。
+    pub compressor: Option<Arc<crate::compress_cron::Compressor>>,
+    /// 压缩器的运行状态（空闲信号 + 闸门 + 最近报告）。
+    ///
+    /// 即使 `compressor` 是 `None` 也带出来一份：入口要往里写
+    /// 「最近请求时间」与「活跃轮数」，而那两个信号在**不压缩**时
+    /// 也该被记录（运维面板的 `/v1/health` 会展示它们）。
+    pub compressor_state: Arc<crate::compress_cron::CompressorState>,
 }
 
 /// 执行部的启动计划：**参数生成与复核共用这一份**。
@@ -1227,6 +1242,63 @@ async fn assemble_inner(
     );
 
 
+    // 6.3) 记忆压缩（`[memory.compress]`）。
+    //
+    // # 为什么这里**只**构造，不起定时器
+    //
+    // 与 `cron_slot` 同一个理由的反面：定时器必须在入口拿到
+    // 「本进程的 BrainHandle」之后才能起（它要写空闲信号），
+    // 而装配发生在 handle 之前。
+    //
+    // 所以装配期只负责「把后端与简化器拼起来」，
+    // `Compressor::spawn` 由入口调（见 `ingress::run_all_with`）。
+    //
+    // # 没有 LLM 时不构造
+    //
+    // `[llm] isolate = true` 时进程内没有 `LlmClient`，压缩就压不了。
+    // 那时给 `None` 而不是「给一个必定返回原文的 NoopSimplifier」——
+    // 后者会起一个每轮都跑、每轮都失败的定时器（因为原文不够短，
+    // 全被 `compression_is_sane` 拒），日志里全是 warn。
+    let compress_cfg = cfg.memory.compress.to_config();
+    let compressor_state = Arc::new(crate::compress_cron::CompressorState::new());
+    let compressor = if !cfg.memory.compress.enabled {
+        tracing::debug!("[memory] 压缩未启用（[memory.compress] enabled = false）");
+        None
+    } else if let Some(llm) = &llm {
+        // 注意：这里用的是**主对话**的那个客户端。
+        //
+        // # 为什么不给它单独配一个模型
+        //
+        // 压缩是低频后台任务，为它单独配一套 endpoint/key 会让
+        // 「换个模型」这件事变成两处要改。而主客户端已经在热重载的
+        // 覆盖范围内（`[llm] model` 是 hot 字段），所以换模型时
+        // 压缩也跟着换 —— 那是想要的效果。
+        //
+        // 代价：压缩会用掉主模型的额度。真要在意的话该配一个便宜模型，
+        // 而那是「加一个新配置节」的事，不是这里该顺手做的。
+        let simplifier: Arc<dyn jarvis_core::store::life::MemorySimplifier> =
+            Arc::new(jarvis_brain::memory::LlmMemorySimplifier::from_client(
+                llm.clone(),
+            ));
+        tracing::info!(
+            batch_size = compress_cfg.batch_size,
+            merge_threshold = compress_cfg.merge_threshold,
+            "记忆压缩已装配（定时器由入口启动）"
+        );
+        Some(Arc::new(crate::compress_cron::Compressor::new(
+            store.clone() as Arc<dyn crate::compress_cron::ArchivableBackend>,
+            simplifier,
+            compress_cfg,
+            compressor_state.clone(),
+        )))
+    } else {
+        tracing::warn!(
+            "[memory.compress] 已启用但进程内没有 LlmClient（[llm] isolate = true），\
+             压缩链不装配"
+        );
+        None
+    };
+
     Ok(Assembled {
         switches,
         plugins: plugin_registry,
@@ -1263,6 +1335,8 @@ async fn assemble_inner(
         team_summary,
         cron_slot,
         kb,
+        compressor,
+        compressor_state,
     })
 }
 

@@ -213,6 +213,14 @@ impl ExecServer {
         self.tx.clone()
     }
 
+    /// 收一条出站帧。**集成测试用**（`tests/` 里的外部 crate 拿不到私有字段）。
+    ///
+    /// 返回 `None` 表示出站通道已关闭（执行部这边没有写端了）。
+    /// 生产代码不该用它 —— 正常路径是 `serve()` 自己排空通道。
+    pub async fn recv_frame(&mut self) -> Option<Frame> {
+        self.rx.recv().await
+    }
+
     /// 跑 stdio 循环。
     pub async fn serve<R, W>(&mut self, stdin: R, mut stdout: W) -> Result<()>
     where
@@ -371,6 +379,17 @@ impl ExecServer {
             Frame::Hello(h) => self.on_hello(h),
             Frame::Task(t) => self.on_task(t),
             Frame::Cancel(c) => self.on_cancel(c),
+            // 平台动作：宿主是发起方，执行部是执行方。
+            //
+            // # 为什么 spawn 出去
+            //
+            // 适配器调用是一次真实网络请求（可能几十毫秒，也可能 15 秒超时）。
+            // 在 dispatch 里 await 它会堵住读循环 —— 那正是本模块开头那条
+            // 「serve 永不被单个任务阻塞」的铁律，`Task` 也是这么处理的。
+            Frame::PlatformCall(c) => self.on_platform_call(c),
+            // 适配器表的下游副本：决策部收 HTTP 报到，推给这里。
+            Frame::AdapterUpsert(u) => self.on_adapter_upsert(u),
+            Frame::AdapterRemove(r) => self.on_adapter_remove(r),
             Frame::Answer(_) => {
                 // 本版本执行部不发 Ask，因此 Answer 属于无效帧；记录但不打断会话。
                 self.reply(Frame::Log(LogLine {
@@ -390,6 +409,119 @@ impl ExecServer {
                 Ok(())
             }
         }
+    }
+
+    /// 记一条适配器上线 / 心跳。
+    ///
+    /// # 为什么不需要握手前置
+    ///
+    /// 推送发生在决策部启动时的装配阶段，那时它可能还没给执行部发 Hello。
+    /// 拒掉它会让「适配器表永远是空的」，而症状是「动作选路失败」——
+    /// 离真实原因很远。这条帧只是簿记，不执行任何外部动作。
+    fn on_adapter_upsert(&mut self, upsert: jarvis_proto::AdapterUpsert) -> Result<()> {
+        // adapter 后端没装配时也要回一条明确的 ok:false —— 静默会让决策部
+        // 以为推送成功，而动作会全部失败。
+        let Some(adapter) = self
+            .registry
+            .get("adapter")
+            .as_deref()
+            .and_then(|b| b.as_adapter())
+            .map(|a| a.table_handle())
+        else {
+            self.reply(Frame::AdapterUpsertOk(jarvis_proto::AdapterUpsertOk {
+                id: upsert.id,
+                known: 0,
+            }));
+            tracing::warn!("收到适配器推送，但执行部没有装配 adapter 后端");
+            return Ok(());
+        };
+
+        let endpoint = crate::builtin::adapter::AdapterEndpoint::new(
+            upsert.id.clone(),
+            upsert.platform.clone(),
+            upsert.base_url.clone(),
+        )
+        .with_actions(upsert.actions.iter().cloned());
+        let saved = adapter.register(endpoint);
+        tracing::info!(
+            adapter = %saved.id,
+            platform = %saved.platform,
+            actions = saved.actions.len(),
+            "适配器已在执行部登记"
+        );
+
+        self.reply(Frame::AdapterUpsertOk(jarvis_proto::AdapterUpsertOk {
+            id: saved.id,
+            known: adapter.len(),
+        }));
+        Ok(())
+    }
+
+    /// 适配器下线。
+    fn on_adapter_remove(&mut self, remove: jarvis_proto::AdapterRemove) -> Result<()> {
+        if let Some(adapter) = self
+            .registry
+            .get("adapter")
+            .as_deref()
+            .and_then(|b| b.as_adapter())
+            .map(|a| a.table_handle())
+        {
+            let removed = adapter.unregister(&remove.id);
+            tracing::info!(adapter = %remove.id, removed, "适配器已从执行部移除");
+            self.reply(Frame::AdapterUpsertOk(jarvis_proto::AdapterUpsertOk {
+                id: remove.id,
+                known: adapter.len(),
+            }));
+        }
+        Ok(())
+    }
+
+    /// 处理一次平台动作调用。
+    ///
+    /// # 与 `on_task` 的三处不同
+    ///
+    /// 1. **不需要握手前置**？—— 需要，同样检查。平台动作会真的发消息出去，
+    ///    未握手就执行等于「一个不知道对面是谁的进程在发消息」。
+    /// 2. **不需要压进 `ProcessTable`**：动作不是任务，它没有 pid、不需要
+    ///    取消（HTTP 请求取消的语义是「不再等」，收益为零），也不会跑几分钟。
+    ///    压进去只会让 `max_concurrent` 被这些短请求占满。
+    /// 3. **失败不变成 `ProtoError`**：动作失败是业务结果，回
+    ///    `PlatformResult{ok:false}`。回 `ProtoError` 会让宿主的等待表
+    ///    等到超时，报出与真实原因无关的错。
+    fn on_platform_call(&mut self, call: jarvis_proto::PlatformCallRequest) -> Result<()> {
+        let request_id = call.request_id.clone();
+        if !self.handshaked {
+            self.reply(Frame::PlatformResult(jarvis_proto::PlatformResultFrame {
+                request_id,
+                ok: false,
+                result: serde_json::Value::Null,
+                error: "未握手：执行部还没完成 Hello/Ready 往返".into(),
+            }));
+            return Ok(());
+        }
+
+        let backend = self.registry.get("adapter");
+        let tx = self.tx.clone();
+
+        tokio::spawn(async move {
+            let frame = match backend.as_deref().and_then(|b| b.as_adapter()) {
+                Some(a) => Frame::PlatformResult(a.call_action(&call).await),
+                None => Frame::PlatformResult(jarvis_proto::PlatformResultFrame {
+                    request_id: call.request_id.clone(),
+                    ok: false,
+                    result: serde_json::Value::Null,
+                    error: "执行部没有装配 adapter 后端（平台能力未启用）".into(),
+                }),
+            };
+            // 通道繁忙时丢弃会**让宿主等到超时**，所以这里用 `send` 等一会
+            // （`try_send` 在容量 512 的通道上几乎不会满；真满了说明出站
+            // 已经严重积压，等几十毫秒比丢帧好）。
+            if let Err(e) = tx.send(frame).await {
+                tracing::warn!(error = %e, "回平台动作结果失败（通道已关闭）");
+            }
+        });
+
+        Ok(())
     }
 
     fn reply(&self, frame: Frame) {
@@ -1105,6 +1237,346 @@ mod tests {
         let text = String::from_utf8_lossy(&output);
         assert!(text.contains("\"type\":\"ready\""), "输出：{text}");
     }
+
+    // ------------------------------------------------------------------
+    // 平台动作帧（`Frame::PlatformCall`）
+    // ------------------------------------------------------------------
+
+    /// 造一个带 adapter 后端的服务器。发送器可注入，于是断言不碰网络。
+    fn server_with_adapter(
+        table: Arc<crate::builtin::adapter::AdapterRouteTable>,
+        sender: Arc<dyn crate::builtin::adapter::ActionSender>,
+    ) -> ExecServer {
+        let registry = Arc::new(BackendRegistry::new());
+        let backend = crate::builtin::adapter::AdapterBackend::new(table).with_client(
+            crate::builtin::adapter::AdapterClient::new().with_sender(sender),
+        );
+        registry.register(Arc::new(backend));
+        ExecServer::from_registry(registry, Arc::new(ProcessTable::new(4)))
+    }
+
+    /// 记录调用的发送器。
+    #[derive(Debug)]
+    struct SpySender {
+        seen: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    impl SpySender {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::builtin::adapter::ActionSender for SpySender {
+        async fn post(
+            &self,
+            url: &str,
+            payload: &serde_json::Value,
+            _t: Duration,
+        ) -> std::result::Result<
+            crate::builtin::adapter::RawResponse,
+            crate::builtin::adapter::ClientError,
+        > {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((url.to_string(), payload.clone()));
+            Ok(crate::builtin::adapter::RawResponse {
+                status: 200,
+                body: r#"{"ok":true,"result":{"message_id":99}}"#.into(),
+            })
+        }
+    }
+
+    fn qq_table() -> Arc<crate::builtin::adapter::AdapterRouteTable> {
+        let t = Arc::new(crate::builtin::adapter::AdapterRouteTable::new());
+        t.register(
+            crate::builtin::adapter::AdapterEndpoint::new(
+                "qq-main",
+                "qq",
+                "http://127.0.0.1:8123",
+            )
+            .with_actions(["message.send_text", "session.context"]),
+        );
+        t
+    }
+
+    fn hello() -> Frame {
+        Frame::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            brain_version: "test".into(),
+            report_level: jarvis_proto::ReportLevel::Stages,
+        })
+    }
+
+    /// **端到端：PlatformCall → 适配器 → PlatformResult。**
+    ///
+    /// 这条守的是整条链：帧分发（不能回 Error）、选路（按 session_id 的
+    /// 平台前缀）、调用（URL 与 body 正确）、结果组装（request_id 必须
+    /// 原样带回来 —— 宿主靠它配对）。
+    #[tokio::test]
+    async fn platform_call_reaches_adapter_and_returns_result() {
+        let spy = SpySender::new();
+        let mut s = server_with_adapter(qq_table(), spy.clone());
+        s.dispatch(hello()).unwrap();
+        let _ = s.rx.try_recv().expect("应有 Ready");
+
+        s.dispatch(Frame::PlatformCall(jarvis_proto::PlatformCallRequest {
+            request_id: "p-1".into(),
+            action: "message.send_text".into(),
+            session_id: "qq:group:123".into(),
+            params: serde_json::json!({"chat_id": "123", "text": "你好"}),
+        }))
+        .unwrap();
+
+        // 结果由 spawn 出去的任务回填，等一小会。
+        let frame = tokio::time::timeout(Duration::from_secs(5), s.rx.recv())
+            .await
+            .expect("应当在 5s 内收到 PlatformResult")
+            .expect("通道不该关闭");
+
+        match frame {
+            Frame::PlatformResult(r) => {
+                assert!(r.ok, "{}", r.error);
+                assert_eq!(r.request_id, "p-1", "request_id 必须原样带回");
+                assert_eq!(r.result["message_id"], 99);
+            }
+            other => panic!("期望 PlatformResult，实际 {other:?}"),
+        }
+
+        let seen = spy.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].0, "http://127.0.0.1:8123/v1/adapter/qq-main/action",
+            "必须打到声明支持该动作的适配器"
+        );
+        assert_eq!(seen[0].1["action"], "message.send_text");
+        assert_eq!(seen[0].1["params"]["text"], "你好");
+    }
+
+    /// **没装配 adapter 后端时必须明确报错**，不能静默成功。
+    #[tokio::test]
+    async fn platform_call_without_adapter_backend_reports_error() {
+        let mut s = server(); // 只有 local
+        s.dispatch(hello()).unwrap();
+        let _ = s.rx.try_recv();
+
+        s.dispatch(Frame::PlatformCall(jarvis_proto::PlatformCallRequest {
+            request_id: "p-2".into(),
+            action: "message.send_text".into(),
+            session_id: "qq:group:1".into(),
+            params: serde_json::json!({}),
+        }))
+        .unwrap();
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), s.rx.recv())
+            .await
+            .expect("应当有回帧")
+            .expect("通道不该关闭");
+        match frame {
+            Frame::PlatformResult(r) => {
+                assert!(!r.ok);
+                assert!(r.error.contains("adapter"), "{}", r.error);
+            }
+            other => panic!("期望 PlatformResult，实际 {other:?}"),
+        }
+    }
+
+    /// 未握手就不许发动作：那是「一个不知道对面是谁的进程在发消息」。
+    #[tokio::test]
+    async fn platform_call_before_hello_is_rejected() {
+        let spy = SpySender::new();
+        let mut s = server_with_adapter(qq_table(), spy.clone());
+
+        s.dispatch(Frame::PlatformCall(jarvis_proto::PlatformCallRequest {
+            request_id: "p-3".into(),
+            action: "message.send_text".into(),
+            session_id: "qq:group:1".into(),
+            params: serde_json::json!({"text": "hi"}),
+        }))
+        .unwrap();
+
+        let frame = s.rx.try_recv().expect("应有回帧");
+        match frame {
+            Frame::PlatformResult(r) => {
+                assert!(!r.ok);
+                assert!(r.error.contains("未握手"), "{}", r.error);
+            }
+            other => panic!("期望 PlatformResult，实际 {other:?}"),
+        }
+        assert!(
+            spy.seen.lock().unwrap().is_empty(),
+            "未握手时一帧都不该发出去"
+        );
+    }
+
+    /// 选路失败（会话没有平台前缀）→ ok=false 且原因可读。
+    #[tokio::test]
+    async fn platform_call_without_platform_prefix_reports_route_error() {
+        let mut s = server_with_adapter(qq_table(), SpySender::new());
+        s.dispatch(hello()).unwrap();
+        let _ = s.rx.try_recv();
+
+        s.dispatch(Frame::PlatformCall(jarvis_proto::PlatformCallRequest {
+            request_id: "p-4".into(),
+            action: "message.send_text".into(),
+            session_id: String::new(),
+            params: serde_json::json!({"text": "hi"}),
+        }))
+        .unwrap();
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), s.rx.recv())
+            .await
+            .expect("应当有回帧")
+            .expect("通道不该关闭");
+        match frame {
+            Frame::PlatformResult(r) => {
+                assert!(!r.ok);
+                assert!(r.error.contains("平台前缀"), "{}", r.error);
+            }
+            other => panic!("期望 PlatformResult，实际 {other:?}"),
+        }
+    }
+
+    /// 平台动作**不该**占进程表：它没有 pid、不需要取消。
+    ///
+    /// 判据：发完一条动作后 `table.len()` 仍是 0。
+    #[tokio::test]
+    async fn platform_call_does_not_enter_process_table() {
+        let mut s = server_with_adapter(qq_table(), SpySender::new());
+        s.dispatch(hello()).unwrap();
+        let _ = s.rx.try_recv();
+        let before = s.table.len();
+
+        s.dispatch(Frame::PlatformCall(jarvis_proto::PlatformCallRequest {
+            request_id: "p-5".into(),
+            action: "message.send_text".into(),
+            session_id: "qq:group:1".into(),
+            params: serde_json::json!({"text": "hi"}),
+        }))
+        .unwrap();
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), s.rx.recv()).await;
+        assert_eq!(s.table.len(), before, "动作不该被记进任务表");
+    }
+
+    // ------------------------------------------------------------------
+    // 适配器上线 / 下线（决策部推送的下游副本）
+    // ------------------------------------------------------------------
+
+    /// 推送一条适配器之后，`PlatformCall` 就能选到它。
+    ///
+    /// 这条是「决策部 → 执行部」那条推送链的核心断言：没有它，适配器就
+    /// 只在内核里「在线」，而执行部永远选不到 —— 症状是动作报「没有在线
+    /// 适配器」，而界面显示一切正常。
+    #[tokio::test]
+    async fn adapter_upsert_makes_action_routable() {
+        let spy = SpySender::new();
+        let table = Arc::new(crate::builtin::adapter::AdapterRouteTable::new());
+        let mut s = server_with_adapter(Arc::clone(&table), spy.clone());
+        s.dispatch(hello()).unwrap();
+        let _ = s.rx.try_recv();
+
+        s.dispatch(Frame::AdapterUpsert(jarvis_proto::AdapterUpsert {
+            id: "qq-main".into(),
+            platform: "qq".into(),
+            base_url: "http://127.0.0.1:8123".into(),
+            actions: vec!["message.send_text".into()],
+        }))
+        .unwrap();
+
+        let ack = s.rx.try_recv().expect("应有 AdapterUpsertOk");
+        match ack {
+            Frame::AdapterUpsertOk(ok) => {
+                assert_eq!(ok.id, "qq-main");
+                assert_eq!(ok.known, 1, "执行部表里应当有一条");
+            }
+            other => panic!("期望 AdapterUpsertOk，实际 {other:?}"),
+        }
+
+        // 现在动作能选到它
+        s.dispatch(Frame::PlatformCall(jarvis_proto::PlatformCallRequest {
+            request_id: "p-9".into(),
+            action: "message.send_text".into(),
+            session_id: "qq:group:1".into(),
+            params: serde_json::json!({"chat_id": "1", "text": "hi"}),
+        }))
+        .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), s.rx.recv())
+            .await
+            .expect("应有回帧")
+            .expect("通道不该关闭");
+        match frame {
+            Frame::PlatformResult(r) => assert!(r.ok, "{}", r.error),
+            other => panic!("期望 PlatformResult，实际 {other:?}"),
+        }
+    }
+
+    /// 下线之后再选路必须失败（不是「还能用旧地址」）。
+    #[tokio::test]
+    async fn adapter_remove_stops_routing() {
+        let table = Arc::new(crate::builtin::adapter::AdapterRouteTable::new());
+        let mut s = server_with_adapter(Arc::clone(&table), SpySender::new());
+        s.dispatch(hello()).unwrap();
+        let _ = s.rx.try_recv();
+
+        s.dispatch(Frame::AdapterUpsert(jarvis_proto::AdapterUpsert {
+            id: "qq-main".into(),
+            platform: "qq".into(),
+            base_url: "http://127.0.0.1:8123".into(),
+            actions: vec!["message.send_text".into()],
+        }))
+        .unwrap();
+        let _ = s.rx.try_recv();
+
+        s.dispatch(Frame::AdapterRemove(jarvis_proto::AdapterRemove {
+            id: "qq-main".into(),
+        }))
+        .unwrap();
+        match s.rx.try_recv().expect("应有确认") {
+            Frame::AdapterUpsertOk(ok) => assert_eq!(ok.known, 0),
+            other => panic!("期望 AdapterUpsertOk，实际 {other:?}"),
+        }
+        assert!(table.is_empty());
+    }
+
+    /// 老适配器（不带 actions）登记之后**依旧不可被选中** —— 向后兼容。
+    #[tokio::test]
+    async fn adapter_upsert_without_actions_is_not_routable() {
+        let table = Arc::new(crate::builtin::adapter::AdapterRouteTable::new());
+        let mut s = server_with_adapter(Arc::clone(&table), SpySender::new());
+        s.dispatch(hello()).unwrap();
+        let _ = s.rx.try_recv();
+
+        s.dispatch(Frame::AdapterUpsert(jarvis_proto::AdapterUpsert {
+            id: "legacy".into(),
+            platform: "qq".into(),
+            base_url: "http://127.0.0.1:9000".into(),
+            actions: vec![],
+        }))
+        .unwrap();
+        let _ = s.rx.try_recv();
+
+        s.dispatch(Frame::PlatformCall(jarvis_proto::PlatformCallRequest {
+            request_id: "p-10".into(),
+            action: "message.send_text".into(),
+            session_id: "qq:group:1".into(),
+            params: serde_json::json!({"chat_id": "1", "text": "hi"}),
+        }))
+        .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), s.rx.recv())
+            .await
+            .expect("应有回帧")
+            .expect("通道不该关闭");
+        match frame {
+            Frame::PlatformResult(r) => {
+                assert!(!r.ok, "没有声明动作的适配器不该被选中");
+                assert!(r.error.contains("message.send_text"), "{}", r.error);
+            }
+            other => panic!("期望 PlatformResult，实际 {other:?}"),
+        }
+    }
 }
-
-

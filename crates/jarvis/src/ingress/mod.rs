@@ -719,11 +719,47 @@ pub async fn run_all_with(
         None
     };
 
+    // 记忆压缩定时器。
+    //
+    // # 为什么与 cron 分开起
+    //
+    // 调度单位不同：cron 是「日历」（每天 9 点 / 每 30 分钟），
+    // 压缩是「空闲」（active_turns == 0 且静默 N 分钟）。两者没有共同的
+    // 触发条件，硬塞进 cron 会让「任务跑了但什么都没做」变成常态
+    // —— 见 `compress_cron` 的模块文档。
+    //
+    // # 为什么把「最近请求时间」的写入点放在这里而不是别处
+    //
+    // 压缩的空闲判据要的是**请求**的到达时间。本函数的两个入口
+    // （HTTP / REPL）是唯一的请求来源，所以信号必须由它们写。
+    // 让压缩器自己去读会话表会引入一个错误假设：会话表每 5 分钟被
+    // 清理一次，于是「表为空」既可能是「没人用」也可能是「刚被清了」。
+    //
+    // # 关闭时零足迹
+    //
+    // `compressor` 是 `None`（`[memory.compress] enabled = false` 或
+    // 没有 LlmClient 时装配期就不构造），这里于是什么都不做。
+    let compressor_task = match brain.deps().compressor.clone() {
+        Some(c) => {
+            // 热重载：每轮读一次配置，页面上关掉立刻生效（循环不退出）。
+            let handle_for_cfg = brain.clone();
+            let is_enabled = move || handle_for_cfg.state().config().memory.compress.enabled;
+            c.spawn(true, is_enabled)
+        }
+        None => {
+            tracing::debug!("[memory] 压缩定时器未启动（未装配压缩器）");
+            None
+        }
+    };
+
     let result = serve_first(ingresses, brain.clone()).await;
 
     reaper.abort();
     adapter_reaper.abort();
     if let Some(c) = cron_scheduler {
+        c.abort();
+    }
+    if let Some(c) = compressor_task {
         c.abort();
     }
     brain.shutdown().await;
@@ -1298,6 +1334,8 @@ mod tests {
             plugin_health: crate::plugin_health::PluginHealthState::in_process(),
             cron_slot: crate::cron::CronSlot::new(),
             kb: crate::kb_state::KbState::Disabled,
+            compressor: None,
+            compressor_state: std::sync::Arc::new(crate::compress_cron::CompressorState::new()),
         })
     }
 }

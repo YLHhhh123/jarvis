@@ -77,6 +77,15 @@ pub struct StdioExecutor {
     channels: Arc<RwLock<HashMap<String, broadcast::Sender<Frame>>>>,
     /// 读循环的句柄，`Drop` / `shutdown` 时 abort。
     reader: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// 平台动作的在途表：`request_id` → 回帧发送端。
+    ///
+    /// # 为什么不复用 `channels`
+    ///
+    /// `channels` 是按 `task_id` 索引的**广播**通道（一个任务多个观察者）。
+    /// 平台动作是**一问一答**（一个 request_id 一个等待者），用 oneshot 更
+    /// 准确：它天然表达「只有一个消费者」，也不会因为漏取而积压。
+    platform_pending:
+        Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<jarvis_proto::PlatformResultFrame>>>>,
     /// 统计：写过多少帧（排查用）
     frames_out: Arc<AtomicU64>,
     /// 执行部自报的能力
@@ -134,9 +143,14 @@ impl StdioExecutor {
         // 时对端缓冲可能写满（hello 阶段虽然不会，统一处理更稳）。
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Capabilities>();
 
-        let reader = tokio::spawn(read_loop(
+        let platform_pending: Arc<
+            Mutex<HashMap<String, tokio::sync::oneshot::Sender<jarvis_proto::PlatformResultFrame>>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
+
+        let reader = tokio::spawn(read_loop_full(
             Arc::clone(&transport),
             Arc::clone(&channels),
+            Arc::clone(&platform_pending),
             Some(ready_tx),
         ));
 
@@ -177,6 +191,7 @@ impl StdioExecutor {
             transport,
             channels,
             reader: Arc::new(Mutex::new(Some(reader))),
+            platform_pending: Arc::new(Mutex::new(HashMap::new())),
             frames_out: Arc::new(AtomicU64::new(0)),
             capabilities,
         })
@@ -203,6 +218,90 @@ impl StdioExecutor {
         // 关传输会连带关掉子进程的 stdin（让执行部走收尾流程），
         // 强杀兜底由 `kill_on_drop` 负责。
         self.transport.close().await.map_err(map_transport_err)
+    }
+
+    /// 把一个适配器登记进执行部的路由表。
+    ///
+    /// # 为什么不等确认
+    ///
+    /// 这条帧是**簿记**，没有任何业务后果：执行部没收到，下一次心跳（30 秒后）
+    /// 会再推一遍。等一次 round-trip 只会让 `POST /v1/adapter/register` 多花
+    /// 一份延迟，而那个端点是被 9 个适配器每 30 秒打一次的。
+    ///
+    /// 但**写失败要报错**：写不出去说明执行部那条连接断了，而这是调用方
+    /// （注册处理函数）该知道的事（它会 warn 一句）。
+    pub async fn adapter_upsert(&self, upsert: jarvis_proto::AdapterUpsert) -> Result<()> {
+        self.transport
+            .send(&Frame::AdapterUpsert(upsert))
+            .await
+            .map_err(map_transport_err)?;
+        self.frames_out.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 把一个适配器从执行部的路由表里移除。
+    pub async fn adapter_remove(&self, id: &str) -> Result<()> {
+        self.transport
+            .send(&Frame::AdapterRemove(jarvis_proto::AdapterRemove {
+                id: id.to_string(),
+            }))
+            .await
+            .map_err(map_transport_err)?;
+        self.frames_out.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 发一次平台动作并等结果。
+    ///
+    /// # 为什么在 `TaskExecutor` trait 之外
+    ///
+    /// 平台动作不是任务：它没有 `TaskRequest`、不占进程表、不需要取消。
+    /// 塞进 trait 会逼所有实现（包括测试替身 `MockExecutor`）都写一个
+    /// 空实现 —— 那是「为了一个调用方污染一个通用 trait」。
+    ///
+    /// 调用方（`RemoteHookHost` 的读循环）持有具体的 `StdioExecutor`，
+    /// 所以它看得见这个方法。
+    pub async fn call_platform(
+        &self,
+        call: jarvis_proto::PlatformCallRequest,
+        timeout: std::time::Duration,
+    ) -> Result<jarvis_proto::PlatformResultFrame> {
+        let request_id = call.request_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut g = self.platform_pending.lock().await;
+            g.insert(request_id.clone(), tx);
+        }
+
+        let send_result = self
+            .transport
+            .send(&Frame::PlatformCall(call))
+            .await;
+        if let Err(e) = send_result {
+            // 写失败说明执行部已经没了。清掉登记再报错，否则那张表会攒
+            // 永远不会有人取走的发送端。
+            self.platform_pending.lock().await.remove(&request_id);
+            return Err(map_transport_err(e));
+        }
+        self.frames_out.fetch_add(1, Ordering::Relaxed);
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(frame)) => Ok(frame),
+            Ok(Err(_)) => {
+                // 读循环在兑现之前就退出（连接断了）。它已经清过表，
+                // 这里只需给一个可读错误。
+                Err(BrainError::Executor(
+                    "平台动作的连接在执行部回应前关闭".into(),
+                ))
+            }
+            Err(_) => {
+                self.platform_pending.lock().await.remove(&request_id);
+                Err(BrainError::Executor(format!(
+                    "平台动作超时（{:.0}s）：执行部没有在时限内回应",
+                    timeout.as_secs_f64()
+                )))
+            }
+        }
     }
 }
 
@@ -302,6 +401,28 @@ async fn read_loop(
     channels: Arc<RwLock<HashMap<String, broadcast::Sender<Frame>>>>,
     ready: Option<tokio::sync::oneshot::Sender<Capabilities>>,
 ) {
+    // 兼容壳：测试与旧调用点只关心「任务帧分发」，不需要平台动作那张表。
+    // 造一张不用的表传进去，省得每个测试都写一遍。
+    let unused: Arc<
+        Mutex<HashMap<String, tokio::sync::oneshot::Sender<jarvis_proto::PlatformResultFrame>>>,
+    > = Arc::new(Mutex::new(HashMap::new()));
+    read_loop_full(transport, channels, unused, ready).await
+}
+
+/// 分发循环的完整版：任务帧 + 平台动作结果。
+///
+/// # 为什么平台结果走**另一张表**
+///
+/// 任务帧用广播（一个任务多个观察者：前端、日志、编排汇总）。平台动作
+/// 是一问一答，`oneshot` 精确表达「只有一个等待者」，且不会因为漏读积压。
+async fn read_loop_full(
+    transport: Arc<dyn FrameTransport>,
+    channels: Arc<RwLock<HashMap<String, broadcast::Sender<Frame>>>>,
+    platform_pending: Arc<
+        Mutex<HashMap<String, tokio::sync::oneshot::Sender<jarvis_proto::PlatformResultFrame>>>,
+    >,
+    ready: Option<tokio::sync::oneshot::Sender<Capabilities>>,
+) {
     let mut ready = ready;
 
     loop {
@@ -327,6 +448,24 @@ async fn read_loop(
         if let Frame::Ready(r) = &frame {
             if let Some(tx) = ready.take() {
                 let _ = tx.send(r.capabilities.clone());
+            }
+            continue;
+        }
+
+        // 平台动作的结果：按 request_id 兑现给等待者。
+        //
+        // 它**没有 task_id**，所以必须在这条兜底之前处理 —— 否则会被
+        // 当成「无 task_id 的帧」丢掉，而那个动作的调用方会一直等到超时。
+        if let Frame::PlatformResult(r) = &frame {
+            let tx = platform_pending.lock().await.remove(&r.request_id);
+            match tx {
+                Some(tx) => {
+                    // 发送失败说明等待者已放弃（超时）。丢掉即可。
+                    let _ = tx.send(r.clone());
+                }
+                None => {
+                    debug!(request_id = %r.request_id, "收到无人认领的平台动作结果");
+                }
             }
             continue;
         }
@@ -366,6 +505,10 @@ async fn read_loop(
     // 而不是永远挂着等一个不会来的标记。
     let mut chans = channels.write().await;
     chans.clear();
+
+    // 平台动作的等待者也一样：清空表 → oneshot 的发送端被丢弃 →
+    // 等待方拿到 `Err(RecvError)` → 立刻返回「连接已关闭」，而不是挂到超时。
+    platform_pending.lock().await.clear();
     if let Some(tx) = ready.take() {
         // 握手阶段就断了：发默认能力，让 `from_transport` 走「提前退出」分支，
         // 而不是把 15 秒超时耗满。

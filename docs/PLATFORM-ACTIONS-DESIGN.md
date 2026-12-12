@@ -1,6 +1,7 @@
 # 平台能力位：执行部直连适配器
 
-> 状态：**设计已定，未实施**。先在记忆库之后做。
+> 状态：**已实施**（`message.send_text` + `session.context` 端到端打通）。
+> 其余 27 个动作按第「剩余动作」一节逐个补即可，无需再动架构。
 
 ## 决策（来自项目负责人）
 
@@ -109,6 +110,59 @@ POST /v1/adapter/{adapter_id}/action
 - **不给适配器加假实现** —— 不支持的动作继续抛 `PlatformCapabilityMissing`
 - **不改 `CATALOG` 的既有 29 个动作名** —— 插件已经按这些名字写了
 
+## 剩余动作（不改变架构，逐个补即可）
+
+`message.send_text` 与 `session.context` 已通。剩下 27 个动作分三类：
+
+### 一、纯框架派生（只需在 `actions.PlatformActionHandler` 加一个分支）
+
+不需要任何平台适配器改代码 —— 它们只依赖 `send` / `send_voice`。
+`message.send_image` 属这一类（`OutgoingMessage` 已有附件通道），
+但需要先确认 `OutgoingMessage` 表达图片的方式（见下节「已知缺口」）。
+
+### 二、平台专属（平台实现 `extra` 里挂一个 async 函数）
+
+| 动作 | 归属 | 平台侧要做的事 |
+|---|---|---|
+| `qq.send_group_at_all` | QQ | 拼 `at` 段（OneBot `message` 数组里加 `{"type":"at","data":{"qq":"all"}}`），走既有 `send_msg` |
+| `qq.get_group_member_role` | QQ | `get_group_member_info`，取 `role` |
+| `qq.send_like` / `qq.get_stranger_info` / `qq.get_profile_like` | QQ | OneBot 对应 action |
+| `qq.set_qq_avatar` / `set_qq_profile` / `set_self_longnick` / `set_online_status` | QQ | OneBot 对应 action |
+| `telegram.*`（8 个） | Telegram | Bot API 对应方法（reaction / poll / pin / forum topic / url button / commands） |
+| `weixin.*`（3 个） | 微信 | 扫码登录三段（request QR / poll / create bot） |
+
+**这三类都只是「加一个 async 函数并从 `extra` 挂进去」**，
+`PlatformActionHandler.call` 的分派、错误翻译、HTTP 端点、执行部路由
+一个字都不用改。
+
+### 三、宿主自身（不进适配器，走 `host.*`）
+
+| 动作 | 归属 |
+|---|---|
+| `host.list_commands` | Python 宿主自己答（它持有 `Registry`） |
+| `host.list_personas` | 同上（或决策部答） |
+| `auth.resolve_tier` | 决策部答（它有人格与权限配置） |
+| `command.dispatch_in_group` | 决策部答（它才是命令执行者） |
+| `media.download` | 执行部本地完成（`local` 后端已有下载能力） |
+
+这一类**不走适配器**，所以它们的 `PlatformCall` 需要一条「不走
+adapter 后端」的分支 —— 见下节。
+
+## 已知缺口（下一步要补的两处）
+
+1. **`host.*` / `auth.*` / `command.*` 五类动作没有落点**。
+   它们不该进适配器（宿主/决策部自己就能答），但目前的实现里
+   `PlatformCall` 一律路由到执行部的 adapter 后端，于是这五个动作会
+   得到「没有在线适配器」—— 错误信息是对的（确实没人能做），
+   但**落点缺失**。补法：在 `jarvis-exec` 的 `on_platform_call` 里
+   **先问本地处理器**（一个 `HashMap<&str, fn>`），未命中再转 adapter。
+
+2. **`message.send_image` 的载体**。`OutgoingMessage` 目前只有
+   `text` / `attachments`（后者是入站的 `MediaAttachment`）。
+   动作通道要传「图片 URL 或本地路径」，需要确认是复用 `attachments`
+   还是给 `OutgoingMessage` 加一个明确的出站媒体字段 —— 这会影响
+   9 个平台的 `send` 实现，所以要单独决策。
+
 ## 收益
 
 现在 **52 个 `partial` 插件**里约 35 个的缺口是「宿主没有平台调用能力」。
@@ -116,3 +170,52 @@ POST /v1/adapter/{adapter_id}/action
 
 而且**插件侧一行不用改** —— `platform_api` 的抽象层已经把「我要做什么」
 和「怎么调平台」切开了。
+
+---
+
+## 优先级（按插件的真实需求统计）
+
+统计 61 个已移植插件的 README，按「有多少插件需要这个动作」排序：
+
+| 动作 | 需求插件数 | 类别 |
+| --- | --- | --- |
+| `session.context` | **23** | 会话元信息 |
+| `message.send_text` | **22** | 发文本 |
+| `host.list_commands` | 11 | **不是平台动作**（见下） |
+| `message.send_image` | 6 | 发图 |
+| `qq.send_like` | 6 | QQ 专属 |
+| `command.dispatch_in_group` | 6 | **不是平台动作** |
+| `telegram.set_message_reaction` | 4 | TG 专属 |
+| `host.list_personas` | 4 | **不是平台动作** |
+
+### 前两个动作就是大半壁江山
+
+`session.context` + `message.send_text` 覆盖 **23 / 22 个插件**。
+先做这两个，收益远大于做剩下 27 个。
+
+### 三类动作要分清
+
+统计暴露了一个设计上的混淆 —— `CATALOG` 里混了三种东西：
+
+1. **平台动作**（要发给适配器执行）：`message.*` / `qq.*` / `telegram.*` /
+   `weixin.*` / `session.context`
+2. **宿主能力**（宿主自己能答，不必过适配器）：
+   - `host.list_commands` —— 命令表在内核里
+   - `host.list_personas` —— 人格库在内核里
+   - `host.invoke_tool` —— 工具互调
+3. **内核能力**（内核自己的概念）：
+   - `auth.resolve_tier` —— 权限分级
+   - `command.dispatch_in_group` —— 命令分发器
+
+**这三类的实现路径完全不同。** 平台动作走执行部 → 适配器；宿主能力走
+宿主 → 内核的查询帧；内核能力要在内核里加对应接口。
+
+把它们混在一个 `CATALOG` 里已经造成困扰：插件作者按名字调用，却不知道
+背后要走哪条路。**建议后续拆分**：
+
+- `platform_api.CATALOG` —— 只留第 1 类
+- `host_api.CATALOG` —— 第 2 类
+- 第 3 类并入内核已有的接口
+
+这次实施先做第 1 类里的前两个（`message.send_text` / `session.context`），
+第 2、3 类留待后续。

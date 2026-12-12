@@ -26,7 +26,10 @@ HELLO_V3 = {"type": "hello", "protocol_version": 3, "wants": ["chat", "hooks", "
 
 class RegistryTests(unittest.TestCase):
     def test_sixteen_frames_after_v3(self) -> None:
-        self.assertEqual(len(frames.FRAME_TYPES), 16)
+        # v3 自己的 8 个必须在。总数随 v4 涨到 18，所以这里**只断言 v3 的
+        # 那 8 个都在**，不断言总数 —— 总数属于「当前协议版本」的测试
+        # （tests/test_frames.py 与 test_v4.py），放在这里会让每次升版
+        # 都要改这份 v3 的测试。
         for cls in v3.V3_FRAMES:
             self.assertIn(cls.TYPE, frames.FRAME_TYPES)
 

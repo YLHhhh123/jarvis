@@ -64,6 +64,13 @@ const HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// 走这条路的是模型主动选择的调用，卡住时整轮都在等它。
 const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// 等一个平台动作的超时。
+///
+/// 比工具短：一次「发条消息」不该超过 15 秒。超时后宿主会拿到
+/// `ok=false` 的明确回答（而不是继续挂着），插件的等待上限也是 30 秒 ——
+/// 留出 15 秒是给「执行部再回一层」的余量。
+const PLATFORM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// 一个远程钩子 / 工具宿主。
 pub struct RemoteHookHost {
     /// 传输层。`Arc` 是因为读循环也要用。
@@ -85,6 +92,18 @@ pub struct RemoteHookHost {
     tools: Vec<WireToolSpec>,
     /// 宿主标识。
     host_id: String,
+    /// 平台动作的执行部（可选）。
+    ///
+    /// # 为什么是 `Option`
+    ///
+    /// 这些测试与部署里绝大多数宿主不接执行部（只挂钩子/工具）。
+    /// 强制要求一个执行部会逼它们造一个假的 —— 而一个假的执行部在
+    /// 「平台动作」这条路径上必然行为不对。`None` 时宿主发来的
+    /// `PlatformCall` 会拿到一条明确的 `ok=false`，而不是静默。
+    ///
+    /// 用 `Arc<Mutex<..>>` 而不是裸 `Mutex`：读循环是 `tokio::spawn` 出去的
+    /// 独立 task，它需要**共享**同一份句柄。裸 `Mutex` 没法跨 task 借用。
+    exec: Arc<tokio::sync::Mutex<Option<Arc<crate::executor_stdio::StdioExecutor>>>>,
 }
 
 impl std::fmt::Debug for RemoteHookHost {
@@ -198,6 +217,57 @@ impl RemoteHookHost {
             hooks: Vec::new(),
             tools: Vec::new(),
             host_id: ready.host_id,
+            exec: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    /// 接上执行部：宿主发来的 `PlatformCall` 会转给它。
+    ///
+    /// # 顺序无关
+    ///
+    /// 可以在握手之后任何时候调。读循环每一帧都会临时取锁 —— 一次
+    /// `Mutex::lock` 对每个平台动作只发生一次，可以忽略。
+    pub async fn attach_executor(&self, exec: Arc<crate::executor_stdio::StdioExecutor>) {
+        *self.exec.lock().await = Some(exec);
+    }
+
+    /// 有没有接执行部（诊断用）。
+    pub async fn has_executor(&self) -> bool {
+        self.exec.lock().await.is_some()
+    }
+
+    /// 把一次平台动作转给执行部，永远返回一个可回给宿主的帧。
+    ///
+    /// # 为什么全部收敛成 `ok=false` 而不是 `Err`
+    ///
+    /// 宿主的等待表是按 `request_id` 收 `PlatformResult` 的。这里返回错误
+    /// 而不回帧，宿主会等到超时，报出一个与真实原因无关的错（「等了 30 秒」）。
+    /// 所以每一条失败路径都必须组装一帧带原因的 `ok=false`。
+    async fn forward_platform_call(
+        exec: Arc<tokio::sync::Mutex<Option<Arc<crate::executor_stdio::StdioExecutor>>>>,
+        call: jarvis_proto::PlatformCallRequest,
+    ) -> jarvis_proto::PlatformResultFrame {
+        let fail = |msg: String| jarvis_proto::PlatformResultFrame {
+            request_id: call.request_id.clone(),
+            ok: false,
+            result: serde_json::Value::Null,
+            error: msg,
+        };
+
+        let executor = {
+            let guard = exec.lock().await;
+            guard.as_ref().cloned()
+        };
+        let Some(executor) = executor else {
+            return fail(
+                "决策部没有接执行部，平台动作无处可去（宿主需要在 `attach_executor` 之后才可用）"
+                    .into(),
+            );
+        };
+
+        match executor.call_platform(call.clone(), PLATFORM_TIMEOUT).await {
+            Ok(frame) => frame,
+            Err(e) => fail(format!("转给执行部失败：{e}")),
         }
     }
 
@@ -211,11 +281,30 @@ impl RemoteHookHost {
         let pending = Arc::clone(&self.pending);
         let dead = Arc::clone(&self.dead);
         let death_reason = Arc::clone(&self.death_reason);
+        let exec = Arc::clone(&self.exec);
+        let send_back = Arc::clone(&self.transport);
 
         tokio::spawn(async move {
             loop {
                 match transport.recv().await {
                     Ok(Some(frame)) => {
+                        // ---- 平台动作：宿主 → 我们 → 执行部 → 宿主 ----
+                        //
+                        // # 为什么在这里同步转发（spawn 一个 task）而不是 await
+                        //
+                        // 读循环一旦 await 一次跨进程调用（可能 15 秒），
+                        // 整条钩子/工具通路就停了。而平台动作是完全独立的
+                        // 业务：它慢不该拖住别人的钩子。
+                        if let PluginFrame::PlatformCall(call) = &frame {
+                            let exec_slot = Arc::clone(&exec);
+                            let back = Arc::clone(&send_back);
+                            let call = call.clone();
+                            tokio::spawn(async move {
+                                let result = Self::forward_platform_call(exec_slot, call).await;
+                                let _ = back.send(&PluginFrame::PlatformResult(result)).await;
+                            });
+                            continue;
+                        }
                         if let Some(id) = frame.request_id() {
                             let id = id.to_string();
                             let is_final = frame.is_final();
@@ -1655,6 +1744,37 @@ mod tests {
         assert_eq!(call.tool, "search");
         assert_eq!(call.arguments["query"], "会议");
         assert_eq!(call.arguments["limit"], 3);
+    }
+
+    // ===== 平台动作：转发到执行部 =====
+
+    /// **没有执行部时**给出明确原因，而不是静默。
+    ///
+    /// # 这条守的是什么
+    ///
+    /// 「宿主发来 PlatformCall，但内核没接执行部」是一个必然发生的部署
+    /// 组合（只挂钩子、不配执行部）。此时必须回一帧带原因的 `ok=false` ——
+    /// 不回帧的话宿主要挂到超时，报出「等了 30 秒」这种与真实原因无关的错。
+    #[tokio::test]
+    async fn platform_call_without_executor_reports_clear_error() {
+        use crate::plugin::remote_hooks::test_support::{scripted_host, Script};
+        let (_t, host) = scripted_host(&[], Script::Always(HookOutcome::Continue)).await;
+        assert!(!host.has_executor().await, "默认不该有执行部");
+
+        let out = RemoteHookHost::forward_platform_call(
+            Arc::clone(&host.exec),
+            jarvis_proto::PlatformCallRequest {
+                request_id: "p-1".into(),
+                action: "message.send_text".into(),
+                session_id: "qq:group:1".into(),
+                params: serde_json::json!({"text": "hi"}),
+            },
+        )
+        .await;
+
+        assert!(!out.ok);
+        assert_eq!(out.request_id, "p-1", "request_id 必须原样带回");
+        assert!(out.error.contains("执行部"), "{}", out.error);
     }
 
     // ===== HookDispatcher：失败收敛 =====

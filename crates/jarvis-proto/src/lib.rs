@@ -88,6 +88,53 @@ pub enum Frame {
     /// 一轮对话的回复：决策部 → 调用方
     ChatDone(ChatReply),
 
+    // ------------------------------------------------------------------
+    // 平台能力位（执行部侧）
+    // ------------------------------------------------------------------
+    //
+    // # 为什么这两帧要进执行部协议
+    //
+    // 「把一条消息真正发出去」是执行动作，不是决策。执行部已经有
+    // `local`（跑命令）与 `mcp`（调服务）两个分支，适配器动作是同一类东西：
+    // 「把一个动作发给某个外部进程，拿回结果」。
+    //
+    // 所以它的帧形状照抄 `Task` 那一对：请求带 `request_id`，应答带同一个
+    // `request_id` + `ok`。**不复用 `Task`**：任务有 objective / annotation /
+    // constraints / deadline，平台动作一个都不需要；硬塞进 `Task` 会让执行部
+    // 读到一条「annotation 是 `message.send_text {...}` 的命令」而去沙箱里
+    // 跑命令。
+    PlatformCall(PlatformCallRequest),
+
+    /// 平台动作的结果：执行部 → 决策部（→ 宿主）。
+    PlatformResult(PlatformResultFrame),
+
+    /// 一个适配器上线 / 心跳：决策部 → 执行部。
+    ///
+    /// # 为什么要从决策部推给执行部
+    ///
+    /// 适配器是通过 HTTP 向**决策部**报到的（`POST /v1/adapter/register`，
+    /// 见 `adapter_registry.rs`）。但动作是由**执行部**发出去的 —— 它需要
+    /// 知道「谁在线、支持什么动作、地址是什么」。
+    ///
+    /// 让适配器直接向执行部报到需要两条注册链路（两个进程两种地址），
+    /// 而它们在部署上往往只有一个对外端口。所以选「决策部收，推给执行部」：
+    /// 一条 HTTP 入口，一份权威数据，执行部只是它的下游副本。
+    ///
+    /// # 为什么不用 `Task`
+    ///
+    /// 它不是任务：没有 objective / constraints / deadline，也不需要阶段汇报。
+    /// 塞进 `Task` 会让执行部去沙箱里跑一条命令。
+    AdapterUpsert(AdapterUpsert),
+
+    /// 一个适配器下线：决策部 → 执行部。
+    AdapterRemove(AdapterRemove),
+
+    /// 适配器上线确认：执行部 → 决策部。
+    ///
+    /// 只回「收到」与「现在表里有几个」，不回完整表 —— 决策部不需要执行部
+    /// 的副本，它自己那份才是权威。
+    AdapterUpsertOk(AdapterUpsertOk),
+
     /// 协议错误：双向
     Error(ProtoError),
 }
@@ -130,6 +177,18 @@ impl Frame {
             Frame::Chat(_) => Direction::ToCallerBrain,
             Frame::ChatDone(_) => Direction::BrainToCaller,
 
+            // 平台动作：调用方（宿主，经决策部）↔ 执行部。
+            //
+            // 它**进执行部**（与 `Chat` 相反）：真正把动作发给适配器的是
+            // 执行部的 adapter 后端，决策部只负责把宿主的请求转过来、
+            // 把结果转回去。
+            Frame::PlatformCall(_) => Direction::ToExec,
+            Frame::PlatformResult(_) => Direction::ToBrain,
+
+            // 适配器表的下游副本：决策部推，执行部收。
+            Frame::AdapterUpsert(_) | Frame::AdapterRemove(_) => Direction::ToExec,
+            Frame::AdapterUpsertOk(_) => Direction::ToBrain,
+
             Frame::Log(_) | Frame::Error(_) => Direction::Both,
         }
     }
@@ -163,9 +222,103 @@ impl Frame {
         match self {
             Frame::Chat(c) => Some(&c.request_id),
             Frame::ChatDone(r) => Some(&r.request_id),
+            Frame::PlatformCall(c) => Some(&c.request_id),
+            Frame::PlatformResult(r) => Some(&r.request_id),
             _ => None,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 版本 4：平台能力位
+// ---------------------------------------------------------------------------
+
+/// 宿主请求执行一个平台动作。
+///
+/// # 字段为什么是这样
+///
+/// - `action`：`platform_api.CATALOG` 里的键（`message.send_text` 等）。
+///   协议层**不校验**它是否在目录里 —— 目录在 Python 侧（唯一的真源），
+///   Rust 侧抄一份必然漂移。校验发生在执行部：它按适配器自报的
+///   `actions` 表匹配，不认识就回 `ok=false`。
+/// - `session_id`：`{platform}:{scope}:{id}`（见 `jarvis_adapter.session`）。
+///   **这就是路由依据**：执行部从它的第一段取出平台名，再去注册表里挑
+///   支持该动作且平台匹配的在线适配器。刻意不传 adapter_id —— 插件不该
+///   知道（也不该关心）背后是哪个适配器进程。
+/// - `params`：自由形状。每个动作的参数由 CATALOG 声明，协议层不复制那份
+///   知识（同上，抄一份就会漂移）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlatformCallRequest {
+    pub request_id: String,
+    /// `platform_api.CATALOG` 里的键，如 `message.send_text`。
+    pub action: String,
+    /// 要发到哪个会话（用来选适配器）。
+    #[serde(default)]
+    pub session_id: String,
+    /// 动作参数。
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+/// 平台动作的结果。
+///
+/// `result` 与 `error` 互斥但**不强制**：`ok=true` 时 `result` 有意义，
+/// `ok=false` 时 `error` 有意义。留着两者同时为空的可能性，因为有些动作
+/// 成功就是「没有返回值」（`qq.send_group_at_all` 只发不收）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlatformResultFrame {
+    pub request_id: String,
+    /// 动作是否成功完成。
+    pub ok: bool,
+    /// 成功时的结果（形状由动作决定）。
+    #[serde(default)]
+    pub result: serde_json::Value,
+    /// 失败时的原因。**这段文字可能进插件日志**，所以要是人话。
+    #[serde(default)]
+    pub error: String,
+}
+
+// ---------------------------------------------------------------------------
+// 适配器上线 / 下线（决策部 → 执行部）
+// ---------------------------------------------------------------------------
+
+/// 一个适配器上线 / 心跳。
+///
+/// 字段是**执行部发动作所需要的最小集合**：id（拼 URL 路径）、platform
+/// （选路第一段）、base_url（往哪发）、actions（支持什么）。
+///
+/// 刻意不含 `display_name` / `voice_input` / `registered_at_ms` 这些展示
+/// 字段：它们对执行毫无用处，混进来只会让「执行部为什么依赖展示层」变成
+/// 一个需要解释的问题。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdapterUpsert {
+    pub id: String,
+    pub platform: String,
+    /// 动作端点的基地址，如 `http://127.0.0.1:8788`。不带尾斜杠。
+    #[serde(default)]
+    pub base_url: String,
+    /// 支持的动作名（`platform_api.CATALOG` 的键）。**空 = 老适配器**，
+    /// 永远不会被选中 —— 这正是向后兼容的落点。
+    #[serde(default)]
+    pub actions: Vec<String>,
+}
+
+/// 一个适配器下线。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdapterRemove {
+    pub id: String,
+}
+
+/// 适配器上线的确认。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdapterUpsertOk {
+    pub id: String,
+    /// 执行部表里现在的条数（含过期未清理的）。
+    ///
+    /// 决策部用它做诊断：如果这个数一直不涨，说明推送路径有问题
+    /// （而不是「适配器没上线」，那是另一件可观测的事）。
+    #[serde(default)]
+    pub known: usize,
 }
 
 // ---------------------------------------------------------------------------

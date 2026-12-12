@@ -81,6 +81,13 @@
 
 use serde::{Deserialize, Serialize};
 
+// 平台能力位的两个帧**结构体定义在 lib.rs**（`PlatformCallRequest` /
+// `PlatformResultFrame`）：执行部协议 `Frame` 也要用它们，而
+// `jarvis_proto::plugin` 是插件协议的子模块 —— 让 `lib.rs` 反向依赖子模块的
+// 类型会形成一个只为了一个 struct 的循环引用。所以两个结构体留在一处
+// （lib.rs），这里只把它们挂进 `PluginFrame` 枚举。
+pub use crate::{PlatformCallRequest, PlatformResultFrame};
+
 /// 插件宿主的协议帧。
 ///
 /// 与 `jarvis_proto::Frame` 平行的另一套枚举。刻意分开：
@@ -180,6 +187,37 @@ pub enum PluginFrame {
     /// 工具的失败是**业务结果**（参数不对、查不到），不是协议错误，
     /// 上层要把它当成「模型拿到的一段文本」继续往下走。
     ToolResult(ToolResultFrame),
+
+    // ------------------------------------------------------------------
+    // 版本 4：平台能力位
+    // ------------------------------------------------------------------
+    //
+    // # 为什么是「宿主主动发起」
+    //
+    // 前三版的所有帧都是**决策部问、宿主答**。平台动作不是这个形状：
+    // 插件的业务逻辑在运行中忽然需要「发一条消息」，那一刻决策部并不在
+    // 问它任何事。做成「决策部轮询宿主有没有要发的」等于把推送变成拉取，
+    // 延迟与 CPU 都白花。
+    //
+    // 所以这一对帧方向反过来：`PlatformCall` 由宿主发出（请求），
+    // `PlatformResult` 由决策部/执行部回来（应答）。它们仍然靠
+    // `request_id` 配对，于是宿主的读循环可以用与 `Chat` 完全相同
+    // 的分发逻辑处理它们 —— 不需要第二套状态机。
+    //
+    // # 为什么不是「宿主自己连适配器」
+    //
+    // 宿主是**每个插件进程一份**的沙箱，它不知道外面有几个适配器、
+    // 哪个在线、哪个支持这个动作。这些知识在执行部的适配器注册表里。
+    // 让宿主自己去找适配器，等于把注册表复制到每个宿主进程里。
+    /// 一次平台动作调用：宿主 → 决策部（→ 执行部 → 适配器）。
+    PlatformCall(PlatformCallRequest),
+
+    /// 平台动作的结果：决策部 → 宿主。
+    ///
+    /// 与 `ToolResult` 同一条口径：`ok=false` 是**业务结果**（动作不支持、
+    /// 适配器不在线、平台侧拒绝），不是协议错误。宿主把它原样抛回给
+    /// 插件，插件据此决定降级还是报错。
+    PlatformResult(PlatformResultFrame),
 }
 
 // ---------------------------------------------------------------------------
@@ -471,13 +509,20 @@ pub struct ToolResultFrame {
 /// | 1 | `Hello` / `Ready` / `Chat` / `ChatOk` / `ChatErr` / `Bye` | — |
 /// | 2 | `ChatChunk` / `ChatDone`（流式） | 回 `ChatOk`，失去逐字效果 |
 /// | 3 | `HookList*` / `HookCall` / `HookResult` / `ToolList*` / `ToolCall` / `ToolResult` | 钩子表为空，正常跑 |
+/// | 4 | `PlatformCall` / `PlatformResult`（平台能力位） | 宿主不认识这两帧 → 平台动作全部失败，对话/钩子/工具不受影响 |
 ///
 /// 版本 3 的兼容策略与 2 不同：2 是「老宿主回老帧，新决策部认两种收尾」；
 /// 3 是「新决策部**先问**老宿主有哪些钩子，老宿主不认识 `HookList` 就会
 /// 忽略它或直接断开 —— 两种都必须收敛成『没有钩子』，而不是整轮报错」。
 /// 所以 [`crate::plugin::HookListResponse`] 的空 `hooks` 是一个**显式的
 /// 降级信号**，不是错误状态。
-pub const PROTOCOL_VERSION: u32 = 3;
+///
+/// 版本 4 沿用 3 的形状：平台能力是**宿主发起**的，老宿主根本不发
+/// `PlatformCall`，于是它对老宿主零影响（一帧都不发）。反过来新宿主 + 老
+/// 决策部时，决策部不认识 `PlatformCall` 会忽略它 —— 宿主的等待表里那条
+/// 请求最终超时，插件拿到一条明确的「没有响应」错误。**不能**把它降级成
+/// 「静默成功」：那会让插件以为消息发出去了。
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// 握手请求。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -670,6 +715,7 @@ impl PluginFrame {
                 | PluginFrame::HookResult(_)
                 | PluginFrame::ToolListOk(_)
                 | PluginFrame::ToolResult(_)
+                | PluginFrame::PlatformResult(_)
         )
     }
 
@@ -699,6 +745,8 @@ impl PluginFrame {
             PluginFrame::ToolListOk(r) => Some(&r.request_id),
             PluginFrame::ToolCall(r) => Some(&r.request_id),
             PluginFrame::ToolResult(r) => Some(&r.request_id),
+            PluginFrame::PlatformCall(r) => Some(&r.request_id),
+            PluginFrame::PlatformResult(r) => Some(&r.request_id),
             _ => None,
         }
     }
@@ -708,6 +756,13 @@ impl PluginFrame {
     /// 与 [`Self::is_response`] 互补。做成一正一反两个方法而不是
     /// `!is_response()` 的原因：`Hello` / `Bye` 两个都不是，
     /// 用否定会把它们误分类。
+    ///
+    /// # 为什么 `PlatformCall` 在这里
+    ///
+    /// 它是**宿主发起的请求**，方向与前几版的请求相反，但在
+    /// 「谁该处理它、谁来回答」这件事上与 `Chat` 完全同构：
+    /// 决策部（经执行部）处理，回一个带同一 `request_id` 的应答。
+    /// 读循环按这个判据分发，于是平台动作不需要第二套状态机。
     pub fn is_request(&self) -> bool {
         matches!(
             self,
@@ -716,6 +771,7 @@ impl PluginFrame {
                 | PluginFrame::HookCall(_)
                 | PluginFrame::ToolList(_)
                 | PluginFrame::ToolCall(_)
+                | PluginFrame::PlatformCall(_)
         )
     }
 
@@ -739,6 +795,7 @@ impl PluginFrame {
                 | PluginFrame::HookResult(_)
                 | PluginFrame::ToolListOk(_)
                 | PluginFrame::ToolResult(_)
+                | PluginFrame::PlatformResult(_)
                 | PluginFrame::Bye(_)
         )
     }
@@ -857,7 +914,10 @@ mod tests {
     fn protocol_version_is_three() {
         // 版本号本身是一条契约：改了它，所有已部署宿主都会在握手阶段被拒。
         // 这条测试让「不小心改回去」变成一次编译后立刻可见的失败。
-        assert_eq!(PROTOCOL_VERSION, 3, "版本 3 才带钩子与工具帧");
+        //
+        // 名字保留 `is_three` 是历史：它守的是「版本必须显式且被测试盯着」，
+        // 而不是某个具体数字。数字随协议前进（4 = 平台能力位）。
+        assert_eq!(PROTOCOL_VERSION, 4, "版本 4 才带平台能力帧");
     }
 
     #[test]
@@ -1235,6 +1295,18 @@ mod tests {
                 content: String::new(),
                 error: String::new(),
             }),
+            PluginFrame::PlatformCall(PlatformCallRequest {
+                request_id: "id-platformcall".into(),
+                action: "message.send_text".into(),
+                session_id: "qq:group:1".into(),
+                params: serde_json::Value::Null,
+            }),
+            PluginFrame::PlatformResult(PlatformResultFrame {
+                request_id: "id-platformresult".into(),
+                ok: true,
+                result: serde_json::Value::Null,
+                error: String::new(),
+            }),
         ];
 
         for f in cases {
@@ -1282,6 +1354,12 @@ mod tests {
                 tool: "t".into(),
                 arguments: serde_json::Value::Null,
             }),
+            PluginFrame::PlatformCall(PlatformCallRequest {
+                request_id: "e".into(),
+                action: "message.send_text".into(),
+                session_id: "qq:group:1".into(),
+                params: serde_json::Value::Null,
+            }),
         ];
         for f in paired {
             assert!(f.is_request(), "{f:?} 应当是请求帧");
@@ -1301,6 +1379,12 @@ mod tests {
                 request_id: "d".into(),
                 ok: true,
                 content: String::new(),
+                error: String::new(),
+            }),
+            PluginFrame::PlatformResult(PlatformResultFrame {
+                request_id: "e".into(),
+                ok: true,
+                result: serde_json::Value::Null,
                 error: String::new(),
             }),
         ];
@@ -1367,5 +1451,97 @@ mod tests {
         ] {
             assert!(KNOWN_HOOKS.contains(&h), "常量 {h} 不在 KNOWN_HOOKS 里");
         }
+    }
+
+    // ===== 版本 4：平台能力帧 =====
+
+    /// 平台调用帧的往返。
+    #[test]
+    fn platform_call_roundtrips() {
+        let f = PluginFrame::PlatformCall(PlatformCallRequest {
+            request_id: "p-1".into(),
+            action: "message.send_text".into(),
+            session_id: "qq:group:123".into(),
+            params: serde_json::json!({"chat_id": "123", "text": "你好"}),
+        });
+        assert_eq!(roundtrip(&f), f);
+    }
+
+    /// 平台结果帧的两种形态都要往返：成功带 `result`，失败带 `error`。
+    #[test]
+    fn platform_result_roundtrips_both_shapes() {
+        let ok = PluginFrame::PlatformResult(PlatformResultFrame {
+            request_id: "p-1".into(),
+            ok: true,
+            result: serde_json::json!({"message_id": 42}),
+            error: String::new(),
+        });
+        assert_eq!(roundtrip(&ok), ok);
+
+        let bad = PluginFrame::PlatformResult(PlatformResultFrame {
+            request_id: "p-2".into(),
+            ok: false,
+            result: serde_json::Value::Null,
+            error: "没有支持 message.send_text 的在线适配器".into(),
+        });
+        assert_eq!(roundtrip(&bad), bad);
+    }
+
+    /// 线上形状必须稳定：`PlatformCall` 的变体名与字段名是跨二进制契约。
+    #[test]
+    fn platform_wire_shape_is_stable() {
+        let f = PluginFrame::PlatformCall(PlatformCallRequest {
+            request_id: "p-3".into(),
+            action: "session.context".into(),
+            session_id: "qq:private:7".into(),
+            params: serde_json::json!({}),
+        });
+        let s = serde_json::to_string(&f).expect("应当可序列化");
+        assert!(s.contains(r#""type":"platform_call""#), "变体名要蛇形: {s}");
+        assert!(s.contains(r#""action":"session.context""#), "{s}");
+        assert!(s.contains(r#""session_id":"qq:private:7""#), "{s}");
+    }
+
+    /// **缺字段容忍**：`session_id` / `params` 都有 `#[serde(default)]`。
+    ///
+    /// 为什么要这条：`action` 之外的两个字段是「调用者可能不关心」的
+    /// （比如 `host.list_commands` 既不需要会话也不需要参数）。若它们
+    /// 是必填，宿主就得为这种动作编一个假 session_id —— 那正是
+    /// 「用假数据填字段」这类最讨厌的代码。
+    #[test]
+    fn platform_call_tolerates_missing_optional_fields() {
+        let json = r#"{"type":"platform_call","request_id":"p","action":"host.list_commands"}"#;
+        let f: PluginFrame = serde_json::from_str(json).expect("缺省字段应当可解析");
+        match f {
+            PluginFrame::PlatformCall(c) => {
+                assert_eq!(c.session_id, "", "缺省会话为空");
+                assert_eq!(c.params, serde_json::Value::Null, "缺省参数是 null");
+            }
+            other => panic!("类型错了: {other:?}"),
+        }
+    }
+
+    /// `PlatformCall` 是请求、`PlatformResult` 是应答，且都是收尾帧。
+    #[test]
+    fn platform_frames_classify_by_direction() {
+        let call = PluginFrame::PlatformCall(PlatformCallRequest {
+            request_id: "p".into(),
+            action: "message.send_text".into(),
+            session_id: "qq:group:1".into(),
+            params: serde_json::json!({}),
+        });
+        assert!(call.is_request(), "宿主发起 → 是请求");
+        assert!(!call.is_response(), "请求不是响应");
+        assert!(!call.is_final(), "请求还没结束，等应答");
+
+        let result = PluginFrame::PlatformResult(PlatformResultFrame {
+            request_id: "p".into(),
+            ok: true,
+            result: serde_json::Value::Null,
+            error: String::new(),
+        });
+        assert!(result.is_response(), "应答");
+        assert!(result.is_final(), "平台结果没有后续增量");
+        assert!(!result.is_request());
     }
 }

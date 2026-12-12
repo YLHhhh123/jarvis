@@ -45,6 +45,9 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import frames as frames_mod
 import frames_v3 as v3
+import frames_v4 as v4
+import platform_api
+import platform_client
 import plugin_api
 from frames import (
     PROTOCOL_VERSION,
@@ -362,6 +365,14 @@ class PluginHost:
         self.stopping = False
         #: 内核在 Hello 里声明的 wants
         self.wants: tuple[str, ...] = ()
+        #: 平台客户端。``None`` = 还没装（握手之前）。
+        #:
+        #: # 为什么在握手时装
+        #
+        # 装太早的话，``platform_api`` 会报告「支持」而实际没有对端 ——
+        # 插件在模块导入期问一次 ``supports()`` 就会拿到一个后来变假的答案。
+        # 握手之后才装，意味着「内核在」与「平台通道在」是同一件事。
+        self.platform: platform_client.HostPlatformClient | None = None
 
     # -- 帧分发 ----------------------------------------------------------
 
@@ -388,6 +399,13 @@ class PluginHost:
             return
         if isinstance(frame, v3.ToolCall):
             self.on_tool_call(frame)
+            return
+        # --- 内核 v4：平台动作的结果 ---
+        #
+        # 这是**唯一**一个「宿主发出请求、内核回结果」的方向。它必须在
+        # 「不该由内核发来的帧」那条兜底之前处理，否则会被当成协议违规。
+        if isinstance(frame, v4.PlatformResult):
+            self.on_platform_result(frame)
             return
         # 内核可能比宿主新。已知帧类型里出现"宿主不该收到"的（Ready/ChatOk/...）
         # 说明对面接错了管道 —— 记日志但不自杀，让内核自己发现请求没回。
@@ -454,6 +472,30 @@ class PluginHost:
         self.ready_sent = True
         self.note_good_frame()
         log(f"[ready] 已加载 {len(loaded)} 个插件: {loaded}")
+
+        # ---- 平台通道：握手成功后才注入 ----
+        #
+        # 顺序在这里是语义：``Ready`` 已经写出去了，说明对端真的在。
+        # 反过来（先注入再写 Ready）会让插件在模块导入期问到的
+        # ``platform_api.supports()`` 变成一个「内核其实没起」的假答案。
+        #
+        # 版本 < 4 的内核不认识 ``platform_call``：注入它只会让插件的调用
+        # 等到超时。所以只在 v4 及以上注入 —— 老内核上 ``platform_api``
+        # 保持默认（``UnsupportedPlatformClient``），插件拿到的是立刻抛的
+        # 「没有平台通道」，而不是等 30 秒。
+        if version >= v4.PROTOCOL_V4:
+            self.platform = platform_client.install_into(
+                self.writer.write,
+                session_id="",
+                actions=None,
+            )
+            log("[platform] 平台动作通道已注入（platform_api.set_client）")
+        else:
+            self.platform = None
+            log(
+                f"[platform] 内核协议版本 {version} < 4，不注入平台客户端"
+                f"（插件调用会立刻报「没有平台通道」，而不是等超时）"
+            )
 
     # -- Chat ------------------------------------------------------------
 
@@ -683,6 +725,22 @@ class PluginHost:
         return last_modified if last_modified is not None else v3.Continue()
 
     # -- 工具（内核 v3） -------------------------------------------------
+
+    # -- 平台动作（内核 v4） ---------------------------------------------
+
+    def on_platform_result(self, frame: "v4.PlatformResult") -> None:
+        """宿主发出去的动作有结果了。**同步**处理：只兑现一个 future。"""
+        self.note_good_frame()
+        delivered = self.platform is not None and self.platform.deliver(frame)
+        if delivered:
+            log(
+                f"[platform:{frame.request_id}] -> ok={frame.ok}"
+                + (f" error={frame.error[:120]}" if frame.error else "")
+            )
+        else:
+            # 无人认领：请求已超时，或对端回了一个本进程没发过的 id。
+            # 不是错误，记 debug 级就够（超时是常见路径）。
+            log(f"[platform:{frame.request_id}] 无人认领的结果（可能已超时），已丢弃")
 
     def on_tool_list(self, frame: "v3.ToolList") -> None:
         specs = [

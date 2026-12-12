@@ -158,6 +158,18 @@ pub struct AdapterRegistration {
     pub voice_output: bool,
     /// 当前处理的会话数。
     pub active_sessions: usize,
+    /// 这个适配器支持哪些平台动作（`platform_api.CATALOG` 的键）。
+    ///
+    /// # 为什么它与展示字段放在一起是合理的
+    ///
+    /// 它是**适配器自己报的事实**（与 `voice_output` 同类），不是服务端推断。
+    /// 唯一的使用者是「推给执行部」那一步 —— 但把它留在这里而不是另开一张表，
+    /// 是因为它随心跳一起更新，再拆一张表就要维护两份过期逻辑。
+    ///
+    /// 空 = 老适配器 / 没开动作端点。**执行部永远不会选中它**，于是行为与
+    /// 改造前完全一致。
+    #[serde(default)]
+    pub actions: Vec<String>,
     /// 最后一次心跳时间（unix ms）。
     pub last_seen_ms: i64,
     /// 首次注册时间（unix ms）。**心跳不刷新它** ——
@@ -185,6 +197,7 @@ impl AdapterRegistration {
             voice_input: false,
             voice_output: false,
             active_sessions: 0,
+            actions: Vec::new(),
             last_seen_ms: 0,
             registered_at_ms: 0,
         }
@@ -368,6 +381,11 @@ impl AdapterRegistry {
     /// 一条记录的只读副本（不过期判断）。
     pub fn get(&self, id: &str) -> Option<AdapterRegistration> {
         self.lock_read().get(id).cloned()
+    }
+
+    /// 全部在线记录（按 id 排序）。装配阶段用它把现有适配器推给执行部。
+    pub fn list_all_live_sorted(&self) -> Vec<AdapterRegistration> {
+        self.list_live()
     }
 }
 

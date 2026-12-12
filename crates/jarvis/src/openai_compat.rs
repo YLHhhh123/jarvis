@@ -2313,6 +2313,8 @@ mod tests {
             cron_slot: crate::cron::CronSlot::new(),
             // 测试不测知识库，给关闭态。
             kb: crate::kb_state::KbState::Disabled,
+            compressor: None,
+            compressor_state: std::sync::Arc::new(crate::compress_cron::CompressorState::new()),
         })
     }
 

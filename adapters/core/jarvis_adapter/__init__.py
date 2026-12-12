@@ -24,6 +24,14 @@
 
 from __future__ import annotations
 
+from .actions import (
+    SUPPORTED_FRAMEWORK_ACTIONS,
+    PlatformActionError,
+    PlatformActionHandler,
+    PlatformCapabilityMissing,
+    describe_supported_actions,
+)
+from .action_server import ACTION_PATH, ActionServer
 from .brain import BrainClient, ChatResult, HealthResult, client_from_connection
 from .config import (
     AppConfig,
@@ -170,6 +178,14 @@ __all__ = [
     "resolve_plugin_dirs",
     "split_text",
     "validate_config",
+    # -- 平台动作（执行部 → 适配器） --
+    "ACTION_PATH",
+    "SUPPORTED_FRAMEWORK_ACTIONS",
+    "ActionServer",
+    "PlatformActionError",
+    "PlatformActionHandler",
+    "PlatformCapabilityMissing",
+    "describe_supported_actions",
     # -- 异常 --
     "AdapterError",
     "BrainBadRequest",
