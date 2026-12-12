@@ -128,6 +128,39 @@ pub struct PluginHealth {
     /// 放弃后所有对话调用直接失败，直到人工介入。**必须报** ——
     /// 否则从外部看只是「对话不好用了」，没人知道是重启到了上限。
     pub given_up: bool,
+    /// 跨进程钩子宿主（`[hooks]`）的状态。
+    ///
+    /// # 为什么与上面那几个分开
+    ///
+    /// 上面描述的是**对话 provider** 的隔离（`[llm] isolate`）。
+    /// 这里是**钩子宿主** —— 两件不同的事：
+    ///
+    /// - provider 挂了 = 说不了话（严重）
+    /// - 钩子宿主挂了 = 能说话，但插件不工作（功能缺失）
+    ///
+    /// 混在一起会让前端报「插件异常」而用户以为对话要坏了。
+    ///
+    /// `None` = 没配 `[hooks]` 或 `enabled = false`（正常形态）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_host: Option<HookHostStatus>,
+}
+
+/// 钩子宿主的健康状态（`/v1/health` 的 `plugins.hook_host`）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HookHostStatus {
+    /// 宿主是否起来了。
+    pub running: bool,
+    /// 宿主自报的标识（`py-host:1234@hostname`）。起不来时是 `None`。
+    pub host_id: Option<String>,
+    /// 它挂了多少个钩子。
+    ///
+    /// **为 0 是可疑的**：宿主起来了但一个钩子都没挂，通常是插件目录
+    /// 配错了。与 `tools` 一起看能区分「宿主空转」与「宿主没起」。
+    pub hooks: usize,
+    /// 它提供了多少个工具。
+    pub tools: usize,
+    /// 起不来时的原因（已经是可以直接贴给用户看的一段话）。
+    pub error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -434,6 +467,29 @@ impl BrainHandle {
                 host_dead: d.plugin_health.host_dead(),
                 restarts: d.plugin_health.restarts(),
                 given_up: d.plugin_health.given_up(),
+                // 钩子宿主（`[hooks]`）：与上面那几个是**两件事**，
+                // 别混着读。`Off` 时给 `None` —— 前端据此不画那一块。
+                hook_host: match d.plugin_health.hook_host() {
+                    crate::plugin_health::HookHostHealth::Off => None,
+                    crate::plugin_health::HookHostHealth::Running {
+                        host_id,
+                        hooks,
+                        tools,
+                    } => Some(HookHostStatus {
+                        running: true,
+                        host_id: Some(host_id.clone()),
+                        hooks: *hooks,
+                        tools: *tools,
+                        error: None,
+                    }),
+                    crate::plugin_health::HookHostHealth::Failed { reason } => Some(HookHostStatus {
+                        running: false,
+                        host_id: None,
+                        hooks: 0,
+                        tools: 0,
+                        error: Some(reason.clone()),
+                    }),
+                },
             },
         }
     }

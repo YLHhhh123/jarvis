@@ -1061,6 +1061,59 @@ async fn assemble_inner(
     // 注意这里是 `let orch` 而不是 `let mut orch`：下一节会用
     // `let mut orch = if ... { orch.with_recall_owner(..) } else { orch }`
     // 重新绑定，`mut` 属于那个新的绑定。
+    // 6.35) 跨进程钩子宿主（`[hooks]`）。
+    //
+    // # 为什么放在 `Orchestrator::new` 之前
+    //
+    // `with_hooks` 是构造链上的一环。放到 `Arc::new(orch)` 之后就只能靠
+    // `Arc::get_mut` —— 那个在有多份引用时会返回 `None`，而那时我们已经
+    // 把 `orch` 交给别处了。
+    //
+    // # 起不来怎么办
+    //
+    // **记下来，继续装。** 插件是增强不是前提：一次配置手滑不该让整个
+    // 服务拒绝启动。失败进 `plugin_health`，`/v1/health` 与 `doctor` 都看得见。
+    //
+    // 这与 `[llm] isolate` 那边不同 —— 那边起不来是真的不能用（没有模型
+    // 就没有对话），所以它 `?` 掉。区别在于「这一层是不是前提」。
+    let hook_host: Option<Arc<jarvis_brain::plugin::remote_hooks::RemoteHookHost>> =
+        if cfg.hooks.enabled {
+            match crate::hook_host::spawn_hook_host(&cfg, exec.clone()).await {
+                Ok(host) => {
+                    tracing::info!(
+                        host_id = host.host_id(),
+                        hooks = host.hooks().len(),
+                        tools = host.tools().len(),
+                        "跨进程钩子宿主已就绪"
+                    );
+                    // 记进健康状态：`/v1/health` 与 `doctor` 从这里读。
+                    //
+                    // 三个数字分开报而不是一个「ok」：钩子数为 0 但工具数
+                    // 为 12 说明「宿主起来了但没挂钩子」—— 那通常是插件
+                    // 目录配错了，而一个布尔看不出来。
+                    plugin_health = plugin_health.with_hook_host_running(
+                        host.host_id().to_string(),
+                        host.hooks().len(),
+                        host.tools().len(),
+                    );
+                    Some(host)
+                }
+                Err(e) => {
+                    // 不 `?`：插件挂了内核还得能说话。
+                    tracing::error!(
+                        error = %e,
+                        "钩子宿主启动失败，继续以「无钩子」形态运行 \
+                         （插件能力不可用，其余功能正常）"
+                    );
+                    plugin_health = plugin_health.with_hook_host_failed(format!("{e}"));
+                    None
+                }
+            }
+        } else {
+            tracing::debug!("`[hooks] enabled = false`，不起跨进程钩子宿主");
+            None
+        };
+
     let orch = Orchestrator::new(placeholder, exec.clone(), orch_cfg.clone())
         .with_chat_provider(Arc::clone(&chat_provider))
         .with_recall_backend(recall_final.clone())
@@ -1068,6 +1121,20 @@ async fn assemble_inner(
         .with_recall_config(recall_cfg.clone())
         .with_tools(tools_final)
         .with_tool_dispatcher(dispatcher_final);
+    // 钩子分发器：宿主在就挂上，不在就是 `off()`（默认值，行为不变）。
+    //
+    // `HookDispatcher::off()` 内部已经是 `Option<Arc<RemoteHookHost>>`，
+    // 每个调用点先问 `is_active()`（一次原子读），所以「没钩子」这条路径
+    // 与改造前逐字相同 —— 不是「有一个空钩子列表」，是「没有钩子这一层」。
+    let orch = match &hook_host {
+        Some(h) => orch.with_hooks(
+            jarvis_brain::plugin::remote_hooks::HookDispatcher::new(Arc::clone(h))
+                .with_timeout(std::time::Duration::from_secs(
+                    cfg.hooks.hook_timeout_seconds.max(1),
+                )),
+        ),
+        None => orch,
+    };
 
     // 6.4) 记忆归属：把这一轮的平台 id 翻成内部 id，再变成检索过滤条件。
     //
@@ -2547,3 +2614,112 @@ mod tests {
     }
 }
 
+    // ----------------------------------------------------------------- //
+    // `[hooks]` 装配：这一层以前完全不存在
+    // ----------------------------------------------------------------- //
+
+    /// 缺省配置下**不**起钩子宿主。
+    ///
+    /// 这是向后兼容的落点：不写 `[hooks]` 的部署，装配出来的东西必须与
+    /// 改造前逐字相同 —— 包括「不起任何子进程」。
+    #[test]
+    fn default_config_does_not_spawn_hook_host() {
+        let cfg = AppConfig::default();
+        assert!(
+            !cfg.hooks.enabled,
+            "缺省必须关闭：多起一个 Python 进程是笔真实的代价，\
+             只跑内置 Rust 插件的部署不该背它"
+        );
+    }
+
+    /// 关掉时 `plugin_health` 报 `Off`（不是 `Failed`）。
+    ///
+    /// 三态的意义就在这里：`Off`（没开）与 `Failed`（开了但起不来）
+    /// 是不同的事。混成一个「没有钩子」会让真正的故障看起来像正常配置。
+    #[test]
+    fn hook_health_off_by_default() {
+        let h = crate::plugin_health::PluginHealthState::default();
+        assert!(
+            matches!(h.hook_host(), crate::plugin_health::HookHostHealth::Off),
+            "缺省应当是 Off 而不是 Failed"
+        );
+    }
+
+    /// 起来了要报出三个数字（host_id / hooks / tools）。
+    ///
+    /// 为什么不是一个布尔：钩子数为 0 但工具数为 12 说明「宿主起来了但
+    /// 没挂钩子」—— 那通常是插件目录配错了，布尔看不出来。
+    #[test]
+    fn hook_health_running_reports_three_numbers() {
+        let h = crate::plugin_health::PluginHealthState::default()
+            .with_hook_host_running("py-host:1@box".to_string(), 7, 3);
+        match h.hook_host() {
+            crate::plugin_health::HookHostHealth::Running {
+                host_id,
+                hooks,
+                tools,
+            } => {
+                assert_eq!(host_id, "py-host:1@box");
+                assert_eq!(*hooks, 7);
+                assert_eq!(*tools, 3);
+            }
+            other => panic!("应当是 Running，实际 {other:?}"),
+        }
+    }
+
+    /// 失败时保留原因，而不是只记一个布尔。
+    ///
+    /// 「插件不可用」对运维没有帮助 —— 他需要知道是解释器找不到、依赖没装、
+    /// 还是协议版本不匹配。
+    #[test]
+    fn hook_health_failed_keeps_reason() {
+        let h = crate::plugin_health::PluginHealthState::default()
+            .with_hook_host_failed("python 不在 PATH 里".to_string());
+        match h.hook_host() {
+            crate::plugin_health::HookHostHealth::Failed { reason } => {
+                assert!(reason.contains("PATH"), "原因要原样保留：{reason}");
+            }
+            other => panic!("应当是 Failed，实际 {other:?}"),
+        }
+    }
+
+    /// `[hooks] enabled = true` 但目录不存在时，错误信息要能照着做。
+    ///
+    /// 一个「启动失败」加一个 `Errno` 等于没说话。这条钉住三件事：
+    /// 报出解析后的绝对路径、报出当前工作目录、给出三条排查方向。
+    #[tokio::test]
+    async fn missing_host_dir_error_is_actionable() {
+        let mut cfg = AppConfig::default();
+        cfg.hooks.enabled = true;
+        cfg.hooks.dir = "definitely/not/a/real/dir".to_string();
+
+        // 造一个假的执行部 —— 这个测试在走到「起进程」之前就该失败。
+        let exec = {
+            let dir = std::env::temp_dir().join(format!("jarvis-hookasm-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("fake-exec");
+            std::fs::write(&exe, b"stub").unwrap();
+            jarvis_brain::executor_stdio::StdioExecutor::spawn(
+                &exe.to_string_lossy(),
+                &[],
+            )
+            .await
+        };
+        // 造不出来就跳过：这条测的是错误信息，不是执行部
+        let Ok(exec) = exec else {
+            eprintln!("跳过：造不出假执行部");
+            return;
+        };
+
+        let err = crate::hook_host::spawn_hook_host(&cfg, std::sync::Arc::new(exec))
+            .await
+            .expect_err("目录不存在时应当失败");
+        let msg = format!("{err:#}");
+
+        assert!(msg.contains("host.py"), "要点名缺的是哪个文件：{msg}");
+        assert!(
+            msg.contains("definitely/not/a/real/dir") || msg.contains("definitely\\not\\a\\real\\dir"),
+            "要报出配置里写的那个路径：{msg}"
+        );
+        assert!(msg.contains("enabled"), "要告诉人怎么关掉它：{msg}");
+    }

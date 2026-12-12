@@ -38,6 +38,7 @@ mod ingress;
 ///
 /// 三个数据源（工具表 / 人格库 / 配置）分属三层，所以实现在装配层而不是
 /// `jarvis-brain` —— 见模块文档的依赖方向说明。
+mod hook_host;
 mod host_abilities;
 mod kb_api;
 mod kb_state;

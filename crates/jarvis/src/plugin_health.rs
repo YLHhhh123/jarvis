@@ -60,6 +60,44 @@ pub struct PluginHealthState {
     /// 放弃之后所有对话调用直接失败，直到人工介入。这是**必须报**的状态：
     /// 否则从外部看只是「对话不好用了」。
     given_up: Option<Arc<AtomicBool>>,
+    /// 跨进程钩子宿主的状态（`[hooks]`）。
+    ///
+    /// # 为什么与上面那几个字段分开
+    ///
+    /// 上面几个描述的是**对话 provider** 的隔离形态（`[llm] isolate`）。
+    /// 这里是**钩子宿主**（`[hooks]`）—— 两件不同的事：
+    ///
+    /// - provider 挂了 = 说不了话
+    /// - 钩子宿主挂了 = 能说话，但插件不工作
+    ///
+    /// 混在一个字段里会让 `doctor` 报「插件异常」而用户以为对话要坏了。
+    hook_host: HookHostHealth,
+}
+
+/// 钩子宿主的健康状态。
+///
+/// 三态而非两态：`Off`（没开）与 `Failed`（开了但起不来）是**不同的**。
+/// 前者是配置选择，后者是故障 —— 混成一个「没有钩子」会让真正的故障
+/// 看起来像正常配置。
+#[derive(Debug, Clone, Default)]
+pub enum HookHostHealth {
+    /// `[hooks] enabled = false`，或根本没有这一节。
+    #[default]
+    Off,
+    /// 宿主起来了。
+    Running {
+        /// 宿主自报的标识（`py-host:1234@hostname`）。
+        host_id: String,
+        /// 它挂了多少个钩子。
+        hooks: usize,
+        /// 它提供了多少个工具。
+        tools: usize,
+    },
+    /// 开了但起不来。`reason` 是给运维看的那句话。
+    Failed {
+        /// 失败原因（已经是可以直接贴给用户看的一段话）。
+        reason: String,
+    },
 }
 
 impl PluginHealthState {
@@ -83,6 +121,9 @@ impl PluginHealthState {
             host_dead: Some(dead),
             restarts: None,
             given_up: None,
+            // 钩子宿主是另一件事（`[hooks]` vs `[llm] isolate`）：
+            // 构造 provider 的隔离形态时它还没被决定。
+            hook_host: HookHostHealth::Off,
         }
     }
 
@@ -100,6 +141,7 @@ impl PluginHealthState {
             host_dead: Some(dead),
             restarts: Some(Arc::new(std::sync::atomic::AtomicU64::new(restarts))),
             given_up: Some(Arc::new(AtomicBool::new(given_up))),
+            hook_host: HookHostHealth::Off,
         }
     }
 
@@ -119,6 +161,7 @@ impl PluginHealthState {
             host_dead: Some(dead),
             restarts: Some(restarts),
             given_up: Some(given_up),
+            hook_host: HookHostHealth::Off,
         }
     }
 
@@ -153,6 +196,33 @@ impl PluginHealthState {
         self.host_dead
             .as_ref()
             .map(|d| d.load(Ordering::Relaxed))
+    }
+
+    /// 钩子宿主的状态。
+    pub fn hook_host(&self) -> &HookHostHealth {
+        &self.hook_host
+    }
+
+    /// 记下「钩子宿主起来了」。
+    pub fn with_hook_host_running(mut self, host_id: String, hooks: usize, tools: usize) -> Self {
+        self.hook_host = HookHostHealth::Running {
+            host_id,
+            hooks,
+            tools,
+        };
+        self
+    }
+
+    /// 记下「钩子宿主起不来」。
+    ///
+    /// # 为什么保留失败原因而不是只记一个布尔
+    ///
+    /// 「插件不可用」这句话对运维没有帮助 —— 他需要知道是解释器找不到、
+    /// 依赖没装、还是协议版本不匹配。原因在这里存着，`doctor` 与
+    /// `/v1/health` 原样报出去。
+    pub fn with_hook_host_failed(mut self, reason: String) -> Self {
+        self.hook_host = HookHostHealth::Failed { reason };
+        self
     }
 }
 

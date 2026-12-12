@@ -97,6 +97,20 @@ pub struct AppConfig {
     /// `Orchestrator`，行为与改造前逐字相同。这条默认值是整次改造的
     /// 向后兼容基石 —— 现有 773 个测试全靠它保持绿。
     pub team: TeamSection,
+    /// 跨进程钩子宿主（`[hooks]`）。
+    ///
+    /// **缺省关闭**：没有 `[hooks]` 节时 `enabled = false`，装配方走进程内
+    /// 内置插件，行为与改造前逐字相同。
+    ///
+    /// # 为什么必须显式打开
+    ///
+    /// 打开意味着**多起一个子进程**（Python 解释器 + 64 个插件模块）。
+    /// 那带来启动延迟、内存占用与一个新的失败点。而这些代价只在「你真的
+    /// 要用 Python 插件」时才值得付 —— 只跑内置 Rust 插件的部署不该背它。
+    ///
+    /// 反过来，默认关掉也让这次改造对既有部署**零影响**：不写这一节，
+    /// 装配出来的东西与之前逐字相同。
+    pub hooks: HooksSection,
     /// 大脑插件覆盖层（`[brain.plugins.*]`）。
     ///
     /// **这是覆盖层，不是替代品**：`[llm]` / `[audio.*]` / `[team]` 这些
@@ -902,6 +916,85 @@ impl CronSection {
 ///
 /// 内置三个智能体（coder / researcher / ops）的 `description` 与
 /// `system_prompt` 写死在 `jarvis_brain::team::builtin_agent_specs()` 里。
+/// 跨进程钩子宿主配置（`[hooks]`）。
+///
+/// # 它是什么
+///
+/// Jarvis 的插件有两类形态：
+///
+/// - **进程内**（`PluginRegistry::with_builtins()`）：编译进二进制的 Rust
+///   插件，零启动开销，但改一个插件要重新编译
+/// - **跨进程**（本节）：一个 Python 子进程，通过 JSON Lines over stdio
+///   与内核说话。改插件只是改一个 `.py` 文件
+///
+/// 第二类让「写插件」的门槛降到「会写 Python 函数」。代价是多一个进程。
+///
+/// # 两类插件的关系
+///
+/// **并存，不是替代**。进程内的继续跑（它们处理的是内核自己的机制，比如
+/// 记忆注入），跨进程的额外挂上（它们处理的是业务逻辑）。所以打开本节
+/// 不会关掉任何既有能力。
+///
+/// # 起不来会怎样
+///
+/// **内核继续跑，只是没有钩子。** 这是刻意的：插件是增强，不是前提。
+/// 一个插件宿主挂了不该让整个服务拒绝启动 —— 那样一次配置手滑就等于
+/// 全站不可用。失败会被记进 `plugin_health`，`/v1/health` 与 `doctor`
+/// 都能看到。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct HooksSection {
+    /// 总开关。
+    ///
+    /// `false` 时装配方完全不构造钩子宿主，与没有这一节逐字相同。
+    pub enabled: bool,
+    /// 宿主程序。缺省 `python` —— 走 PATH。
+    ///
+    /// 想锁定具体解释器时写绝对路径（`/usr/bin/python3` /
+    /// `C:\\Python312\\python.exe`）。这与 `[llm] isolate` 那边同一条口径：
+    /// 装配方不猜解释器位置，交给部署方决定。
+    pub command: String,
+    /// 传给宿主的参数。
+    ///
+    /// 缺省是 `["host.py"]`（相对插件目录）。想加 `-u`（无缓冲输出）之类
+    /// 的开关时往这里加 —— 无缓冲对跨进程日志很重要，但它会让宿主
+    /// 启动稍慢，所以不默认开。
+    pub args: Vec<String>,
+    /// 宿主目录（`host.py` 所在）。缺省 `adapters/plugin-host-py`。
+    ///
+    /// 相对路径按**进程当前目录**解析，与 `[exec]` 那边一致。
+    pub dir: String,
+    /// 插件目录（相对 `dir`）。缺省 `plugins`。
+    ///
+    /// 宿主只加载这个目录下的插件。设成空串等于「不加载任何插件」——
+    /// 那是合法的，用来验证「宿主起来了但没有插件」这种状态。
+    pub plugins_dir: String,
+    /// 单次钩子调用的超时（秒）。
+    ///
+    /// 超时按**放行**处理，不是拦下 —— 拦下会让用户看到莫名的拒绝，
+    /// 而超时的原因可能在宿主侧。默认 5 秒：钩子是「过路检查」，
+    /// 拖住它就是拖住整轮对话。
+    pub hook_timeout_seconds: u64,
+    /// 单次平台动作的超时（秒）。默认 30 —— 发消息可能真的慢。
+    pub action_timeout_seconds: u64,
+}
+
+impl Default for HooksSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            command: "python".to_string(),
+            args: vec!["host.py".to_string()],
+            dir: "adapters/plugin-host-py".to_string(),
+            plugins_dir: "plugins".to_string(),
+            hook_timeout_seconds: 5,
+            action_timeout_seconds: 30,
+        }
+    }
+}
+
+/// 多智能体团队配置（`[team]`）。
+///
 /// 理由：主代理的分诊质量完全押在这两段文字上，而配置文件里一次手滑
 /// （把 description 改成「一个智能体」）会让分诊静默失效，
 /// 且没有任何编译期或运行期信号。
@@ -1701,6 +1794,8 @@ impl Default for AppConfig {
             server: ServerSection::default(),
             // 团队默认整体关闭：没有 `[team]` 节就什么都不配（向后兼容基石）
             team: TeamSection::default(),
+            // 钩子宿主默认关闭：不写 `[hooks]` 就不起 Python 子进程
+            hooks: HooksSection::default(),
             // 插件覆盖层默认空：空 = 完全走老配置节转换，现有部署行为零变化
             brain: crate::brain_plugins::BrainSection::default(),
             // 定时任务默认关闭：没有 `[cron]` 节就不起调度器（向后兼容）
