@@ -1,0 +1,42 @@
+id = "tattle"
+main = "main.py"
+version = "1.0.0"
+description = "LLM 告状机：告状文案 + 证据格式化 + 违规封禁（私聊发送与合并转发需平台能力）"
+capabilities = ["tools", "hooks"]
+status = "partial"
+requires_actions = ["session.context", "message.send_text"]
+
+# 原插件的配置在 _conf_schema.json 里由 WebUI 渲染。Jarvis 宿主不注入配置，
+# 这里写平，由插件自己读（见 main.py 的 _load_config）。
+[config]
+# 告状正文模板。可用占位符：
+#   {accused} {reason} {content} {sender_id} {sender_name} {session_id} {evidence}
+message_template = """【LLM 告状】
+被告状对象：{accused}
+理由：{reason}
+内容：{content}
+来源：{sender_name}({sender_id})
+会话：{session_id}"""
+
+# 告状接收人的 uid 列表（私聊发给这些人）。
+receiver_uids = []
+
+# 是否把最近消息作为证据附上。
+forward_recent_messages = true
+# 附几条证据（上限 100）。
+recent_message_count = 5
+
+# --- 自动封禁 ---
+# 同一人多长时间窗口内累计违规。
+ban_window_hours = 1.0
+# 累计几次触发封禁。
+ban_max_violations = 3
+# 封禁多久（小时）。
+ban_duration_hours = 12.0
+# 管理员豁免（防止自动封禁把主人锁在门外）。
+ban_exempt_admins = true
+# 封禁提示模板，可用占位符 {banned_time}。
+ban_message_template = "您已因违反使用条约而被封禁，剩余时间{banned_time}小时！"
+
+# 封禁状态落盘路径。留空表示不落盘（进程内状态）。
+state_path = ""

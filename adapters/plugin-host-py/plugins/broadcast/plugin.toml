@@ -1,0 +1,25 @@
+id = "broadcast"
+main = "main.py"
+version = "1.0.0"
+description = "广播助手：群发清单/查重/取证/撤回计划（实际投递与转发需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["session.context", "message.send_text"]
+
+# 原插件的配置项在 _conf_schema.json 里，由 AstrBot 的 WebUI 渲染。
+# Jarvis 宿主不给插件注入配置（loader 用 record.cls() 无参实例化），
+# 所以配置写在这里，由插件自己读（见 main.py 的 _load_config）。
+[config]
+# 每个目标发送前的随机延迟上限（秒），降低群发风控风险。
+broadcast_max_delay = 1.1
+# 查重时看最近多少条消息；0 表示关掉查重。
+history_check_count = 10
+# 保留多少批广播记录（超出后丢掉最早的批次，只影响能否撤回）。
+record_retention_count = 100
+# 发广播时是否跳过命令发出的那个会话，避免在源头重复发一条。
+skip_source = true
+# 关闭广播的群号 / 好友号。
+disable_gids = []
+disable_uids = []
+# 状态文件路径。留空表示不落盘（进程内状态）。
+state_path = ""

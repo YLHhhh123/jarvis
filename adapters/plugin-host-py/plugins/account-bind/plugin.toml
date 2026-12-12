@@ -1,0 +1,27 @@
+id = "account-bind"
+main = "main.py"
+version = "1.1.0"
+description = "大小号绑定：会话合并 + 好感度按主号累计（纯状态机，无需平台能力）"
+capabilities = ["tools", "hooks"]
+status = "complete"
+requires_actions = []
+
+# 原插件配置在 _conf_schema.json。Jarvis 宿主不注入配置，这里写平由插件自己读。
+[config]
+# 总开关。
+enabled = true
+# 好感度总开关。
+affection_enabled = true
+# 是否把好感度注入 system prompt。
+inject_affection = true
+# 普通发言加多少点。
+affect_on_message = 1
+# 被 @ 时加多少点。
+affect_on_mention = 2
+# 好感度口径：global=全局共享（默认），group=按群独立。
+affection_scope = "global"
+# 永远按群独立的群号（即使 scope=global）。
+affection_separate_groups = []
+# 数据目录：bindings.json 与 affection.json 的落点。
+# 留空表示只在内存里（不落盘）—— 生产建议填一个目录。
+data_dir = ""

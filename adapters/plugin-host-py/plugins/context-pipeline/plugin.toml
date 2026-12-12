@@ -1,0 +1,87 @@
+id = "context-pipeline"
+main = "main.py"
+version = "1.0.0"
+description = "上下文注入管线：按显式阶段表驱动群语境/跨群记忆/世界书/时间感知/主动回复提示词/压缩，取代六个插件各抢一个钩子、靠 priority 排队"
+capabilities = ["hooks", "tools"]
+
+# 原插件的配置在 _conf_schema.json 里，由 AstrBot 的 WebUI 渲染。
+# Jarvis 的宿主不给插件注入配置（loader 用 record.cls() 无参实例化），
+# 所以配置写在这个 [config] 段里，由插件自己读（见 _shared/plugin_config.py）。
+#
+# 阶段开关两种写法都认，平铺优先：
+#   stage_<key> = true          ← 平铺（推荐）
+#   [config.stages]             ← 早期写法，仍然兼容
+#     <key> = false
+[config]
+enabled = true
+log_enabled = false
+
+# ---- 阶段开关（key 与 stages.py 的 STAGE_SPECS 一致）----
+stage_group_context = true
+stage_cross_group_memory = true
+# self_learning 是 67,502 行的巨型插件，不在 B 批（DECISIONS 簇一：留 C 批）。
+# 阶段位置保留（order=300），实现是占位，永远跳过。
+stage_self_learning = false
+stage_worldbook = true
+stage_llm_perception = true
+stage_active_reply_prompt = true
+stage_prompt_compress = true
+
+# ---- 自攒历史 ----
+history_enabled = true
+history_per_key_limit = 300
+history_max_keys = 400
+# 留空 = <插件目录>/var/history
+history_path = ""
+
+# ---- group_context（原 astrbot_plugin_group_context）----
+gc_enabled = true
+# 每次注入多少条（原生 1-50，缺省 20）
+gc_inject_count = 20
+# 是否把 assistant 的回复也算进「群聊语境」（原生只收群成员发言，默认 false）
+gc_include_assistant = false
+# 提示词里已有内置 group_icl 注入块时跳过，避免重复（原生同款判据）
+gc_skip_if_builtin = true
+# group_id 缺席时在注入块里写明「范围是会话级」，别让模型以为看到了整个群
+gc_note_degraded = true
+
+# ---- cross_group_memory（原 astrbot_plugin_cross_group_memory）----
+cgm_enabled = true
+cgm_user_inject_count = 10
+cgm_pair_inject_count = 6
+cgm_group_inject_count = 8
+cgm_max_total_inject = 30
+cgm_pair_window_seconds = 300
+cgm_note_degraded = true
+
+# ---- worldbook（原 astrbot_plugin_worldbook）----
+wb_enabled = true
+# 单次请求最多注入几条（原生 max_inject_count）
+wb_max_inject_count = 5
+# false = 同 priority 的条目只留一条（新覆盖旧），与原实现一致
+wb_allow_same_priority = false
+# 留空 = <插件目录>/var/worldbook.json
+wb_path = ""
+
+# ---- llm_perception（原 astrbot_plugin_LLMPerception）----
+perception_enabled = true
+perception_holiday = true
+perception_festival = true
+perception_solar_term = true
+perception_platform = true
+perception_note_degraded = false
+
+# ---- active_reply_prompt（原 astrbot_plugin_customized_active_reply_prompt）----
+ap_enabled = true
+# 留空 = 不替换（原生同样「替换文本为空就跳过」）
+active_reply_prompt = ""
+# true = 即使提示词里没有 "please react to it" 锚点也追加这段提示词
+ap_force = false
+
+# ---- prompt_compress（原 astrbot_plugin_prompt_compress）----
+compress_enabled = true
+compress_gc_max_lines = 10
+compress_gc_max_chars = 1500
+compress_cgm_max_lines = 8
+compress_cgm_max_chars = 1200
+compress_sp_max_chars = 8000

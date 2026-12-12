@@ -21,6 +21,12 @@ PREFIX = "[echo] "
 #: 出现这个词的请求会被钩子拦下 —— 用来演示 Blocked 的样子。
 DENY_WORD = "禁词"
 
+#: 出现这个词的请求会被**静默**拦下（一个字都不回）—— 用来演示
+#: `Blocked(silent=True)`。与 `DENY_WORD` 分开是有意的：
+#: 静默与非静默在用户侧是「什么都看不到」vs「看到一句话」的天壤之别，
+#: 一个示例插件应当把两种都演示出来。
+SILENT_WORD = "静默"
+
 
 @plugin(
     id="echo",
@@ -71,6 +77,9 @@ class EchoPlugin:
         for message in ctx.get("messages", []):
             text += message.get("content", "")
 
+        if SILENT_WORD in text:
+            # 静默拦下：内核不调 LLM，也不产生任何回复。
+            return Blocked(reason="这条消息不该出现在对话里", silent=True)
         if DENY_WORD in text:
             return Blocked(reason="这句话里有不该出现的词")
         if "改写" in text:

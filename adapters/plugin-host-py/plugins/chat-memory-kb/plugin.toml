@@ -1,0 +1,53 @@
+id = "chat-memory-kb"
+main = "main.py"
+version = "1.1.0"
+description = "每日按话题/按用户总结聊天写入知识库；对话时检索注入（采集/拼装/命名 complete，总结需内核调模型）"
+capabilities = ["hooks", "tools"]
+status = "partial"
+
+[config]
+# 总开关
+enabled = true
+# 日志目录（相对插件目录）：logs/<会话>/<日期>.jsonl
+logs_dir = "var/logs"
+# 状态文件（相对插件目录）
+state_path = "var/state.json"
+# 工具调用时的最小间隔（小时）。0 = 每次都跑。
+# 严格定时需要内核 cron 每天调一次 chatmem_run。
+summary_interval_hours = 24
+# 缺省总结哪一天：today / yesterday
+summary_scope = "today"
+# 本地时间偏移（小时）。零依赖不引 tzdata，按固定偏移取「今天」。
+timezone_offset_hours = 8
+# 是否记录图片（由适配器先把图片转成文字描述再传进来）
+record_images = true
+# 是否记录私聊
+record_private = true
+# 不记录的会话（按前缀匹配）
+exclude_sessions = []
+# 单会话单日最少消息数（达到才总结）
+min_session_messages = 1
+# 每会话每日话题数上限（0 = 不限）
+max_topics_per_day = 0
+# 单次送给模型的转写上限（超出自动分段）
+max_transcript_chars = 30000
+# 按话题生成文档
+write_topic_files = true
+# 按用户生成当天文档
+write_user_files = true
+# 额外维护滚动长期档案（用旧档案 + 当天要点合并）
+profile_rollup = true
+# 对话时自动检索注入
+inject_enabled = true
+# 注入几条
+inject_top_k = 5
+# 查询短于此长度不注入
+inject_min_chars = 2
+# 只在哪些 stage 注入（decide / summarize / summarize_internal）
+# 只注入 decide：summarize 阶段注入会让模型把「总结执行结果」变成「回忆往事」
+inject_stages = ["decide"]
+# 工具返回值里记忆块的最大字符数
+tool_max_chars = 4000
+kb_base_url = "http://127.0.0.1:8787"
+kb_api_key = ""
+request_timeout = 15.0

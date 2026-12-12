@@ -1,0 +1,36 @@
+id = "kb-topic-ask"
+main = "main.py"
+version = "2.0.0"
+description = "新对话时向模型提示该用户可用的话题记录，并提供 recall_topic_memory 工具（取正文降级为检索片段）"
+capabilities = ["hooks", "tools"]
+status = "partial"
+
+[config]
+# 总开关
+enabled = true
+# 是否注入「可用清单」提示
+hint_enabled = true
+# 是否允许 recall_topic_memory 工具
+tool_enabled = true
+# 距上次 LLM 互动超过多少分钟算「新对话」
+idle_minutes = 60
+# 提示里最多列几条
+hint_max_items = 5
+# 用户名短于此长度时关闭子串匹配（防单字名匹上所有文档）
+min_name_len = 2
+# 工具返回值里正文的最大字符数
+tool_max_chars = 3000
+# 文档名列表的缓存秒数（每次新对话全量列知识库太贵）
+cache_ttl_seconds = 300
+# 缓存最多留几条（超出按时间最旧淘汰）
+cache_max_entries = 64
+# /话题开关 的应答词
+yes_keywords = "开,启用,1,y,yes,on"
+no_keywords = "关,关闭,0,n,no,off"
+# 优先用工具参数里的 user_name（协议 ident 里没有 sender_name）
+prefer_user_name_arg = true
+# 状态文件（相对插件目录）
+state_path = "var/state.json"
+kb_base_url = "http://127.0.0.1:8787"
+kb_api_key = ""
+request_timeout = 15.0

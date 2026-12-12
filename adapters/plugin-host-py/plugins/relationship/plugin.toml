@@ -1,0 +1,42 @@
+id = "relationship"
+main = "main.py"
+version = "0.2.0"
+description = "人际关系管理：好友申请/群邀请审批状态机、通知判定、关系图谱（平台动作需宿主能力）"
+capabilities = ["tools"]
+
+# 原插件 config 保留同名键（manage_group / manage_users / auto_agree_* /
+# auto_reject_* / *_blacklist / max_ban_days / block_small_group /
+# min_group_size / max_group_size / max_group_capacity / kick_block_* /
+# mutual_blacklist），其余是移植时新增的运维项。
+[config]
+# 审批群号（空 = 只私聊审批员）
+manage_group = ""
+# 审批员名单（平台管理员由宿主通过 is_admin 传入，不用写这里）
+manage_users = []
+
+# 申请自动规则（原插件同名同义）
+auto_agree_friend = false
+auto_reject_friend = false
+auto_agree_group = false
+auto_reject_group = false
+
+# 黑名单（原插件同名同义）
+user_blacklist = []
+group_blacklist = []
+
+# 待审批多久自动失效（小时；0 = 永不过期）。
+# 原插件没有这一项 —— flag 是一次性凭据，过期后回传必然失败，留着没意义。
+request_ttl_hours = 72.0
+
+# 通知规则（原插件 max_ban_days 换成小时，避免浮点除法）
+max_ban_hours = 24.0
+block_small_group = false
+min_group_size = 5
+max_group_size = 0
+max_group_capacity = 200
+kick_block_user = false
+kick_block_group = false
+mutual_blacklist = []
+
+# 数据目录。留空 = <插件目录>/data，或 $JARVIS_DATA_DIR/relationship。
+data_dir = ""

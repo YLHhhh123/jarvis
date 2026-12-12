@@ -1,0 +1,86 @@
+id = "wakepro"
+main = "main.py"
+version = "0.1.0"
+description = "唤醒流水线：防抖→阻塞→提及→智能唤醒→JEV→指令屏蔽→沉默检测，七阶段状态机 + 步骤级白黑名单（partial：防抖撤回不了已发请求、group_id 恒 null、无真静默）"
+capabilities = ["hooks", "tools"]
+status = "partial"
+
+[config]
+# 全局黑名单会话：命中即丢弃整轮（原插件 event.stop_event()）
+global_blacklist = []
+# 本 Bot 的 id。用于文本里判定「@我」，留空则只认唤醒词
+bot_id = ""
+# 丢弃时不回复（协议 v4 的 Blocked.silent；宿主当前会拍平，见 README）
+silent_block = true
+# 丢弃时给用户的话。留空 = 内核那句中性文案
+blocked_reply = ""
+# 阶段内日志（走 stderr）
+log_debug = false
+
+# 前缀触发判定用的唤醒前缀（与 cmd-guard 同一口径）
+wake_prefix = ["/", "!", "#", "／", "！", "＃"]
+
+[config.pipeline]
+# 流水线顺序写死，这里只控制**启用哪些**阶段（与原插件一致）
+steps = ["debounce", "block", "mention", "wake", "jev", "command", "silence"]
+# 步骤级白名单：这些会话/用户跳过 whitelist_steps 里列出的阶段
+whitelist = []
+whitelist_steps = ["block", "command", "silence"]
+# 步骤级黑名单：这些会话/用户跳过 blacklist_steps 里列出的阶段
+blacklist = []
+blacklist_steps = ["mention", "wake", "jev"]
+
+[config.debounce]
+listen_seconds = 3.0
+max_merge_count = 3
+message_types = ["normal", "at", "reply"]
+
+[config.block]
+wake_cd = 0.5
+block_qqbot = true
+reread = true
+keywords = []
+
+[config.mention]
+names = []
+admin_names = ["宝贝", "宝宝"]
+disable_reply_wake = false
+disable_reply_other_wake = false
+disable_at_other_wake = false
+
+[config.wake]
+prolong = 8.0
+similar = 0.49
+ask = 0.88
+bored = 0.6
+interest = 0.53
+prob = 0.0005
+interest_words_str = [
+  "变量 函数 循环 调试 注释 算法",
+  "浪漫 约会 陪伴 爱意 亲密 关怀",
+]
+
+[config.command]
+builtin_cmds = [
+  "llm", "t2i", "tts", "sid", "op", "wl", "dashboard_update", "alter_cmd",
+  "provider", "model", "plugin", "plugin ls", "new", "switch", "rename",
+  "del", "reset", "history", "persona", "tool ls", "key", "websearch",
+]
+block_builtin = false
+block_prefix_cmd = false
+block_prefix_llm = false
+
+[config.silence]
+shutup = 0.69
+insult = 0.69
+ai = 0.69
+multiple = 500
+
+[config.jev]
+jev_api_key = ""
+jev_api_url = "https://api.typesafe.ai/v1/systemone"
+jev_model = "jev-latest"
+jev_threshold = 0.7
+jev_timeout_seconds = 10
+jev_retries = 0
+history_messages = 10

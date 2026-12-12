@@ -1,0 +1,43 @@
+id = "game_vm"
+main = "main.py"
+version = "0.2.0"
+description = "AI 陪玩（虚拟机）：游戏状态机、会话、观测与动作解析（VM 控制需宿主能力）"
+capabilities = ["tools"]
+
+# 原插件 config 保留同名键（enabled / require_user_session /
+# session_idle_minutes / allowed_users / bridge_url / bridge_token），
+# 其余是移植时新增的运维项。
+#
+# 注意 TOML 语义：写了 [config.vision] 子表后，后面的键都归那张子表。
+# 所以标量键必须全写在最前面。
+[config]
+# 总开关兜底。原插件默认 false（默认禁止），照搬。
+enabled = false
+# 管理员 /陪玩 开关 on 不带分钟数时用这个
+default_enable_minutes = 20
+# 是否要求用户先开局（原插件同名）
+require_user_session = true
+# 会话空闲多少分钟算过期（原插件同名）
+session_idle_minutes = 10
+# 操作台日志保留行数
+console_lines = 80
+# 允许使用陪玩的用户（空 = 所有人）。可写裸 id 或 平台:id。
+allowed_users = []
+# 默认虚拟机名
+default_vm = ""
+# 控制桥（tools/vm_bridge）。留空 = 未配置，闸门会拒绝并说明
+bridge_url = ""
+bridge_token = ""
+bridge_timeout = 30.0
+# 数据目录。留空 = <插件目录>/data，或 $JARVIS_DATA_DIR/game_vm。
+data_dir = ""
+
+[config.vision]
+# 是否启用截图转文字（原插件 vision.enabled）
+enabled = true
+# 解析用的系统提示（原插件 vision.system_prompt）
+system_prompt = "你是游戏画面解析助手。只输出客观可见的信息：界面上的按钮文字、数字、棋盘状态、当前提示。不要编造看不清的内容。"
+# 输出上限（原插件 vision.max_tokens）
+max_tokens = 512
+# 调用超时（秒）
+timeout = 60.0

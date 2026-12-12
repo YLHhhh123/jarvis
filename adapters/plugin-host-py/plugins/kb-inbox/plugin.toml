@@ -1,0 +1,40 @@
+id = "kb-inbox"
+main = "main.py"
+version = "1.0.0"
+description = "内容投稿 → 审批 → 入公共知识库：七类内容判定、状态机、判重、KB 写入（整理需内核调模型）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["message.send_text"]
+
+[config]
+# 总开关
+enabled = true
+# 写进知识库的标题前缀。必须能区分「人工投稿」与其它来源
+# （dsh_ 记忆 / learn_ 学习 / chatmem_ 每日总结），否则孤儿排查会删错。
+doc_prefix = "inbox_"
+# 审批群 / 审批会话（群号或 chat_id）。留空 = 通知发不出去但记录照建。
+approve_chat_id = ""
+# 拒绝时是否通知投稿人
+notify_submitter = true
+# 管理员投稿免审批，直接进处理
+admin_auto_approve = false
+# 单条引用的媒体大小上限（MB）
+max_file_mb = 50
+# 视频下载大小上限（MB）
+video_max_mb = 500
+# yt-dlp 可执行路径。留空 = 视频投稿只能人工处理（宿主零依赖代跑外部程序）。
+ytdlp_path = ""
+# 投稿记录（相对插件目录）
+state_path = "var/records.json"
+# 媒体落盘目录（相对插件目录）
+media_dir = "var/media"
+# 整理用的 system prompt
+clean_prompt = """你是知识库整理助手。把用户提供的原始内容整理成一篇结构清晰的知识库文档。要求：
+1. 只输出文档正文，不要任何寒暄、解释、前言或额外说明；
+2. 用 Markdown 标题、列表、表格规范组织内容，保留原文层级；
+3. 修正明显的错别字与乱码，不得虚构原文没有的信息；
+4. 原文包含代码时保留代码并用代码块标注语言；
+5. 若用户给出附加要求，优先满足附加要求。"""
+kb_base_url = "http://127.0.0.1:8787"
+kb_api_key = ""
+request_timeout = 15.0

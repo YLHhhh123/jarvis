@@ -1,0 +1,31 @@
+id = "music"
+main = "main.py"
+version = "0.1.0"
+description = "点歌：多平台搜索、选歌解析、歌词文本（卡片/语音/文件发送需平台能力）"
+capabilities = ["tools"]
+
+[config]
+# 默认平台（原插件 default_player_name）。
+# netease / qq / kugou / kuwo / baidu / 1ting / migu / lizhi / qingting /
+# ximalaya / 5singyc / 5singfc / kg
+default_platform = "netease"
+# 一次搜几首（原插件 song_limit）。
+song_limit = 5
+# list = 列候选让用户选；single = 只取第一首（原插件 select_mode）。
+select_mode = "list"
+# 发送模式优先级（原插件 send_modes）。可写「卡片(1)」这种带注释形式。
+send_modes = ["card", "record", "file", "text"]
+# 哪些平台能发语音 / 文件（原插件同名同义）。
+record_supported = ["aiocqhttp", "qq_official"]
+file_supported = ["aiocqhttp", "qq_official"]
+# 是否尝试拉歌词（原插件 enable_lyrics）。
+enable_lyrics = true
+# 单次请求超时（秒）。
+timeout = 20
+# 两个搜索端点。改成别的值只为让测试指向本地假服务；生产别动。
+netease_api = "https://music.163.com/api/search/get/web"
+txqq_api = "https://music.txqq.pro/"
+# 歌词 / 补充信息端点（meting）。留空 = 不拉歌词。
+lyrics_api = "https://api.qijieya.cn/meting/"
+# 单条文本字符上限（防超长消息）。
+max_text_chars = 1200

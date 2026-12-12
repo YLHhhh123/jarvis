@@ -1,0 +1,23 @@
+id = "web_learner"
+main = "main.py"
+version = "0.1.0"
+description = "上网自学：网页 → 提取正文 → 导入 Jarvis 知识库（partial：视频/PDF/订阅/批量需工作流服务）"
+capabilities = ["tools"]
+
+# 对应原插件 _conf_schema.json 的关键项（workflow_url 系列已被「自己抓」取代）。
+[config]
+# Jarvis 知识库地址（/v1/kb/*）。
+kb_base_url = "http://127.0.0.1:8787"
+# 知识库鉴权（服务端未设密码时留空）。
+kb_api_key = ""
+# 单次抓取超时（秒）。
+timeout = 20
+# 单页最多读多少字节（超过即截断，抓取结果里会标 fetch_truncated）。
+max_bytes = 4194304
+# 入库标题前缀，用来区分来源（例如 "网页:"）。
+doc_prefix = ""
+# 单篇正文最多存多少字符（0 表示不截）。
+max_doc_chars = 120000
+# 是否允许抓本机/内网地址。默认 false —— 内网地址要显式打开。
+allow_private_hosts = false
+user_agent = "jarvis-plugin-web_learner/0.1.0"

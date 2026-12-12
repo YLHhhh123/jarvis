@@ -1,0 +1,47 @@
+id = "pc-remote"
+main = "main.py"
+version = "1.2.0"
+description = "AI 远程控制 Windows：命令白名单 + 路径白名单 + 进程保护 + 三层闸 + 审计（默认关闭）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = []
+
+# ⚠️ 高危能力。下面两个开关**默认都是 false**，必须同时打开才生效：
+#   1) enable_pc_remote —— 总闸
+#   2) explicit_consent —— 明示同意（防「为了试一下打开总闸，之后忘了关」）
+[config]
+enable_pc_remote = false
+explicit_consent = false
+
+# 目标机上的 Agent 地址与 token。
+agent_url = ""
+token = ""
+# HTTP 超时（秒）。
+timeout_seconds = 90
+# 单次输出最多回多少字符（防止撑爆上下文）。
+max_output_chars = 6000
+
+# --- 命令白名单（**不是黑名单**） ---
+# 只有这里列出的程序能跑；命令里的每一段都要过。留空数组表示用代码内的
+# DEFAULT_ALLOWED_PROGRAMS。想放宽只能在这里加，不要在调用里绕。
+allowed_programs = [
+  "echo", "write-output", "dir", "ls", "get-childitem",
+  "get-content", "cat", "type", "get-item", "get-itemproperty",
+  "select-object", "where-object", "sort-object", "measure-object",
+  "format-table", "format-list", "out-string", "convertto-json",
+  "systeminfo", "ipconfig", "hostname", "whoami", "get-process",
+  "get-service", "get-date", "get-location", "pwd", "get-volume",
+  "ping", "nslookup", "tracert", "test-netconnection",
+]
+# 额外允许的程序（与 allowed_programs 合并）。
+extra_allowed_programs = []
+
+# --- 路径白名单 ---
+# pc_file / pc_open 只允许碰这些根目录下的路径。**留空 = 默认拒绝任何路径**。
+allowed_roots = []
+# 关掉根目录检查（仍然挡 .. 穿越）。除非在隔离的测试机上，不要开。
+allow_any_path = false
+
+# --- 审计 ---
+# 审计日志落盘路径（JSONL）。留空则只在内存里保留最近 200 条。
+audit_log_path = ""

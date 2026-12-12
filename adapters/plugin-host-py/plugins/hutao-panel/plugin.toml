@@ -1,0 +1,56 @@
+id = "hutao-panel"
+main = "main.py"
+version = "1.3.0"
+description = "胡桃面板：配置驱动的功能总览，三种视图 + 官方通道降级渲染（纯数据+渲染）"
+capabilities = ["tools"]
+status = "complete"
+requires_actions = []
+
+# 原插件的面板内容在 _conf_schema.json 的 sections（template_list）。
+# Jarvis 宿主不注入配置，这里用 TOML 的 array-of-tables 表达同样的结构。
+# 插件在 sections 为空时会回退到代码内的 DEFAULT_SECTIONS。
+[config]
+panel_title = "胡桃面板"
+panel_intro = "你好呀，这里是胡桃的功能面板。带 `/` 的命令直接发送即可使用。"
+panel_footer = "面板内容由管理员手工维护；输入 /胡桃 可随时再次查看。"
+# 折行宽度（显示列数，全角算 2）。
+wrap_width = 46
+# 默认通道单条消息的字符上限；0 表示不限。
+max_chars = 2500
+# 全无说明时的条目布局：inline（折行）或 lines（逐条）。
+layout = "inline"
+# 分类目录里是否显示每类条数。
+show_counts = true
+# 默认视图：category（分类目录）或 full（完整清单）。
+default_view = "category"
+# QQ 官方通道单条消息的字符硬上限（被动回复窗口窄）。
+qq_official_max_chars = 500
+
+[[config.sections]]
+name = "娱乐互动"
+entries = """
+/贴表情  给引用的消息贴表情
+/赞我  给自己或 @ 的人点赞
+"""
+
+[[config.sections]]
+name = "搜索查询"
+entries = """
+/搜消息  在群历史里搜关键词
+/群上下文  看最近群聊摘要
+"""
+
+[[config.sections]]
+name = "群与内容"
+entries = "/群相册  浏览群相册"
+
+[[config.sections]]
+name = "定时转发"
+entries = """
+/定时  引用消息并设定转发时间
+/定时列表  查看我的定时任务
+"""
+
+[[config.sections]]
+name = "知识库入库"
+entries = "/入库  把一条内容投稿进知识库"

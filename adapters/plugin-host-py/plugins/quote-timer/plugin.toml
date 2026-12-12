@@ -1,0 +1,27 @@
+id = "quote-timer"
+main = "main.py"
+version = "1.5.0"
+description = "引用消息定时转发：时间解析/调度表/快照/消息链重建（转发需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["session.context", "message.send_text", "message.send_image"]
+
+# 原插件的配置在 _conf_schema.json（basic/advanced 两段）。Jarvis 宿主不注入
+# 配置，所以写在这里由插件自己读。
+[config]
+# 是否只允许管理员创建任务。
+require_admin = true
+# 拿不到群角色时（qq_official 之类）用来兜底的管理员 id 白名单。
+admin_ids = []
+# 最远可预约天数。
+max_days = 30
+# 转发时加在正文前的前缀；留空则不加。
+send_prefix = "📌 定时转发"
+# 到点检查间隔（秒）。宿主没有调度器转发通道，这个值只是给调用方的建议。
+scheduler_interval = 30
+# 单个媒体文件大小上限（MB）。
+max_media_mb = 30
+# 已发送/已失败任务保留几天（待发送任务永不自动清理）。
+history_keep_days = 3
+# 数据目录：tasks.json 与 cache/ 的落点。留空表示用插件目录下的 var/。
+data_dir = ""

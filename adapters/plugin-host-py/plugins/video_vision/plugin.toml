@@ -1,0 +1,36 @@
+id = "video_vision"
+main = "main.py"
+version = "0.1.0"
+description = "AI 看视频：抖音链接/视频文件 → 下载 → 关键帧 → 视觉模型总结（partial：需 ffmpeg 与视觉端点）"
+capabilities = ["hooks", "tools"]
+
+# 对应原插件 _conf_schema.json 的键；asr_* 三项已删（本实现不做转写）。
+[config]
+# video-workflow 回退服务地址。留空 = 不回退（direct 失败就直接报错）。
+workflow_base_url = ""
+# 视觉模型 API（OpenAI 兼容，含 /v1）。留空 = 没有视觉通道。
+api_base = ""
+# 视觉模型 Key。留空 = 没有视觉通道。
+newapi_api_key = ""
+# 视觉模型名。
+vlm_model = ""
+# 关键帧数量（原文建议 ≤6：再多模型会返回空）。
+max_frames = 6
+# 关键帧最长边像素。
+frame_max_px = 640
+# 视频体积上限（MB）。
+max_video_mb = 200
+# 直连模式最多喂多少秒音频（0 = 不喂音频）。
+max_audio_sec = 120
+# 视觉/下载请求超时（秒）。
+timeout = 360
+# 返回文本上限（字符，0 = 不截）。
+output_limit = 4000
+# 直连模式（ffmpeg 抽音频+关键帧直喂模型），失败回退 workflow。
+direct_mode = true
+# 总结详细程度：brief / detailed（透传给 workflow）。
+summary_detail = "brief"
+# 请求头 UA（留空用内置 iOS UA）。
+user_agent = ""
+# 详细日志（stderr）。
+log_enabled = false

@@ -1,0 +1,22 @@
+id = "anysearch"
+main = "main.py"
+version = "0.1.0"
+description = "Anysearch 实时联网搜索：搜索 / 抓正文 / 批量搜索（LLM 工具）+ 结果分段"
+capabilities = ["tools"]
+
+# 对应原插件 _conf_schema.json 的五个键 + 上游端点。
+[config]
+# 上游 MCP 端点（JSON-RPC over HTTP）。
+endpoint = "https://api.anysearch.com/mcp"
+# API Key（可选）。留空时走匿名额度。
+api_key = ""
+# 单次请求超时（秒）。
+timeout = 30
+# 长结果分段长度。0 表示不分段；正数会被夹到 300..1400。
+command_result_chunk_size = 1200
+# 私聊长结果分段（原插件默认开启）。
+chunk_private_command_results = true
+# 群聊长结果分段（原插件默认关闭，避免刷屏）。
+chunk_group_command_results = false
+# 请求头里的 UA。
+user_agent = "jarvis-plugin-anysearch/0.1.0"

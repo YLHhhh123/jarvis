@@ -407,3 +407,83 @@ class V2CompatibilityTests(HostTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SilentBlockedTests(unittest.TestCase):
+    """`Blocked.silent` —— 静默拦截的线上通路。
+
+    # 为什么这一组必须存在
+
+    `session-gate` / `wakepro` / `ignore-user` / `group-llm-guard` 四个插件
+    的核心能力是「拦下但一个字都不发」。它们的代码一直是对的，但宿主把
+    `silent` 拍平成了 `Blocked(reason=...)` —— 于是线上表现退化成
+    「说一句中性文案」。
+
+    这类 bug 的特点是**没有任何报错**：插件单测全绿（它返回的对象确实带
+    `silent=True`）、宿主单测也全绿（它确实产出了一帧 `blocked`），
+    只有「用户本该什么都看不到，却看到了一句话」这个现象不对。
+
+    所以三条都要钉住：编码带得出去、解码认得出、老格式不受影响。
+    """
+
+    def test_encode_carries_silent(self) -> None:
+        j = v3.Blocked(reason="有禁词", silent=True).to_json()
+        self.assertEqual(j["decision"], "blocked")
+        self.assertIs(j["silent"], True)
+
+    def test_encode_omits_silent_when_false(self) -> None:
+        """非静默时**不写**这个键。
+
+        老内核不认识它；写 `silent: false` 虽然无害（`#[serde(default)]`
+        会得到同样的结果），但每帧多几个字节，而且会让抓包的人误以为
+        这个字段总是存在。
+        """
+        j = v3.Blocked(reason="普通拒绝").to_json()
+        self.assertNotIn("silent", j)
+
+    def test_decode_reads_silent(self) -> None:
+        out = v3.HookOutcome.from_json(
+            {"decision": "blocked", "reason": "x", "silent": True}
+        )
+        self.assertIsInstance(out, v3.Blocked)
+        self.assertIs(out.silent, True)
+        self.assertEqual(out.reason, "x")
+
+    def test_decode_defaults_silent_false(self) -> None:
+        """老宿主/老插件不发这个键 → 默认非静默。
+
+        这一条是向后兼容的判据：改造前所有拦截都是「说一句话」，
+        不能因为加了字段就让它们突然变成静默。
+        """
+        out = v3.HookOutcome.from_json({"decision": "blocked", "reason": "x"})
+        self.assertIs(out.silent, False)
+
+    def test_decode_rejects_non_bool_silent(self) -> None:
+        """`silent` 只认真布尔。
+
+        `"true"` / `1` 这类宽容转换会让「插件作者写错了」变成
+        「碰巧按某个方向工作」，那是最难查的一类问题。
+        """
+        with self.assertRaises(frames.FieldTypeError):
+            v3.HookOutcome.from_json(
+                {"decision": "blocked", "reason": "x", "silent": "true"}
+            )
+
+    def test_roundtrip_preserves_silent(self) -> None:
+        for flag in (True, False):
+            j = v3.Blocked(reason="r", silent=flag).to_json()
+            back = v3.HookOutcome.from_json(j)
+            self.assertIs(back.silent, flag, f"silent={flag} 往返丢了")
+
+    def test_plugin_api_blocked_carries_silent(self) -> None:
+        """插件作者从 `plugin_api` 拿到的 `Blocked` 也要支持 silent。
+
+        `plugin_api` 再导出协议层的类（见 README），但这条依赖关系
+        容易在重构时断掉 —— 断了的表现就是「文档写了 silent 参数，
+        调用时报 TypeError」。
+        """
+        import plugin_api
+
+        b = plugin_api.Blocked(reason="x", silent=True)
+        self.assertIs(b.silent, True)
+        self.assertIs(b.to_json()["silent"], True)

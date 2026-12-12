@@ -1,0 +1,26 @@
+id = "self-iterative"
+main = "main.py"
+version = "1.0.0"
+description = "自我迭代：读插件代码 + 生成 diff 供人工审（不自动改；落盘带备份与基线校验）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = []
+
+# 原插件配置在 _conf_schema.json。Jarvis 宿主不注入配置，这里写平。
+[config]
+# 是否启用白名单（false = 谁都能用，仅限本机调试）。
+enable_whitelist = true
+# 允许使用开发工具的账号 id。**为空时一律拒绝**（原插件同语义）。
+whitelist_users = []
+# 全局管理员会自动并入白名单（对应原插件从 admins_id 合并的逻辑）。
+global_admin_ids = []
+# 插件根目录。留空表示本插件所在目录的上一级（即 plugins/）。
+plugin_base_dir = ""
+# 日志文件路径。留空则 iter_check_logs 返回「未配置」。
+log_path = ""
+# iter_check_logs 默认读多少行。
+log_lines_default = 100
+# 提案存档目录。留空表示只在内存里（重启即丢）。
+pending_dir = ""
+# 是否在执行步骤时输出更多提示（原插件的 verbose_steps）。
+verbose_steps = true

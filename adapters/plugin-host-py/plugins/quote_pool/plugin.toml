@@ -1,0 +1,45 @@
+id = "quote_pool"
+main = "main.py"
+version = "0.2.0"
+description = "引用投稿混合池：投稿入池、按点赞数排名定稀有度、每日免费/摩拉抽取、冷却保护"
+capabilities = ["tools"]
+
+# 原插件八个配置项保留同名（enabled / daily_free / draw_price /
+# daily_submit_limit / cooldown_hours / rarity_weights / rank_ratio /
+# like_min），另加 show_author 与数据目录。
+#
+# 注意 TOML 语义：一旦写了 [config.xxx] 子表，后面所有键都归那张子表。
+# 所以标量键必须全写在最前面。
+[config]
+enabled = true
+# 每日免费抽几次（0 = 全付费）
+daily_free = 3
+# 免费次数用完后单抽多少摩拉（0 = 关闭付费抽取）
+draw_price = 50
+# 每日投稿上限（0 = 不限）
+daily_submit_limit = 5
+# 冷却小时数：抽中的内容在这段时间内不会被再抽到（0 = 不冷却）
+cooldown_hours = 24.0
+# 抽到的内容是否显示作者
+show_author = true
+# 数据目录。留空 = <插件目录>/data，或 $JARVIS_DATA_DIR/quote_pool。
+data_dir = ""
+
+# 抽取权重（只在有内容的稀有度之间归一化）
+[config.rarity_weights]
+N = 60
+R = 25
+SR = 12
+SSR = 3
+
+# 稀有度分位线：位次占比 < 该值即达到对应等级
+[config.rank_ratio]
+SSR = 0.05
+SR = 0.20
+R = 0.50
+
+# 各等级最小点赞门槛（避免池子很小时 0 赞也变 SSR）
+[config.like_min]
+SSR = 5
+SR = 3
+R = 1

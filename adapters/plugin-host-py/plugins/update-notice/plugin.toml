@@ -1,0 +1,40 @@
+id = "update-notice"
+main = "main.py"
+version = "1.1.0"
+description = "更新公告：结构化模板 + 群选择 + 二次确认 + 历史（发布需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["message.send_text"]
+
+# 原插件配置在 _conf_schema.json。Jarvis 宿主不注入配置，这里写平。
+[config]
+# 总开关。
+enabled = true
+# 发布公告需要的最低权限等级（0=普通成员 1=普通超管 2=中级超管 3=最高超管）。
+min_tier = 1
+# 是否要求二次确认（先出预览再 /发公告确认）。
+confirm_required = true
+# 逐群发送之间的间隔（秒），避免瞬发被限流。
+send_interval = 0.6
+# 一次最多发几个群。
+max_targets = 20
+# 历史保留条数。
+history_limit = 20
+# 待发公告的有效期（秒）。
+pending_ttl = 900
+
+# 排版
+notice_rule = "━━━━━━━━━━"
+item_numbered = true
+item_prefix = "  · "
+notice_footer = ""
+
+# 数据目录：groups.json 与 history.json 的落点。留空表示只在内存里。
+data_dir = ""
+
+# 预置群（只在内存里生效，不写进 groups.json —— 从配置删掉就能真正移除）。
+# [[config.seed_groups]]
+# umo = "aiocqhttp:GroupMessage:114514"
+# name = "测试群"
+# group_id = "114514"
+# platform = "aiocqhttp"

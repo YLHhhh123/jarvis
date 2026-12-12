@@ -1,0 +1,50 @@
+id = "emoji-like"
+main = "main.py"
+version = "1.0.0"
+description = "按情绪自动贴表情：情绪判定 + 表情挑选（QQ 贴表情需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["session.context", "telegram.set_message_reaction"]
+
+# 原插件配置在 _conf_schema.json。Jarvis 宿主不注入配置，这里写平。
+[config]
+# 情绪 → QQ 表情 id 的映射。每项形如 "开心：1 2 3"（中英文冒号都认）。
+emotions_mapping_list = [
+  "开心：1 2 3 4",
+  "得意：5 6",
+  "害羞：7 8",
+  "难过：9 10",
+  "纠结：11 12",
+  "生气：13 14",
+  "惊讶：15 16",
+  "疑惑：17 18",
+  "恳求：19 20",
+  "可怕：21 22",
+  "尴尬：23 24",
+  "无语：25 26",
+  "恶心：27 28",
+  "无聊：29 30",
+]
+# 主动贴表情的概率。
+emoji_like_prob = 0.3
+# 跟随消息里已有表情的概率。
+emoji_follow_prob = 0.5
+# 贴下一个表情前的间隔（秒），防限流。
+emoji_interval = 0.5
+# 是否跟随群友贴的表情（notice）。
+reaction_follow_enabled = true
+# 跟随的概率。
+reaction_follow_prob = 0.3
+# 同一 (消息, 表情) 的去重窗口（秒）。
+reaction_follow_dedupe_seconds = 10.0
+
+# --- 思考状态表情（合并自 iamthinking） ---
+thinking_enabled = true
+# 思考中
+thinking_emoji_ids = [66]
+# 完成
+done_emoji_ids = [74]
+# 出错
+error_emoji_ids = [264]
+# 用工具中
+using_tool_emoji_ids = [270]

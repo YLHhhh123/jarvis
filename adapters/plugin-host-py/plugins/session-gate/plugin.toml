@@ -1,0 +1,34 @@
+id = "session-gate"
+main = "main.py"
+version = "0.1.0"
+description = "会话闸门：世界书式条目把对话限制在指定会话（public/restrict/group，会话组复用，白名单为主），三层拦截 + 工具守卫（partial：宿主不支持真静默、group_id 恒 null）"
+capabilities = ["hooks", "tools"]
+status = "partial"
+
+[config]
+# 总开关。与原插件一致：默认关闭，必须显式打开才拦截。
+enabled = false
+# 未配置插件的默认状态：deny = 未配置即禁用（白名单为主）；allow = 未配置即放行
+default_policy = "deny"
+# 空白名单保护：严格模式下一条启用条目都没有时拒绝生效（否则所有会话全废）
+guard_empty_whitelist = true
+# 被拦下的指令消息不再转交给 AI（Jarvis 里等价于：这一轮不进 LLM）
+suppress_gated_commands = true
+# 被闸门作用的目标「插件」名。Jarvis 没有插件调度，缺省作用在 AI 自己身上。
+target_plugins = ["jarvis"]
+# 多目标合并方式：any = 任一被拦就拦；all = 全部被拦才拦
+enforce_mode = "any"
+# 拿不到 session_id 时的判定：false = 保守拦下（白名单为主）；true = 放行
+allow_when_identity_missing = false
+# 豁免插件（不参与任何限制）。本插件自身与 rules.json 的 exempt 也会自动豁免。
+exempt_plugins = []
+# 拦下时给用户的话。留空 = 让内核用它那句中性文案（最接近静默的降级）
+blocked_reply = ""
+# 是否请求「拦下但一个字都不发」。协议已支持，宿主当前会把 silent 拍平
+silent_block = true
+# 规则文件（相对插件目录）。留空 = rules.json
+state_path = "rules.json"
+# 拦截日志（走 stderr）
+log_blocked = true
+# 启动时多打点诊断
+debug_diag = false

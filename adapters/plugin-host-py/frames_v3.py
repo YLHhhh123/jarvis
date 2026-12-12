@@ -175,7 +175,12 @@ class HookOutcome:
                 raise FieldTypeError(
                     frame, "outcome.reason", f"期望 str，收到 {type(reason).__name__}"
                 )
-            return Blocked(reason=reason)
+            silent_raw = payload.get("silent", False)
+            if not isinstance(silent_raw, bool):
+                raise FieldTypeError(
+                    frame, "outcome.silent", f"期望 bool，收到 {type(silent_raw).__name__}"
+                )
+            return Blocked(reason=reason, silent=silent_raw)
         raise FrameError(
             frame,
             "outcome.decision",
@@ -203,13 +208,33 @@ class Modified(HookOutcome):
 
 @dataclass
 class Blocked(HookOutcome):
-    """拦下。``reason`` 会**直接给用户**，所以要是人话，不是堆栈。"""
+    """拦下。
 
+    ``reason`` 会**直接给用户**，所以要是人话，不是堆栈。
+
+    # ``silent`` 是什么
+
+    ``silent=True`` 表示「拦下但一个字都不发」——这一轮静默结束。
+
+    它与「``reason`` 为空」是两件事，不能混：
+    空 ``reason`` 的语义是「我不打算编理由，请内核给一句中性文案」；
+    而 ``silent`` 的语义是「连中性文案都别发」。前者用户会看到
+    「（本轮已被拦下）」，后者用户什么都不会看到。
+
+    内核侧对应 `HookOutcome::Blocked { silent: bool }`（协议 v3 起）。
+    """
     DECISION: ClassVar[str] = "blocked"
     reason: str = ""
+    #: 静默拦下 —— 不发任何回复。缺省 ``False`` 与改造前行为一致。
+    silent: bool = False
 
     def to_json(self) -> dict[str, Any]:
-        return {"decision": self.DECISION, "reason": self.reason}
+        out: dict[str, Any] = {"decision": self.DECISION, "reason": self.reason}
+        # 只有为真时才写这个键：老内核不认识它，写 false 也是白占字节，
+        # 而 `#[serde(default)]` 那边本来就按 false 处理。
+        if self.silent:
+            out["silent"] = True
+        return out
 
 
 # ---------------------------------------------------------------------------

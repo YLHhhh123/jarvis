@@ -1,0 +1,27 @@
+id = "smart-segmentation"
+main = "main.py"
+version = "0.1.0"
+description = "智能分段：长回复按语义切段并用标记输出（partial：真的发多条需要适配器按标记拆）"
+capabilities = ["hooks", "tools"]
+
+# 原插件 _conf_schema.json 的键（provider 相关三项已删 —— Jarvis 无「再调模型」通道）。
+[config]
+enabled = true
+# 风格：natural / conservative / active（决定分段节奏与提示词）。
+style = "natural"
+# 短于这个字数不切。
+min_length = 15
+# 最多几段（超出部分合并进最后一段）。
+max_segments = 8
+# 每段目标字符数（本地切分的打包粒度）。
+target_chars = 60
+# 分条延迟公式参数（适配器按它 sleep）。
+delay_base = 0.35
+delay_per_char = 0.015
+delay_max = 1.2
+# 每段末尾标「（i/n）」。
+show_segment_notice = true
+# 只有长于 min_length 才切（关掉就只要 >1 段就切）。
+only_when_longer_than_min_length = true
+# 详细日志（stderr）。
+log_enabled = false

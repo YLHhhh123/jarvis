@@ -1,0 +1,31 @@
+id = "cmd-index"
+main = "main.py"
+version = "0.1.0"
+description = "指令索引层：用命令索引判定消息是否为命令（partial：缺唤醒信号 is_at_or_wake）"
+capabilities = ["hooks", "tools"]
+
+# 对应原插件 _conf_schema.json 的键 + 本移植新增的三项。
+[config]
+enabled = true
+# 命中时写日志（stderr）。
+log_blocked = true
+# 判定模式：index（只用索引）/ either（索引 + 白名单，行为与 index 相同，留作兼容）
+mode = "index"
+# 白名单命令：这些命令**允许**触发 AI。
+whitelist_commands = ""
+# 命令清单（逗号/顿号/换行分隔）。宿主没有命令表时的唯一来源。
+commands = ""
+# 索引重建间隔（秒）。0 表示只在脏标记时重建。
+rebuild_interval_sec = 60
+# 唤醒前缀容错：默认关闭（理由见 README）。
+strip_wake_prefix = false
+# 唤醒前缀列表（只有 strip_wake_prefix=true 时才用）。
+wake_prefixes = ""
+# 拦下时给用户的一句话。
+blocked_reply = "这条看起来是命令，我不插话。"
+# 要求 payload 里必须有唤醒信号才判命令。宿主当前不报该信号，打开会永不拦截。
+require_wake_signal = false
+# 是否向宿主请求命令表（platform_api 的 host.list_commands）。
+use_host_command_list = true
+# 详细日志。
+log_enabled = false

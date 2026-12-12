@@ -1,0 +1,28 @@
+id = "forward-parser"
+main = "main.py"
+version = "0.1.0"
+description = "转发聊天记录解析：识别参与人/发起人并注入上下文（partial：缺平台 get_forward 动作）"
+capabilities = ["hooks", "tools"]
+
+# 原插件 _conf_schema.json 的键，默认值不变（v1 的 7 个 + v2 的 3 个）。
+[config]
+# 自动解析总开关。
+auto_parse = true
+# 摘要默认条数（1-20）。
+summary_lines = 5
+# 单次解析显示的消息上限（10-200）。
+max_messages = 60
+# 解析结果是否注入当前会话 LLM 上下文。
+enable_context_injection = true
+# 转发上下文有效期（分钟）。
+context_ttl_minutes = 10
+# 注入上下文的转发消息条数上限（5-200）。
+max_inject_messages = 50
+# 自动解析触发范围：at_or_private / all / private_only。
+trigger_mode = "at_or_private"
+# 带文字转发时静默注入而非放弃。
+silent_inject = true
+# group_context 归档目录。留空 = 不归档（原插件默认也不归档，且需要平台侧目录）。
+archive_dir = ""
+# 详细日志（走 stderr）。
+log_enabled = false

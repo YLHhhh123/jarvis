@@ -1,0 +1,18 @@
+id = "mm-router"
+main = "main.py"
+version = "1.0.0"
+description = "多模态临时路由：见到图片就把本轮换成多模态模型（钩子下发，不改全局）"
+capabilities = ["tools", "hooks"]
+status = "partial"
+requires_actions = []
+
+# 原插件配置在 _conf_schema.json。Jarvis 宿主不注入配置，这里写平。
+[config]
+# 总开关。
+enabled = true
+# 目标多模态 provider id。留空则不路由。
+target_provider_id = ""
+# 明确声明「这些 id 支持视觉」的白名单（补能力字段不可靠时用）。
+vision_provider_ids = []
+# 路由后连续几轮往 system prompt 加提醒。
+confirm_turns = 3

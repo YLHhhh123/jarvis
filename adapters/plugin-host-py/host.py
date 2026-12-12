@@ -664,7 +664,13 @@ class PluginHost:
             # 插件作者的 import 来源（plugin_api）与协议层（frames_v3）是同形两套类，
             # 都要认 —— 否则作者照文档写 plugin_api.Modified 会静默失效。
             if isinstance(result, (v3.Blocked, plugin_api.Blocked)):
-                return v3.Blocked(reason=result.reason)
+                # 必须把 `silent` 一起带过去。原样重建成 `Blocked(reason=...)`
+                # 会把静默拍平成「说一句话」—— 插件的意图在这里被丢掉，
+                # 而上面那条 isinstance 分支明明认出了它。
+                return v3.Blocked(
+                    reason=result.reason,
+                    silent=getattr(result, "silent", False),
+                )
             if isinstance(result, (v3.Modified, plugin_api.Modified)):
                 current = result.payload
                 last_modified = v3.Modified(payload=current)

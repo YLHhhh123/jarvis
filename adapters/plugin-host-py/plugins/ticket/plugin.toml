@@ -1,0 +1,36 @@
+id = "ticket"
+main = "main.py"
+version = "2.1.0"
+description = "工单系统：提交/我的/详情/撤销/处理/列表/报告（投递到群需平台能力 message.send_text）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["message.send_text"]
+
+[config]
+# 总开关
+enabled = true
+# 工单投递目标会话（群号 / chat_id）。留空 = 能记账但投不出去。
+# 原插件靠「拉全量群列表按群名匹配」找群 —— 那是平台缺 API 的绕法，这里直配 id。
+ticket_group_id = ""
+# 仅用于展示与日志，不参与匹配
+ticket_group_name = ""
+# 每人最多同时几条未处理工单
+max_open_tickets = 5
+# 处理/列表/报告是否仅管理员
+manage_admin_only = true
+# 处理与撤销后是否通知工单群
+notify_group_on_handle = true
+# 处理完成后是否给提交人回执
+notify_reporter_on_handle = true
+# 列表与报告里最多展示几条
+list_limit = 30
+# 单条工单正文上限（字符）
+max_content_chars = 800
+# 已结束工单保留几条（0 = 不裁剪）
+archive_keep_done = 200
+# 报告是否仅管理员
+report_admin_only = true
+# 报告里是否带未处理工单的正文摘要
+report_show_content = true
+# 工单表落盘路径（相对插件目录）
+state_path = "var/tickets.json"

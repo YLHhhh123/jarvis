@@ -1,0 +1,25 @@
+id = "ai_bridge"
+main = "main.py"
+version = "0.1.0"
+description = "AI 插件调用桥：让模型在对话中调用其他插件命令/工具（partial：缺命令分发器与工具互调动作）"
+capabilities = ["tools"]
+
+# 对应原插件 _conf_schema.json 的键。
+[config]
+enabled = true
+# 模式：blocklist（默认放行，除黑名单）/ allowlist（只有白名单可用）
+mode = "blocklist"
+# 显式允许的命令（可覆盖危险命令黑名单）。
+allowed_commands = ""
+# 额外禁用的命令（与内置危险命令表叠加）。
+blocked_commands = ""
+# 是否以机器人身份执行（只是身份诉求，实际由适配器决定）。
+run_as_bot = true
+# 单条命令执行超时（秒，5-300）。
+max_exec_time = 30
+# 是否把命令别名也算可调用命令。
+include_aliases = false
+# 命令表缓存过期时间（秒，0 = 每次都用缓存）。
+index_ttl_sec = 30
+# 详细日志。
+log_enabled = false

@@ -1,0 +1,23 @@
+id = "portrayal"
+main = "main.py"
+version = "1.0.0"
+description = "人物画像 / 克隆人格：发言统计 + prompt 组装（翻历史与调模型需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["session.context", "qq.get_stranger_info"]
+
+# 原插件的配置分 llm / message 两段（_conf_schema.json）。
+# Jarvis 宿主不注入配置，这里写平，由插件自己读。
+[config]
+# 默认查询轮数（每轮一页）。
+default_query_rounds = 3
+# 一个人最多取多少条发言做素材。
+max_msg_count = 400
+# 发言缓存的存活分钟数；过期后整群缓存一起清掉。
+cache_ttl_min = 30
+# 保护名单：这些人的画像不允许查询/切换（账号 id 列表）。
+protected_user_ids = []
+# 是否把画像注入 system prompt。
+inject_prompt = true
+# 数据目录：portrayal.json 的落点。留空表示只在内存里（不落盘）。
+data_dir = ""

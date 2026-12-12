@@ -1,0 +1,21 @@
+id = "points_shop"
+main = "main.py"
+version = "0.2.0"
+description = "原神经济系统：摩拉/原石双货币、商店加好感、猜大小、板砖、特殊任务（纯逻辑）"
+capabilities = ["tools"]
+
+# 原插件五个配置项保留同名（enabled / exchange_rate / guess_win_primo /
+# daily_behavior_cap / behavior_cooldown），另加一个数据目录。
+[config]
+# 总开关（原插件同名同义）
+enabled = true
+# 兑换汇率：N 摩拉 = 1 原石（原插件同名，1–10000）
+exchange_rate = 500
+# 猜大小胜场额外原石奖励（0=关闭；原插件同名）
+guess_win_primo = 2
+# 每日通过行为（发言/@/发图）可获取的摩拉上限（原插件同名，10–5000）
+daily_behavior_cap = 200
+# 行为摩拉冷却秒数（原插件同名，10–3600）
+behavior_cooldown = 60
+# 数据目录。留空 = <插件目录>/data，或 $JARVIS_DATA_DIR/points_shop。
+data_dir = ""

@@ -1,0 +1,32 @@
+id = "bot-guard"
+main = "main.py"
+version = "1.0.0"
+description = "机器人识别：1小时限流 + 文本验证码 + bot 标记 + 永久禁 LLM + 每日一次通知 + 管理员恢复（partial：无 GIF/无群维度/无真静默）"
+capabilities = ["hooks", "tools"]
+status = "partial"
+
+[config]
+# 总开关
+enabled = true
+# 1 小时窗内允许的主动行为条数，超过就出验证码
+hourly_limit = 60
+# 验证码有效期（秒）
+captcha_ttl = 180
+# 验证码位数（1-8）
+captcha_length = 4
+# 连续答错几次判定 bot
+max_fails = 2
+# 告知被标记用户去哪个群申请解封（留空则不显示该行）
+unban_group = ""
+# 告知用户联系的管理员/方式
+admin_contact = "机器人管理员"
+# 状态文件（相对插件目录）。计数 / 标记 / 待验证 / 去重队列都在这里。
+state_path = "var/state.json"
+# 每日一次通知的记账文件（与状态分开，见 README）
+notify_path = "var/admin_notify.json"
+# 拦截日志（走 stderr）
+log_blocked = true
+# 「主动行为」的三条降级判据，可单独关掉
+proactive_private = true
+proactive_command = true
+proactive_at = true

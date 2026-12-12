@@ -1,0 +1,22 @@
+id = "webchat"
+main = "main.py"
+version = "2.0.0"
+description = "浏览器收发消息：仿 QQ 的网页界面（HTTP 服务可起；拉会话/历史需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["message.send_text"]
+
+# 原插件配置在 _conf_schema.json。Jarvis 宿主不注入配置，这里写平。
+[config]
+# 监听端口。**0 表示不起服务**（默认）—— 凭空开端口应该是显式决定。
+port = 0
+# 监听地址。默认只听本机。
+host = "127.0.0.1"
+# 页面标题。
+title = "WebChat"
+# 前端轮询间隔（毫秒）。标准库没有 WebSocket 服务端，所以用轮询。
+poll_interval_ms = 2000
+# 一次拉多少条历史。
+history_count = 30
+# 平台名，用于拼 origin。
+platform = "aiocqhttp"

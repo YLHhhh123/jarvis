@@ -1,0 +1,62 @@
+id = "pokepro"
+main = "main.py"
+version = "1.0.0"
+description = "专业戳一戳：定时/随机戳、戳回去与统计（判定与冷却 complete，实际发戳需平台能力）"
+capabilities = ["tools"]
+status = "partial"
+requires_actions = ["qq.group_poke", "qq.friend_poke"]
+
+[config]
+enabled = true
+# 是否响应收到的戳一戳事件（需要适配器把 notice 转成 poke_respond 调用）
+on_poke = true
+# 用户级冷却（秒）
+poke_cd = 3
+# 群级冷却（秒）
+group_poke_cd = 10
+# 别人被戳时随机跟戳的概率（0~1）
+follow_prob = 0.15
+# 单次最多戳几下（会夹紧工具传入的 times）
+poke_max_times = 5
+# 两次戳之间的间隔（秒）。原实现用它 sleep；这里只记录，实际节流交给平台
+poke_interval = 0.6
+# 命中关键词就戳回发送者
+poke_keywords = []
+# 七个响应模块的权重（0 = 关闭该模块）
+weight_antipoke = 40
+weight_llm = 20
+weight_face = 15
+weight_meme = 10
+weight_record = 5
+weight_ban = 5
+weight_command = 5
+# antipoke 模块最多反戳几下
+antipoke_max_times = 3
+# face 模块的 QQ 表情 id 池
+face_pool = [1]
+# face 模块最多重复几个表情
+face_max_copy = 3
+# meme 模块的图片池（相对插件目录或绝对路径；也支持目录，会递归扫）
+meme_pool = []
+meme_paths = []
+# record 模块的语音池（相对插件目录或绝对路径）
+record_pool = []
+# ban 模块的基准秒数与随机抖动
+ban_duration = 60
+ban_delta = 10
+# command 模块的命令池
+command_pool = ["盒"]
+# llm 模块的提示模板（{username} 会被替换）
+llm_template = "（{username} 戳了你一下）"
+# 定时戳
+schedule_enabled = false
+# 标准 5 段 cron：分 时 日 月 周
+schedule_cron = "0 12 * * *"
+# 目标列表，形态 ["群:QQ", ...]
+schedule_targets = []
+# 每个目标戳几下
+schedule_times = 1
+# 统计与定时触发时刻的落盘路径（相对插件目录）
+state_path = "var/state.json"
+# 戳一戳日志（走 stderr）
+log_poke = true
