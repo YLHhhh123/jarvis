@@ -797,6 +797,26 @@ async fn run_exec(
     // 但为将来接入 MCP / HTTP / 容器后端留好了口子。
     let registry = Arc::new(jarvis_exec::plugin::BackendRegistry::new());
     registry.register(Arc::new(jarvis_exec::LocalBackend::new(Arc::new(runner))));
+
+    // 平台动作后端（`message.send_text` 等 24 个）。
+    //
+    // # 这一行以前不存在
+    //
+    // 后果是：`jarvis exec` 起出来的执行部**永远不支持平台动作**。
+    // 插件调 `platform_api.call` 会拿到「执行部没有装配 adapter 后端」，
+    // 而那个错误看起来像是「适配器没上线」—— 排查方向完全被带偏。
+    //
+    // 与钩子宿主那个缺口是同一类：零件都在，装配层漏了一步。
+    //
+    // 路由表是**执行部自己的**（适配器上下线由决策部通过
+    // `adapter_upsert` / `adapter_remove` 推过来），所以这里造一个空的
+    // 就够 —— 它会在决策部推送时被填满。
+    let adapter_table = Arc::new(jarvis_exec::builtin::adapter::AdapterRouteTable::new());
+    registry.register(Arc::new(
+        jarvis_exec::builtin::adapter::AdapterBackend::new(Arc::clone(&adapter_table)),
+    ));
+    info!("平台动作后端已装配（路由表初始为空，等决策部推送适配器）");
+
     // MCP 服务端：与本地执行并列的后端。单个失败只 warn，见该函数文档。
     register_mcp_backends(&registry, &mcp_servers).await;
     let mut server = ExecServer::from_registry(registry, Arc::clone(&table));

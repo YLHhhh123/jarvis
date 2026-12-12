@@ -191,7 +191,23 @@ impl StdioExecutor {
             transport,
             channels,
             reader: Arc::new(Mutex::new(Some(reader))),
-            platform_pending: Arc::new(Mutex::new(HashMap::new())),
+            // **必须是上面读循环拿到的那一份**，不能新建。
+            //
+            // # 这里曾经是 `Arc::new(Mutex::new(HashMap::new()))`
+            //
+            // 后果：`call_platform` 把 oneshot 插进**新表**，而读循环
+            // 从**旧表**里取结果 —— 永远取不到，每一次平台动作都
+            // 15 秒超时。而执行部那边其实已经成功发出了 HTTP 请求、
+            // 适配器也确实收到了消息。
+            //
+            // 表现极具误导性：「平台动作超时：执行部没有在时限内回应」——
+            // 让人去查执行部，而执行部完全正常，坏的只是决策部里
+            // 两张互不相干的表。
+            //
+            // 这个 bug 用「假执行部」测不出来（假执行部会直接回帧，
+            // 不走这张表）；只有真的起一个执行部、真的发一次平台动作
+            // 才会暴露。所以它一直活到现在。
+            platform_pending,
             frames_out: Arc::new(AtomicU64::new(0)),
             capabilities,
         })

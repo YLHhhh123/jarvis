@@ -270,3 +270,299 @@ mod tests {
         assert_eq!(s.action_timeout_seconds, 30, "发消息可能真的慢");
     }
 }
+
+/// **整机验证**：装配出来的钩子宿主能让插件真的把消息发到适配器。
+///
+/// # 为什么这条测试必须存在
+///
+/// 全仓库的零件测试都是绿的，而装配层曾经**完全没构造 `RemoteHookHost`** ——
+/// 64 个插件、24 个平台动作、4 个宿主能力在生产里一次都用不上。
+///
+/// 那个缺口能存在，正是因为**没有任何测试走「装配 → 插件 → 适配器」**。
+/// 这条补上它。
+///
+/// # 为什么写在 `src` 里而不是 `tests/`
+///
+/// `jarvis` 是 bin-only crate（`Cargo.toml` 里只有 `[[bin]]`，没有 `[lib]`）。
+/// 集成测试在 `tests/` 下是独立 crate，只能看到 `pub` 的**库**接口 ——
+/// 而 bin crate 没有库接口。所以只能放进 `src` 的 `#[cfg(test)]` 模块。
+///
+/// # 走的是真链路
+///
+/// ```text
+/// AppConfig([hooks]) → spawn_hook_host（就是装配调的那个函数）
+///   → 真 Python 子进程 → 插件 platform_probe
+///   → PlatformCall 帧 → 执行部（真子进程）→ HTTP → 假适配器
+/// ```
+///
+/// 假适配器用裸 `TcpListener`：被测的是「消息有没有发出来」，不是 HTTP 实现。
+#[cfg(test)]
+mod e2e {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// 找能用的 python。
+    fn python() -> Option<String> {
+        for candidate in ["python", "python3", "py"] {
+            let ok = std::process::Command::new(candidate)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                return Some(candidate.to_string());
+            }
+        }
+        None
+    }
+
+    /// workspace 根（从当前目录往上找）。
+    fn workspace_root() -> Option<PathBuf> {
+        let mut p = std::env::current_dir().ok()?;
+        loop {
+            if p.join("crates").is_dir() && p.join("adapters").is_dir() {
+                return Some(p);
+            }
+            if !p.pop() {
+                return None;
+            }
+        }
+    }
+
+    /// 记录收到的请求的假适配器。
+    struct FakeAdapter {
+        port: u16,
+        received: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl FakeAdapter {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("绑定假适配器");
+            let port = listener.local_addr().expect("取端口").port();
+            listener.set_nonblocking(true).expect("非阻塞");
+
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let rec = Arc::clone(&received);
+            let st = Arc::clone(&stop);
+
+            std::thread::spawn(move || {
+                while !st.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                            let mut buf = vec![0u8; 65536];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n > 0 {
+                                rec.lock()
+                                    .unwrap()
+                                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                            }
+                            let body = r#"{"ok":true}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            // **必须显式 shutdown**：`post_json` 的读循环只在
+                            // `read() == 0`（对端关闭）时退出。仅靠 drop 不够 ——
+                            // drop 发生在 `accept` 分支末尾，但那时读端可能
+                            // 已经因为「连接还开着」而阻塞。显式 shutdown 让
+                            // 内核立刻看到 EOF，读循环下一轮就退出。
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                port,
+                received,
+                stop,
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+
+        fn wait_for(&self, needle: &str, timeout: Duration) -> Option<String> {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                {
+                    let got = self.received.lock().unwrap();
+                    if let Some(hit) = got.iter().find(|r| r.contains(needle)) {
+                        return Some(hit.clone());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            None
+        }
+    }
+
+    impl Drop for FakeAdapter {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// **装配出来的钩子宿主能让插件真的把消息发出去。**
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plugin_message_reaches_adapter_through_assembled_host() {
+        let Some(py) = python() else {
+            eprintln!("跳过：PATH 里没有 python");
+            return;
+        };
+        let Some(root) = workspace_root() else {
+            eprintln!("跳过：找不到 workspace 根");
+            return;
+        };
+        let host_dir = root.join("adapters").join("plugin-host-py");
+        if !host_dir.join("host.py").is_file() {
+            eprintln!("跳过：找不到 host.py");
+            return;
+        }
+
+        // 1) 假适配器
+        let adapter = FakeAdapter::start();
+        eprintln!("假适配器：{}", adapter.url());
+
+        // 2) 执行部：`jarvis exec` 子命令（bin-only crate 没有独立的 exec 二进制）。
+        //
+        //    # 为什么不能 `current_exe()`
+        //
+        //    测试进程的可执行文件是**测试二进制**（`jarvis-<hash>.exe`），
+        //    不是 `jarvis.exe` —— 它不认识 `exec` 这个子命令。
+        //    起它当执行部的结果是「flush stdin 失败：管道正在被关闭」。
+        //
+        //    所以要按 target 目录去找真正的 `jarvis.exe`。
+        let jarvis_exe = {
+            let mut found = None;
+            // 从当前测试二进制所在目录往上找 `jarvis.exe`
+            if let Ok(me) = std::env::current_exe() {
+                let mut dir = me.parent().map(|p| p.to_path_buf());
+                while let Some(d) = dir {
+                    let candidate = d.join(if cfg!(windows) {
+                        "jarvis.exe"
+                    } else {
+                        "jarvis"
+                    });
+                    if candidate.is_file() {
+                        found = Some(candidate);
+                        break;
+                    }
+                    dir = d.parent().map(|p| p.to_path_buf());
+                }
+            }
+            match found {
+                Some(p) => p,
+                None => {
+                    eprintln!("跳过：找不到 jarvis 可执行文件");
+                    return;
+                }
+            }
+        };
+        eprintln!("执行部二进制：{}", jarvis_exe.display());
+        let exec = jarvis_brain::executor_stdio::StdioExecutor::spawn(
+            &jarvis_exe.to_string_lossy(),
+            &["exec"],
+        )
+        .await;
+        let Ok(exec) = exec else {
+            eprintln!("跳过：起不了执行部（{}）", jarvis_exe.display());
+            return;
+        };
+        let exec = Arc::new(exec);
+
+        // 3) 注册假适配器 —— 路由表里必须有它，否则 call_platform 选不到平台
+        exec.adapter_upsert(jarvis_proto::AdapterUpsert {
+            id: "qq-e2e".to_string(),
+            platform: "qq".to_string(),
+            base_url: adapter.url(),
+            actions: vec![
+                "message.send_text".to_string(),
+                "session.context".to_string(),
+            ],
+        })
+        .await
+        .expect("注册假适配器");
+
+
+        // 4) 造配置并**走装配用的那个函数**
+        let cfg = AppConfig {
+            hooks: crate::config_file::HooksSection {
+                enabled: true,
+                command: py,
+                args: vec!["host.py".to_string()],
+                dir: host_dir.to_string_lossy().into_owned(),
+                plugins_dir: "examples".to_string(),
+                hook_timeout_seconds: 10,
+                action_timeout_seconds: 30,
+            },
+            ..Default::default()
+        };
+
+        let host = match spawn_hook_host(&cfg, Arc::clone(&exec)).await {
+            Ok(h) => h,
+            Err(e) => panic!("装配钩子宿主失败（这正是要验的那一步）：{e:#}"),
+        };
+
+        assert!(
+            !host.tools().is_empty(),
+            "宿主应当至少报一个工具（examples 里有 platform_probe）"
+        );
+        eprintln!(
+            "宿主就绪 hooks={:?} tools={:?}",
+            host.hooks().iter().map(|h| &h.hook).collect::<Vec<_>>(),
+            host.tools().iter().map(|t| &t.name).collect::<Vec<_>>()
+        );
+
+        // 5) 让插件真的发一条
+        let text = "装配层端到端：这条应当出现在假适配器里";
+        let outcome = host
+            .call_tool(
+                "platform_probe",
+                serde_json::json!({
+                    "chat_id": "88888",
+                    "text": text,
+                    "session_id": "qq:group:88888",
+                }),
+            )
+            .await;
+        eprintln!("工具结果：{outcome:?}");
+
+        // 6) **最关键的一条**：适配器真的收到了
+        match adapter.wait_for(text, Duration::from_secs(15)) {
+            Some(req) => {
+                eprintln!("适配器收到：{}", &req[..req.len().min(400)]);
+                assert!(
+                    req.contains("message.send_text") || req.contains(text),
+                    "收到请求但内容不对：{req}"
+                );
+            }
+            None => {
+                let all = adapter.received.lock().unwrap().clone();
+                panic!(
+                    "假适配器一条都没收到 —— 链路断了。\n\
+                     工具结果：{outcome:?}\n\
+                     收到请求数：{}\n\
+                     内容：{all:?}",
+                    all.len()
+                );
+            }
+        }
+    }
+}
